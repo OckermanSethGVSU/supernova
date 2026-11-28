@@ -409,12 +409,13 @@ def experiment_files() -> list[str]:
 
 
 def path_of(name: str) -> str:
-    """The experiment file whose `name:` is ``name`` (path relative to clean_benchmarks)."""
+    """The experiment file under EXPERIMENTS_DIR whose `name:` is ``name`` (an absolute path,
+    so a caller never has to guess which root it is relative to)."""
     import yaml
     for p in experiment_files():
         with open(p) as f:
             if (yaml.safe_load(f) or {}).get("name") == name:
-                return os.path.relpath(p, os.path.dirname(EXPERIMENTS_DIR))
+                return p
     raise ExperimentError(f"no experiment named {name!r} under {EXPERIMENTS_DIR}")
 
 

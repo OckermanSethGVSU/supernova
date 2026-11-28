@@ -526,8 +526,9 @@ def test_cpu_sweep_writes_its_table_and_pick_chooses_a_checked_variant(tmp_path)
 
 @pytest.mark.slow
 def test_placeholders_and_dev_refusals(tmp_path):
+    # the TODO is set here, so the refusal does not depend on which values the file has tuned
     p = bench("run", os.path.join(CB, "tests", "fixtures", "experiments", "sparse", "fineweb.yaml"), "--dev",
-              "--results", str(tmp_path))
+              "--set", "queries.nq=TODO", "--results", str(tmp_path))
     assert p.returncode == 2 and "placeholder" in p.stderr
     p = bench("run", os.path.join(CB, "tests", "fixtures", "experiments", "dense", "coyo.yaml"), "--dev",
               "--results", str(tmp_path))

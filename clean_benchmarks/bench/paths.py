@@ -188,6 +188,13 @@ def mask(obj, path: str = FILE):
     # private value, masked to the same placeholder (expanded, it reads back as the s3:// URI)
     pairs += [(v[len("s3://"):], ph) for v, ph in pairs if v.startswith("s3://") and len(v) > 5]
     pairs = sorted(pairs, key=lambda p: -len(p[0]))
+    # S3 errors name the bucket on its own ("... in bucket 'name'"): after the whole values, a
+    # private value's bare bucket name is masked too (a marker, not a placeholder to expand)
+    buckets = {}
+    for k, v in have.items():
+        if v.startswith("s3://") and v[len("s3://"):].split("/", 1)[0]:
+            buckets.setdefault(v[len("s3://"):].split("/", 1)[0], f"<bucket of {k}>")
+    pairs += sorted(buckets.items(), key=lambda p: -len(p[0]))
     if not pairs:
         return obj
 

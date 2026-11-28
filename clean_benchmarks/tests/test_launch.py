@@ -86,7 +86,7 @@ def bench(*args, env=None, timeout=600):
 
 def dry(name, res, env=None, extra=()):
     sets = [z for s in DUMMIES.get(name, []) for z in ("--set", s)]
-    p = bench("launch", os.path.join(CB, E.path_of(name)), "--dry-run", "--allow-dirty",
+    p = bench("launch", E.path_of(name), "--dry-run", "--allow-dirty",
               "--results", str(res), *sets, *extra, env=env)
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     d = glob.glob(os.path.join(str(res), "*", "launch", "*"))
@@ -116,8 +116,8 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
     assert t["secrets"] == node["secrets"]
     rec = json.load(open(os.path.join(d, "launch.json")))
     assert rec["dirty"] is True and rec["allow_dirty"] is True and rec["dry_run"] is True
-    assert rec["experiment_text"] == open(os.path.join(CB, E.path_of(name))).read()
-    assert rec["prep"]["stage"] == yaml.safe_load(open(os.path.join(CB, E.path_of(name))))["prep"].get("stage", [])
+    assert rec["experiment_text"] == open(E.path_of(name)).read()
+    assert rec["prep"]["stage"] == yaml.safe_load(open(E.path_of(name)))["prep"].get("stage", [])
     assert [d["path"] for d in rec["data"]] == [d["path"] for d in rec["prep"]["stage"]]
     cmd = rec["sky_command"]
     assert cmd[:6] == ["sky", "launch", "-d", "-y", "-c", L.cluster_name({"name": name})]
@@ -126,11 +126,12 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
     line = L.extract_run_line(open(os.path.join(d, "task.yaml")).read())
     assert line == rec["run_line"]
     assert line.startswith("cd ~/sky_workdir && bash env/paper_run.sh --run-dir ~/res/paper_run_$(date")
-    assert f" python -m bench run {E.path_of(name)} --launch-id {rec['launch_id']} --results ~/res" in line
+    rel = os.path.relpath(E.path_of(name), CB)   # the launcher names the file relative to clean_benchmarks
+    assert f" python -m bench run {rel} --launch-id {rec['launch_id']} --results ~/res" in line
     assert run.index("pip install") < run.index(L.RUN_BEGIN)   # build before the launcher
     files = open(os.path.join(d, "staged_files.txt")).read().splitlines()
     for need in ("env/paper_run.sh", "env/versions.env", "bench/launch.py", "bench/data/sources.py",
-                 "nova-bf/pyproject.toml", "pyproject.toml", E.path_of(name),
+                 "nova-bf/pyproject.toml", "pyproject.toml", rel,
                  "tests/test_launch.py", "baselines/cuvs/patches/0002-cutile-opt-out.diff"):
         assert need in files, need
     assert not any(f.startswith("results/") or "__pycache__" in f or f.endswith(".so") for f in files)
@@ -143,20 +144,20 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
 def test_dirty_tree_is_refused_and_nothing_is_written(tmp_path):
     if not L.dirty_paths(L.shipped_paths({"name": "dense_coyo"})):
         pytest.skip("the checkout is clean")
-    p = bench("launch", os.path.join(CB, E.path_of("dense_coyo")), "--dry-run", "--results", str(tmp_path))
+    p = bench("launch", E.path_of("dense_coyo"), "--dry-run", "--results", str(tmp_path))
     assert p.returncode == 2 and "REFUSING" in p.stderr and "--allow-dirty" in p.stderr
     assert not os.listdir(tmp_path)
 
 
 def test_placeholders_refused_and_a_sweep_launches_with_job_sweep(tmp_path):
-    p = bench("launch", os.path.join(CB, E.path_of("filtered_structured")), "--dry-run", "--allow-dirty",
-              "--results", str(tmp_path))
+    p = bench("launch", E.path_of("filtered_structured"), "--dry-run", "--allow-dirty",
+              "--set", "io.files_in_flight=TODO", "--results", str(tmp_path))
     assert p.returncode == 2 and "TODO" in p.stderr
     assert "an io sweep over io.*" in p.stderr
     sw = os.path.join(EXP, "sweeps", "filtered_structured_io.yaml")
     p = bench("launch", sw, "--dry-run", "--allow-dirty", "--results", str(tmp_path / "t"))
     assert p.returncode == 2 and "--job sweep" in p.stderr
-    p = bench("launch", os.path.join(CB, E.path_of("dense_coyo")), "--job", "sweep", "--dry-run",
+    p = bench("launch", E.path_of("dense_coyo"), "--job", "sweep", "--dry-run",
               "--allow-dirty", "--results", str(tmp_path / "t"))
     assert p.returncode == 2 and "not a sweep file" in p.stderr
     p = bench("launch", sw, "--job", "sweep", "--dry-run", "--allow-dirty",
@@ -171,7 +172,7 @@ def test_placeholders_refused_and_a_sweep_launches_with_job_sweep(tmp_path):
 
 
 def test_s3_writes_outside_the_out_prefix_are_refused(tmp_path):
-    p = bench("launch", os.path.join(CB, E.path_of("dense_coyo")), "--dry-run", "--allow-dirty",
+    p = bench("launch", E.path_of("dense_coyo"), "--dry-run", "--allow-dirty",
               "--set", "novabf_output=${READ}/coyo", "--results", str(tmp_path))
     assert p.returncode == 2 and "${WRITE} only" in p.stderr
 
@@ -179,7 +180,7 @@ def test_s3_writes_outside_the_out_prefix_are_refused(tmp_path):
 def test_a_missing_data_source_is_refused_before_sky(tmp_path, fake_cloud):
     """a prep step's refusal (bench/prep/steps.py) exits 2 like a launch refusal; no sky call"""
     env, log = fake_cloud
-    p = bench("launch", os.path.join(CB, E.path_of("dense_pes2o")), "--allow-dirty", "--results",
+    p = bench("launch", E.path_of("dense_pes2o"), "--allow-dirty", "--results",
               str(tmp_path / "r"), "--data-src", f"PES2O_QUERIES={tmp_path / 'nope.parquet'}", env=env)
     assert p.returncode == 2, p.stderr
     assert "bench launch: data source " in p.stderr and "--data-src PES2O_QUERIES=PATH" in p.stderr
@@ -205,7 +206,7 @@ def test_a_launch_calls_sky_follows_the_job_and_syncs_back(tmp_path, fake_cloud)
     --workdir STAGE --secret ...` command, `sky logs`, then the three rsyncs."""
     env, log = fake_cloud
     res = tmp_path / "res"
-    p = bench("launch", os.path.join(CB, E.path_of("dense_coyo")), "--allow-dirty", "--results", str(res),
+    p = bench("launch", E.path_of("dense_coyo"), "--allow-dirty", "--results", str(res),
               env=env)
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     c = calls(log)
@@ -417,7 +418,7 @@ def test_sync_fails_when_the_synced_run_failed_or_none_arrived(tmp_path, capsys)
 
 def test_a_launch_whose_run_failed_exits_non_zero(tmp_path, fake_cloud):
     env, log = fake_cloud
-    p = bench("launch", os.path.join(CB, E.path_of("dense_coyo")), "--allow-dirty", "--results",
+    p = bench("launch", E.path_of("dense_coyo"), "--allow-dirty", "--results",
               str(tmp_path / "res"), env={**env, "FAKE_RUN_FAILS": "1"})
     assert p.returncode == 1, p.stdout[-2000:] + p.stderr[-2000:]
     assert "the launched run FAILED" in p.stderr and "excluded: exit status 1" in p.stderr
@@ -428,7 +429,7 @@ def test_allow_dirty_refuses_another_rev(tmp_path):
     prev = subprocess.run(["git", "-C", LA.REPO, "rev-parse", "HEAD~1"], capture_output=True, text=True)
     if prev.returncode != 0:
         pytest.skip("no parent commit")
-    p = subprocess.run([sys.executable, "-m", "bench", "launch", os.path.join(CB, E.path_of("dense_coyo")),
+    p = subprocess.run([sys.executable, "-m", "bench", "launch", E.path_of("dense_coyo"),
                         "--dry-run", "--allow-dirty", "--rev", "HEAD~1", "--results", str(tmp_path)],
                        cwd=CB, capture_output=True, text=True)
     assert p.returncode == 2 and "is not HEAD" in p.stderr
@@ -510,7 +511,7 @@ def test_the_stage_lists_its_own_files_and_move_strays_is_opt_in(tmp_path, fake_
     run = yaml.safe_load(open(os.path.join(d, "task.yaml")))["run"].splitlines()
     assert L.STRAY_LINE not in run
     assert json.load(open(os.path.join(d, "launch.json")))["move_strays"] is False
-    e = E.load(os.path.join(CB, E.path_of("dense_coyo")))
+    e = E.load(E.path_of("dense_coyo"))
     run = L.run_block(e, "experiments/dense/coyo.yaml", "run", [], move_strays=True).splitlines()
     i = run.index(L.STRAY_LINE)
     assert run[i - 1] == L.PATHS_LINE and "STEP build" in " ".join(run[i + 1:i + 3])

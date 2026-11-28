@@ -109,6 +109,12 @@ def _pool_bytes(backend, n):
     return backend
 
 
+def mv_block_bytes(args):
+    """--mv-block-mib in bytes (0 = one GPU block per file)."""
+    mib = getattr(args, "mv_block_mib", None)
+    return (pylate_engine.MV_BLOCK_DEFAULT_MIB if mib is None else mib) << 20
+
+
 def make_backend(args, dtype):
     if getattr(args, "modality", "dense") == "multivector":
         if args.backend == "cpu":
@@ -117,7 +123,8 @@ def make_backend(args, dtype):
                                metric=args.metric, max_bytes=args.pylate_max_mib << 20,
                                rerank_results=getattr(args, "pylate_rerank_results", None)
                                or "device",
-                               query_buckets=getattr(args, "pylate_query_buckets", None) or 1)
+                               query_buckets=getattr(args, "pylate_query_buckets", None) or 1,
+                               block_bytes=mv_block_bytes(args))
     if getattr(args, "modality", "dense") == "sparse":
         if args.backend == "cpu":
             return cpu_reference.SparseCpuBackend(args.k, metric=args.metric)
@@ -197,6 +204,15 @@ def parse_args(argv=None):
                          "query batches / document ranges to it; the rerank modes call "
                          "rerank once per candidate range that fits it (one call when the "
                          "block does); recorded in pylate_batches")
+    ap.add_argument("--mv-block-mib", type=int, default=None, metavar="MIB",
+                    help="--backend pylate: the largest GPU block, MiB of packed bytes "
+                         f"(default {pylate_engine.MV_BLOCK_DEFAULT_MIB}): a larger multi-vector "
+                         "file is searched as consecutive document ranges of at most this "
+                         "size (a single larger document is a range of its own), each "
+                         "uploaded straight from the reader's buffer and merged like a "
+                         "file, so --h2d-overlap holds two such blocks, not two files. "
+                         "Same results; 0 = one block per file. Recorded in pylate_batches "
+                         "(mv_block=)")
     ap.add_argument("--pylate-query-buckets", type=int, default=None, metavar="N",
                     help="--backend pylate --pylate-mode scores-batched: cut the "
                          "length-sorted queries into N equal-count buckets, each planned "
@@ -465,6 +481,10 @@ def parse_args(argv=None):
             ap.error("--pylate-max-mib must be >= 1")
         if args.pylate_max_mib is None:
             args.pylate_max_mib = pylate_engine.PYLATE_DEFAULT_MAX_MIB
+        if args.mv_block_mib is not None and args.mv_block_mib < 0:
+            ap.error("--mv-block-mib must be >= 0 (0 = one block per file)")
+        if args.mv_block_mib is None:
+            args.mv_block_mib = pylate_engine.MV_BLOCK_DEFAULT_MIB
         if args.pylate_query_buckets is not None:
             if args.pylate_query_buckets < 1:
                 ap.error("--pylate-query-buckets must be >= 1")
@@ -480,9 +500,10 @@ def parse_args(argv=None):
         elif args.pylate_rerank_results is None:
             args.pylate_rerank_results = "device"
     elif any(v is not None for v in (args.pylate_mode, args.pylate_max_mib,
-                                     args.pylate_rerank_results, args.pylate_query_buckets)):
+                                     args.pylate_rerank_results, args.pylate_query_buckets,
+                                     args.mv_block_mib)):
         ap.error("--pylate-mode / --pylate-max-mib / --pylate-rerank-results / "
-                 "--pylate-query-buckets are --backend pylate options")
+                 "--pylate-query-buckets / --mv-block-mib are --backend pylate options")
     if args.backend == "spare" and args.spare_max_mib is None:
         args.spare_max_mib = spare_engine.SPARE_DEFAULT_MAX_MIB
     if args.backend in ("cuvs", "spare", "pylate") and args.temp_mem is not None:
@@ -1079,11 +1100,13 @@ def _main(argv=None):
             "spare_events": spare_engine.spare_events_str(args),
             # --sparse-project: off / query-vocab for sparse rows, n/a otherwise
             "sparse_project": args.sparse_project if is_sparse else "n/a",
-            # PyLate: its mode, and scores-batched's per-block scratch budget
+            # PyLate: its mode, its per-call scratch budget, scores-batched's query
+            # buckets and the GPU block cap (--mv-block-mib; 0 = one block per file)
             "pylate_mode": args.pylate_mode if args.backend == "pylate" else "n/a",
             "pylate_batches": (f"max_bytes={args.pylate_max_mib}MiB" +
                                (",per-query" if pylate_engine.pylate_released(args.pylate_mode) else
-                                f",query_buckets={args.pylate_query_buckets}"))
+                                f",query_buckets={args.pylate_query_buckets}") +
+                               f",mv_block={args.mv_block_mib}MiB")
                               if args.backend == "pylate" else "n/a",
             # the rerank modes' --pylate-rerank-results (device / host); n/a otherwise
             "pylate_rerank_results": (args.pylate_rerank_results

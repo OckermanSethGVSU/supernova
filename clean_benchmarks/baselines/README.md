@@ -21,7 +21,7 @@ The environment uses PyTorch 2.15.0+cu132 and CUDA 13.2. Each library retains it
 
 **SPARe:** The original library is unchanged. We added batched versions of its dot-product and iterative search methods, preserving the original scoring and top-k operations. We also added a version of the original iterative method that removes per-term GPU synchronization. The original implementations are benchmarked separately.
 
-**PyLate:** The original library is unchanged. We added batched exhaustive MaxSim search using PyLate's scoring functions. We also benchmark the original reranking implementation and a version with corrected padding. The original zero padding can produce incorrect MaxSim scores. All modes use float32.
+**PyLate:** The original library is unchanged. We added batched exhaustive MaxSim search using PyLate's scoring functions and a mode that avoids a padding bug. All modes use float32.
 
 ## Known Limitation
 

@@ -7,7 +7,7 @@ dense scorer.
 
 Corpus files are streamed in bounded batches to limit memory usage.
 Scoring uses PyArrow and NumPy independently of the benchmarked systems,
-with optional GPU acceleration via PyTorch for dense reference scans.
+with optional GPU acceleration via PyTorch for the reference scans.
 
 Exhaustive reference results are cached on disk.
 """
@@ -15,8 +15,10 @@ Exhaustive reference results are cached on disk.
 from __future__ import annotations
 
 import copy
+import contextlib
 import hashlib
 import json
+import math
 import os
 import tempfile
 
@@ -29,7 +31,51 @@ PAIR_CELLS = 1 << 24      # (pairs x dims) float64 cells per scoring chunk (128 
 STREAM_BATCH_BYTES = 4 << 20    # stored bytes of one streamed batch of a corpus file
 STREAM_BUFFER_BYTES = 32 << 20  # bytes read at a time from a corpus file (one ranged GET on S3)
 READ_GROUPS = 16                # needed row groups read at once (one S3 stream each)
-BIG_GROUP_BYTES = 512 << 20     # a row group this large (one per file, e.g. FineWeb) is streamed
+BIG_GROUP_BYTES = 512 << 20     # a row group whose read column is this large is streamed
+READ_FILES = 8                  # single-row-group files read at once (pairs, scan prefetch)
+READ_BUDGET_BYTES = 4 << 30     # memory all reads in flight may hold together
+READ_COPIES = 6                 # a whole-row-group read holds up to this many copies of its column
+COPY_PART_BYTES = 32 << 20      # one ranged GET of a local column copy (local_column)
+COPY_GETS = 32                  # ranged GETs in flight per copy ($BENCH_CHECK_COPY_GETS)
+LARGE_FILES = 4                 # large-column files scored at once ($BENCH_CHECK_LARGE_FILES)
+PAIR_ROW_COPIES = 10            # memory of a needed row while rescored: this many of its stored bytes
+
+
+def _setting(name, default) -> int:
+    """$name as a whole number >= 1, else ``default`` when unset or empty: read when used, so a
+    bad value fails the checks that use it with a clear message, never an unrelated command."""
+    v = os.environ.get(name, "").strip()
+    if not v:
+        return default
+    try:
+        n = int(v)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"${name}={v!r}: a whole number >= 1")
+    return n
+
+
+def _mem_available() -> int | None:
+    """Bytes of memory available to start new work (MemAvailable); None if unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) << 10
+    except OSError:
+        pass
+    return None
+COPY_DIR_ENV = "BENCH_CHECK_TMP"  # where local column copies go (default: the system temp dir)
+
+
+def read_window(col_bytes, cap) -> int:
+    """How many whole-column reads to keep in flight: at most ``cap``, at most the checks'
+    thread count (check.run sets Arrow's CPU count to check_threads), and few enough that their
+    peak memory (READ_COPIES copies of a ``col_bytes`` column each) fits READ_BUDGET_BYTES."""
+    import pyarrow as pa
+    fit = READ_BUDGET_BYTES // max(1, READ_COPIES * int(col_bytes))
+    return max(1, min(cap, pa.cpu_count(), fit))
 SPARE = 32                # reference rows kept past k (deep tie groups)
 CACHE_VERSION = 4         # bump when the reference's meaning changes (old cache files then miss)
 DEVICE_ENV = "BENCH_CHECK_DEVICE"   # auto | cpu | cuda | torch-cpu (scan_device)
@@ -42,19 +88,23 @@ def gamma(m: int) -> float:
 
 
 # ---------------------------------------------------------------------------------------------
-# where the dense reference scan computes its score tiles
+# where the reference scans (dense, sparse, multivector) compute their score tiles
 # ---------------------------------------------------------------------------------------------
 def scan_device():
-    """(name, (torch, device) or None) for the dense reference scan, from BENCH_CHECK_DEVICE:
+    """(name, (torch, device) or None) for the reference scans (every modality), from
+    BENCH_CHECK_DEVICE:
       auto       (default) CUDA when torch sees a GPU, else numpy
       cpu        numpy (the code path every check used before the GPU path)
       cuda       torch on the GPU; refused when torch sees none
       torch-cpu  the torch code path on the CPU (to test it without a GPU)
     The torch path (Dense._torch_tile) keeps everything of a file on the device: float64 score
-    tiles, masks, score - bound and both running top-K lists (_device_merge); the lists come back
-    once per file. Its scores are the device's float64 GEMM, not numpy's: they can differ from
-    the numpy path in the last bits (~1e-16 relative), so rows tied to that precision can come
-    out in another order; ties among EQUAL device values go to the lowest id, deterministically."""
+    tiles, masks, score - bound and both running top-K lists (_device_gate_merge); the lists come
+    back once per file. Sparse.scan_file does the same with a sparse x dense product
+    (Sparse._torch_scan), and MultiVector with float64 token products (MultiVector._torch_scan),
+    every pair scored in float64 as on the numpy path. The
+    scores are the device's float64 arithmetic, not numpy's: they can differ from the numpy
+    path in the last bits (~1e-16 relative), so rows tied to that precision can come out in another order; ties among EQUAL
+    device values go to the lowest id, deterministically."""
     want = os.environ.get(DEVICE_ENV, "auto") or "auto"
     if want not in ("auto", "cpu", "cuda", "torch-cpu"):
         raise ValueError(f"{DEVICE_ENV}={want!r}: auto | cpu | cuda | torch-cpu")
@@ -73,11 +123,12 @@ def scan_device():
     return "cpu", None
 
 
-def _device_merge(torch, rv, ri, v, r0):
+def _device_merge(torch, rv, ri, v, r0, ids=None):
     """One tile merged into running top-K lists, on the device. ``rv, ri`` (nq, K): the running
     values and ids (best first, ties to the lowest id, empty slots (-inf, -1)); ``v`` (nq, w): the
     tile's values of rows r0 .. r0 + w - 1 (-inf = not a candidate, NaN read as -inf), all ids
-    above the running ones. -> the new (values, ids), same rules.
+    above the running ones; or, with ``ids`` (nq, w), the values of those rows, ids ascending
+    along each query and above the running ones. -> the new (values, ids), same rules.
 
     float64 leaves no spare bits to pack an id into a sort key, so two steps: (1) pick exactly K
     entries per query, every value above the K-th largest plus the first (lowest position) of
@@ -98,10 +149,36 @@ def _device_merge(torch, rv, ri, v, r0):
     pos = take.nonzero()[:, 1].view(nq, K)             # exactly K per query, in position order
     del take
     sv = vals.gather(1, pos)
-    si = torch.where(pos < K, ri.gather(1, pos.clamp(max=K - 1)), pos - K + r0)
+    new = pos - K + r0 if ids is None else ids.gather(1, (pos - K).clamp(min=0))
+    si = torch.where(pos < K, ri.gather(1, pos.clamp(max=K - 1)), new)
     o = torch.sort(sv, dim=1, descending=True, stable=True).indices
     sv, si = sv.gather(1, o), si.gather(1, o)
     return sv, torch.where(sv > float("-inf"), si, -1)
+
+
+def _device_gate_merge(torch, rv, ri, v, r0, seed=None):
+    """_device_merge with the shortcut RunningTopK takes on the CPU: the same result, far less
+    work once the lists are full. Until every list holds K rows, the whole tile is merged. After
+    that only the tile's values strictly above a query's K-th can enter (a tie with the K-th
+    loses to it, the tile's ids being higher), so only those are merged: the tile's top m per
+    query, m the largest such count of any query, put back in id order, the ones not above the
+    K-th set to -inf (topk picks which equal values it returns in no fixed order).
+    ``seed`` (nq,): a value per query that no row of this tile can enter the final list at or
+    below (build_reference's global K-th, all earlier files having lower ids); -inf for none."""
+    kth = rv[:, -1:]
+    if seed is not None:
+        kth = torch.maximum(kth, seed[:, None])
+    if not len(kth) or not bool(torch.isfinite(kth).all()):
+        return _device_merge(torch, rv, ri, v, r0)
+    v = torch.where(torch.isnan(v), float("-inf"), v)
+    m = int((v > kth).sum(dim=1).max())
+    if m == 0:
+        return rv, ri
+    tv, ti = torch.topk(v, m, dim=1, sorted=False)
+    ti, o = torch.sort(ti, dim=1)
+    tv = tv.gather(1, o)
+    tv = torch.where(tv > kth, tv, float("-inf"))
+    return _device_merge(torch, rv, ri, tv, r0, ids=ti + r0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -192,7 +269,7 @@ class Dense:
         """The numpy tile loop of scan_file on a torch device, in query chunks of
         TORCH_TILE_CELLS scores: the rows widened, the float64 scores (GEMM), the masks
         (non-finite rows / scores, the filter -> -inf), score - bound as Dense.bound computes it,
-        and the merge into the running lists (_device_merge), all on the device; nothing comes
+        and the merge into the running lists (_device_gate_merge), all on the device; nothing comes
         back per tile. ``lists``: [[values, ids], [values, ids]] (nq, K) device tensors, by score
         and by score - bound, updated in place. ``x``: the tile's rows in the stored dtype
         (float32 / float16), copied to the device as they are (half the bytes of float64, or a
@@ -227,7 +304,7 @@ class Dense:
             # the bound as Dense.bound computes it: g, or (g * ||q||) * ||x||
             p = s - (self.g if self.unit else (self.g * qn[q0:q1, None]) * xn_d[None, :])
             for (V, I), v in zip(lists, (s, p)):
-                V[q0:q1], I[q0:q1] = _device_merge(torch, V[q0:q1], I[q0:q1], v, r0)
+                V[q0:q1], I[q0:q1] = _device_gate_merge(torch, V[q0:q1], I[q0:q1], v, r0)
             del s, p
         del x_d, fin_d
         return xn_d
@@ -248,8 +325,9 @@ class Dense:
         ``dev`` (torch, device), from scan_device: the tiles scored and both lists kept there
         (_torch_tile), copied back once at the end of the file; None: numpy."""
         import pyarrow.parquet as pq
-        with pq.ParquetFile(path, filesystem=fs, buffer_size=STREAM_BUFFER_BYTES,
-                            pre_buffer=False) as pf:
+        with local_column(path, fs, self.vcol) as (rpath, rfs), \
+                pq.ParquetFile(rpath, filesystem=rfs, buffer_size=STREAM_BUFFER_BYTES,
+                               pre_buffer=False) as pf:
             nr = pf.metadata.num_rows
             n = len(self.q)
             byD, byP = RunningTopK(n, K), RunningTopK(n, K)   # by score; by score - bound
@@ -324,19 +402,29 @@ class RunningTopK:
     merged in one go when PENDING_MAX of them have gathered, or at flush(). Admitting against a
     K-th that is not yet updated only admits more, and the merge is an exact top-K of the union,
     so the lists equal the full selection's, at a fraction of its cost (a sort per tile of the
-    whole list was most of the scan's time)."""
+    whole list was most of the scan's time).
+
+    ``seed`` (n,): per query, a value that no row fed here can enter the caller's final list at
+    or below (build_reference's global K-th over the earlier files, whose ids are all lower; -inf
+    for a query whose global list is not full). The gate then uses the larger of it and the
+    list's own K-th, so a small file (one tile) skips the full selection too. The lists are then
+    no longer this file's own top-K, but merging them into the global lists gives the same
+    result as without the seed."""
 
     PENDING_MAX = 1 << 21
 
-    def __init__(self, n, K):
+    def __init__(self, n, K, seed=None):
         self.K = K
         self.A = np.full((n, K), -np.inf)
         self.AI = np.full((n, K), -1, np.int64)
+        self.seed = None if seed is None else np.asarray(seed, np.float64)
         self._q, self._i, self._v, self._n = [], [], [], 0
 
     def add(self, q0, q1, v, r0):
         K = self.K
         kth = self.A[q0:q1, K - 1]
+        if self.seed is not None:
+            kth = np.maximum(kth, self.seed[q0:q1])
         if not np.isfinite(kth).all():            # a list not yet full (an empty slot is -inf)
             dd, ii = O._topk_rows(v, K)
             ii = np.where(ii >= 0, ii + r0, -1)
@@ -387,6 +475,7 @@ SCAN_CELLS = 1 << 22      # float64 (query x row) scores per ragged scan tile (3
 SPARSE_PAIRS = 1 << 16    # sparse pairs scored at once
 MV_TILE_CELLS = 1 << 22   # float64 token scores per maxsim_matrix tile
 MV_PAIR_TOKENS = 1 << 14  # query tokens gathered at once for one document's pairs
+MV_BLOCK_BYTES = 1 << 30  # float64 bytes of the doc tokens one torch multivector block holds
 
 
 class _Block:
@@ -421,19 +510,25 @@ class _Ragged:
         cols = [c for _, _, c in needed_arrays(self, path, fs, local)]
         return self.pairs(self.decode(pa.concat_arrays(cols), path), qi, inv)
 
-    def scan_file(self, path, fs, K, allowed=None):
+    def scan_file(self, path, fs, K, allowed=None, dev=None, seed=None):
         """As Dense.scan_file (D, I, P, PI, aux of the file's rows, rows), each streamed batch
-        decoded and scored in tiles of at most SCAN_CELLS scores. No filter (dense only).
-        Always numpy / scipy on the CPU: sparse and MaxSim scores have no GPU path here."""
+        decoded and scored in tiles of at most SCAN_CELLS scores, both lists kept by RunningTopK
+        (tiles of one query chunk arrive in row order, as it needs). No filter (dense only).
+        ``seed``: (by score, by score - bound) per query, RunningTopK's seed (build_reference's
+        global K-th of each list), or None. ``dev`` (torch, device), from scan_device: the torch
+        path (Sparse._torch_scan, MultiVector._torch_scan), else numpy / scipy."""
         import pyarrow.parquet as pq
         if allowed is not None:
             raise ValueError("a filter applies to dense rows only")
+        if dev is not None:
+            return self._torch_scan(path, fs, K, dev, seed)
         n = self.n
-        with pq.ParquetFile(path, filesystem=fs, buffer_size=STREAM_BUFFER_BYTES,
-                            pre_buffer=False) as pf:
+        with local_column(path, fs, self.vcol) as (rpath, rfs), \
+                pq.ParquetFile(rpath, filesystem=rfs, buffer_size=STREAM_BUFFER_BYTES,
+                               pre_buffer=False) as pf:
             nr = pf.metadata.num_rows
-            D, P = np.full((n, K), -np.inf), np.full((n, K), -np.inf)
-            I, PI = np.full((n, K), -1, np.int64), np.full((n, K), -1, np.int64)
+            sD, sP = seed if seed is not None else (None, None)
+            byD, byP = RunningTopK(n, K, sD), RunningTopK(n, K, sP)   # by score; by score - bound
             aux = np.zeros(nr)
             step = max(1, SCAN_CELLS // max(1, min(n, O.Q_CHUNK)))
             r0 = 0
@@ -450,14 +545,17 @@ class _Ragged:
                         s = self.scores(blk, q0, q1, a, z)
                         s = np.where(blk.fin[None, a:z] & np.isfinite(s), s, -np.inf)
                         p = s - self.bound(np.arange(q0, q1)[:, None], blk.aux[None, a:z])
-                        for (A, AI), v in (((D, I), s), ((P, PI), p)):
-                            dd, ii = O._topk_rows(v, K)
-                            ii = np.where(ii >= 0, ii + r0 + a, -1)
-                            A[q0:q1], AI[q0:q1] = O._merge_topk(A[q0:q1], AI[q0:q1], dd, ii, K)
+                        byD.add(q0, q1, s, r0 + a)
+                        byP.add(q0, q1, p, r0 + a)
                 r0 += blk.rows
+            byD.flush()
+            byP.flush()
             if r0 != nr:
                 raise ValueError(f"{path}: streamed {r0} rows, its footer {nr}")
-        return D, I, P, PI, aux, nr
+        return byD.A, byD.AI, byP.A, byP.AI, aux, nr
+
+    def _torch_scan(self, path, fs, K, dev, seed):
+        raise ValueError(f"{type(self).__name__}: no torch scan (set {DEVICE_ENV}=cpu)")
 
 
 def _row_finite(values, lengths):
@@ -496,12 +594,140 @@ class Sparse(_Ragged):
                                shape=(self.n, self.ncols))
         self.qnorm = F.row_norms(self.Q)
         self.nq = np.diff(q.indptr).astype(np.int64)
+        self._qdev = None      # (device, the projected queries on it), for the torch scan
 
     def subset(self, qs):
         """The same scorer over queries ``qs`` only (run_problems still sees every query)."""
         c = copy.copy(self)
         c.Q, c.qnorm, c.nq, c.n = self.Q[qs], self.qnorm[qs], self.nq[qs], len(qs)
+        c._qdev = None
         return c
+
+    def _torch_queries(self, dev):
+        """The queries on the device, projected onto their own vocabulary: the U distinct columns
+        any query stores, in ascending order. -> (lut, L, U, QT, qn, nq, gq): ``lut`` (L,) maps a
+        column to its place in that vocabulary or -1 (a column >= L is in no query); ``QT``
+        (U, n) float64, the queries' values (duplicates summed) as dense columns, so a row's
+        score is its projected values times QT; the norms, nonzero counts and the ip bound's
+        per-query factor gamma(nq + 8) ||q||. Cached per device."""
+        torch, where = dev
+        if self._qdev is None or self._qdev[0] != where:
+            import scipy.sparse as sp
+            Q = self.Q.tocsr(copy=True)
+            Q.sum_duplicates()
+            vocab = np.unique(Q.indices).astype(np.int64)
+            U = len(vocab)
+            L = int(vocab[-1]) + 1 if U else 0
+            lut = np.full(L, -1, np.int64)
+            lut[vocab] = np.arange(U)
+            QT = sp.csr_matrix((Q.data, lut[Q.indices], Q.indptr), shape=(self.n, U)).T.toarray()
+            t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(where)  # noqa: E731
+            self._qdev = (where, (t(lut), L, U, t(QT), t(self.qnorm), t(self.nq),
+                                  t(gamma(self.nq + 8) * self.qnorm)))
+        return self._qdev[1]
+
+    def _torch_decode(self, dev, col, path, L):
+        """One streamed batch decoded for the torch scan. On the CPU only the harness's decode
+        (table_csr: its checks and one copy); its CSR goes to the device in the stored dtype, and
+        there, with the numpy path's definitions: ``fin`` (no NaN / inf value), the duplicates of
+        a row summed (a stable sort of (row, column) keys, then a sum per run of equal keys), its
+        norm, ``aux`` (ip: the norm, cosine: the stored count, a non-candidate's 0), and the row
+        projected onto the queries' vocabulary as a CSR (crow, col, val) of sorted, unique
+        columns. Sorting and segment sums keep every float64 sum in a fixed order."""
+        import pyarrow as pa
+        from bench.data.formats import sparse as F
+        torch, where = dev
+        c = F.unpack(F.table_csr(pa.table({"v": col}), "v"))
+        rows = c.n_rows
+        f64, i64 = torch.float64, torch.int64
+        crow = torch.from_numpy(c.indptr.astype(np.int64)).to(where)
+        idx = torch.from_numpy(np.ascontiguousarray(c.indices)).to(where).to(i64)
+        val = torch.from_numpy(np.ascontiguousarray(c.values)).to(where).to(f64)
+        nx = crow[1:] - crow[:-1]                       # stored nonzeros, duplicates included
+        rid = torch.repeat_interleave(torch.arange(rows, device=where), nx)
+        bad = torch.zeros(rows, dtype=i64, device=where).index_add_(0, rid, (~torch.isfinite(val)).to(i64))
+        fin = bad == 0
+        W = max(L, c.n_cols, 1)
+        key, o = torch.sort(rid * W + idx, stable=True)
+        first = torch.ones(len(key), dtype=torch.bool, device=where)
+        first[1:] = key[1:] != key[:-1]
+        starts = first.nonzero().squeeze(1)
+        runs = torch.diff(torch.cat([starts, torch.tensor([len(key)], dtype=i64, device=where)]))
+        u = torch.segment_reduce(val[o], "sum", lengths=runs, initial=0.0) if len(key) else val
+        ukey = key[starts]
+        urow, ucol = ukey // W, ukey % W
+        xn = torch.segment_reduce(u * u, "sum", lengths=torch.bincount(urow, minlength=rows),
+                                  initial=0.0).sqrt() \
+            if len(u) else torch.zeros(rows, dtype=f64, device=where)
+        aux = torch.where(fin, nx.to(f64) if self.unit else xn, 0.0)
+        lut = self._torch_queries(dev)[0]
+        pc = torch.where(ucol < L, lut[ucol.clamp(max=max(L - 1, 0))], -1) if L else \
+            torch.full_like(ucol, -1)
+        keep = pc >= 0
+        pcrow = torch.zeros(rows + 1, dtype=i64, device=where)
+        pcrow[1:] = torch.cumsum(torch.bincount(urow[keep], minlength=rows), 0)
+        return rows, fin, nx, xn, aux, pcrow, pc[keep], u[keep]
+
+    def _torch_scan(self, path, fs, K, dev, seed):
+        """scan_file on a torch device: per batch _torch_decode, then per tile of
+        TORCH_TILE_CELLS scores the float64 scores (the tile's projected rows as a sparse CSR
+        times QT), cosine's division by both norms iff nonzero, the masks (non-finite rows /
+        scores -> -inf), score - bound as Sparse.bound computes it, and both running lists
+        (_device_gate_merge, with the seed), all on the device; the lists and aux come back once
+        per file. Scores can differ from scipy's in the last bits (another summation order)."""
+        import warnings
+        import pyarrow.parquet as pq
+        torch, where = dev
+        lut, L, U, QT, qn, nqd, gq = self._torch_queries(dev)
+        n = self.n
+        lists = [[torch.full((n, K), float("-inf"), dtype=torch.float64, device=where),
+                  torch.full((n, K), -1, dtype=torch.int64, device=where)] for _ in range(2)]
+        seeds = (None, None) if seed is None else \
+            tuple(torch.from_numpy(np.ascontiguousarray(s, np.float64)).to(where) for s in seed)
+        rt = max(1, TORCH_TILE_CELLS // max(1, n))
+        auxs = []
+        with local_column(path, fs, self.vcol) as (rpath, rfs), \
+                pq.ParquetFile(rpath, filesystem=rfs, buffer_size=STREAM_BUFFER_BYTES,
+                               pre_buffer=False) as pf:
+            nr = pf.metadata.num_rows
+            r0 = 0
+            for b in scan_batches(pf, path, fs, self.vcol, self.stream_width(pf)):
+                if not len(b):
+                    continue
+                rows, fin, nx, xn, aux, pcrow, pcol, pval = self._torch_decode(dev, b, path, L)
+                del b
+                auxs.append(aux)
+                cut = pcrow.cpu().numpy()
+                for a in range(0, rows, rt):
+                    z = min(rows, a + rt)
+                    lo, hi = int(cut[a]), int(cut[z])
+                    if U and hi > lo:
+                        with warnings.catch_warnings():   # torch calls sparse CSR "beta"
+                            warnings.simplefilter("ignore")
+                            Xt = torch.sparse_csr_tensor(pcrow[a:z + 1] - lo, pcol[lo:hi], pval[lo:hi],
+                                                         size=(z - a, U), check_invariants=False)
+                            s = (Xt @ QT).T.contiguous()
+                    else:      # no stored column of these rows is in any query
+                        s = torch.zeros((n, z - a), dtype=torch.float64, device=where)
+                    assert s.dtype == torch.float64
+                    if self.unit:   # as Sparse._cos: divided by each norm iff it is nonzero
+                        s = s / torch.where(qn > 0, qn, 1.0)[:, None]
+                        s = s / torch.where(xn[a:z] > 0, xn[a:z], 1.0)[None, :]
+                    s = torch.where(fin[None, a:z] & torch.isfinite(s), s, float("-inf"))
+                    if self.unit:   # gamma(2 nq + nx + 8), as Sparse.bound
+                        m = 2 * nqd[:, None] + aux[None, a:z] + 8
+                        p = s - m * U32 / (1.0 - m * U32)
+                    else:           # (gamma(nq + 8) ||q||) ||x||, as Sparse.bound
+                        p = s - gq[:, None] * aux[None, a:z]
+                    for (V, I), v, sd in zip(lists, (s, p), seeds):
+                        V[:], I[:] = _device_gate_merge(torch, V, I, v, r0 + a, sd)
+                    del s, p
+                r0 += rows
+            if r0 != nr:
+                raise ValueError(f"{path}: streamed {r0} rows, its footer {nr}")
+        (D, I), (P, PI) = ((v.cpu().numpy(), i.cpu().numpy()) for v, i in lists)
+        aux = torch.cat(auxs).cpu().numpy() if auxs else np.zeros(nr)
+        return D, I, P, PI, aux, nr
 
     def bound(self, qi, aux):
         qi = np.asarray(qi, np.int64)
@@ -590,6 +816,7 @@ class MultiVector(_Ragged):
         tn = np.sqrt(np.einsum("ij,ij->i", t, t))
         self.qsum = np.bincount(np.repeat(np.arange(self.n), self.T), weights=tn, minlength=self.n)
         self.g = gamma(2 * self.d + 8)
+        self._qdev = None      # (device, the queries on it), for the torch scan
 
     def subset(self, qs):
         """The same scorer over queries ``qs`` only (their tokens gathered in that order)."""
@@ -598,7 +825,7 @@ class MultiVector(_Ragged):
         c.T = self.T[qs]
         c.qoff = np.concatenate([[0], np.cumsum(c.T)]).astype(np.int64)
         c.qtok = self.qtok[np.repeat(self.qoff[qs] - c.qoff[:-1], c.T) + np.arange(c.qoff[-1])]
-        c.qsum, c.n = self.qsum[qs], len(qs)
+        c.qsum, c.n, c._qdev = self.qsum[qs], len(qs), None
         return c
 
     def bound(self, qi, aux):
@@ -658,6 +885,141 @@ class MultiVector(_Ragged):
                 e[part] = np.where(np.isfinite(s), s, -np.inf)
         return e, blk.aux[inv]
 
+    # -- the torch scan: every pair's MaxSim in float64 on the device ---------------------------
+    def _torch_queries(self, dev):
+        """The queries on the device, cached per device: ``q64`` the float64 tokens (cosine: the
+        unit tokens, as self.qtok), ``T`` the token counts, and per query ``fb``, the factor of
+        MultiVector.bound (B = fb * aux, the same float64 operations)."""
+        torch, where = dev
+        if self._qdev is None or self._qdev[0] != where:
+            f32 = self.g + gamma(self.T)                       # as MultiVector.bound
+            fb = f32 * self.T if self.unit else f32 * self.qsum
+            t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(where)  # noqa: E731
+            self._qdev = (where, _Block(q64=t(self.qtok.reshape(-1, self.d)), T=t(self.T), fb=t(fb)))
+        return self._qdev[1]
+
+    def _torch_scan(self, path, fs, K, dev, seed):
+        """scan_file on a torch device: every (query, doc) pair scored in float64, as the numpy
+        scan does (token dots, max over each doc's tokens, sum over each query's tokens), and
+        merged into both lists the same way; the same lists (ids, tie order; values up to float64
+        rounding of another summation order). The file is decoded in blocks of about
+        MV_BLOCK_BYTES of float64 tokens and at most about TORCH_TILE_CELLS (query, doc) pairs
+        (_torch_block). ``seed`` as RunningTopK's: a row at or below the global K-th of the
+        earlier files (whose ids are all lower) cannot enter. Non-candidates (a doc with no
+        token or a NaN / inf value, a query with no token) are -inf, as on the numpy path."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from bench.data.formats import multivector as F
+        torch, where = dev
+        n, f64 = self.n, torch.float64
+        qd = self._torch_queries(dev)
+        neg = float("-inf")
+        lists = [[torch.full((n, K), neg, dtype=f64, device=where),
+                  torch.full((n, K), -1, dtype=torch.int64, device=where)] for _ in range(2)]
+        seeds = tuple(None if s is None else torch.from_numpy(np.ascontiguousarray(s, np.float64)).to(where)
+                      for s in (seed if seed is not None else (None, None)))
+        cap = max(1, MV_BLOCK_BYTES // (8 * max(1, self.d)))
+        rcap = max(1, TORCH_TILE_CELLS // max(1, n))
+        auxs, pend, ptok, prow, r0 = [], [], 0, 0, 0
+        with local_column(path, fs, self.vcol) as (rpath, rfs), \
+                pq.ParquetFile(rpath, filesystem=rfs, buffer_size=STREAM_BUFFER_BYTES,
+                               pre_buffer=False) as pf:
+            nr = pf.metadata.num_rows
+            sw = self.stream_width(pf)
+            for b in scan_batches(pf, path, fs, self.vcol, sw,
+                                  min(cap * max(1, self.d), rcap * sw) * 4):
+                if not len(b):
+                    continue
+                r = F.unpack(F.table_ragged(pa.table({"v": b}), "v"))
+                del b
+                if r.n_tok and len(self.qtok) and r.dim != self.d:
+                    raise ValueError(f"{path}: corpus token width {r.dim}, queries {self.d}")
+                tok = np.asarray(r.tokens) if r.n_tok else np.zeros((0, self.d), np.float32)
+                pend.append((np.diff(np.asarray(r.offsets, np.int64)), tok))
+                ptok, prow = ptok + len(tok), prow + r.n_rows
+                if ptok >= cap or prow >= rcap:
+                    auxs.append(self._torch_block(dev, qd, lists, seeds, pend, r0))
+                    r0 += len(auxs[-1])
+                    pend, ptok, prow = [], 0, 0
+            if pend:
+                auxs.append(self._torch_block(dev, qd, lists, seeds, pend, r0))
+                r0 += len(auxs[-1])
+            if r0 != nr:
+                raise ValueError(f"{path}: streamed {r0} rows, its footer {nr}")
+        (D, I), (P, PI) = ((v.cpu().numpy(), i.cpu().numpy()) for v, i in lists)
+        aux = torch.cat(auxs).cpu().numpy() if auxs else np.zeros(nr)
+        return D, I, P, PI, aux, nr
+
+    def _torch_block(self, dev, qd, lists, seeds, pend, r0):
+        """One block of docs (rows r0 .. of the file; ``pend``: their decoded batches as
+        (token counts, stored tokens)): every pair's float64 MaxSim, merged into ``lists`` (by
+        score, and by score - bound) in place. -> the block's aux (a device tensor)."""
+        torch, where = dev
+        f64, neg, n = torch.float64, float("-inf"), self.n
+        lens = np.concatenate([l for l, _ in pend])
+        tok = pend[0][1] if len(pend) == 1 else np.concatenate([t for _, t in pend])
+        nb = len(lens)
+        doff = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
+        lens_d = torch.from_numpy(lens).to(where)
+        # the stored tokens to the device, widened there (exact); per doc, with decode's
+        # definitions: fin (no NaN / inf value), aux (ip: the largest token norm, 0 for a
+        # non-candidate; cosine: 1), and (cosine) every token divided by its norm iff > 0
+        x = torch.from_numpy(np.ascontiguousarray(tok)).to(where).to(f64)
+        if len(x):
+            doc = torch.repeat_interleave(torch.arange(nb, device=where), lens_d)
+            bad = torch.zeros(nb, dtype=torch.int64, device=where).index_add_(
+                0, doc, (~torch.isfinite(x).all(dim=1)).to(torch.int64))
+            fin = bad == 0
+            tn = (x * x).sum(dim=1).sqrt()
+            mx = torch.segment_reduce(tn, "max", lengths=lens_d, initial=0.0)
+            if self.unit:
+                x = torch.where(tn[:, None] > 0, x / torch.where(tn > 0, tn, 1.0)[:, None], 0.0)
+            del doc, bad, tn
+        else:
+            fin = torch.ones(nb, dtype=torch.bool, device=where)
+            mx = torch.zeros(nb, dtype=f64, device=where)
+        aux = torch.ones(nb, dtype=f64, device=where) if self.unit else torch.where(fin, mx, 0.0)
+        ok = (qd.T > 0)[:, None] & (fin & (lens_d > 0))[None, :]    # candidate pairs
+
+        # every pair in float64: token dots in groups of at most MV_TILE_CELLS token scores
+        # (whole queries, whole docs), the max over each doc's tokens, the sum per query
+        ex = torch.full((n, nb), neg, dtype=f64, device=where)
+        if len(x) and len(qd.q64):
+            gmax = max(1, math.isqrt(MV_TILE_CELLS))
+            qoff, a = self.qoff, 0
+            while a < n:
+                b = min(max(int(np.searchsorted(qoff, qoff[a] + gmax, side="right")) - 1, a + 1), n)
+                t0, t1 = int(qoff[a]), int(qoff[b])
+                if t1 > t0:
+                    Q = qd.q64[t0:t1]
+                    step = max(1, MV_TILE_CELLS // (t1 - t0))
+                    i = 0
+                    while i < nb:
+                        j = min(max(int(np.searchsorted(doff, doff[i] + step, side="right")) - 1,
+                                    i + 1), nb)
+                        lo, hi = int(doff[i]), int(doff[j])
+                        nz = i + np.flatnonzero(lens[i:j])    # the docs with tokens
+                        if len(nz):
+                            tt = x[lo:hi] @ Q.T              # (doc tokens, query tokens)
+                            m = torch.segment_reduce(tt, "max", lengths=lens_d[nz], axis=0)
+                            del tt
+                            qa = np.flatnonzero(self.T[a:b])
+                            ex[torch.from_numpy(a + qa).to(where)[:, None],
+                               torch.from_numpy(nz).to(where)[None, :]] = torch.segment_reduce(
+                                m.T.contiguous(), "sum", lengths=qd.T[a:b][qd.T[a:b] > 0], axis=0)
+                            del m
+                        i = j
+                a = b
+        del x
+        ex = torch.where(ok & torch.isfinite(ex), ex, neg)
+        p = ex - qd.fb[:, None] * aux[None, :]                       # MultiVector.bound
+        w = max(1, TORCH_TILE_CELLS // max(1, n))
+        for a in range(0, nb, w):
+            z = min(nb, a + w)
+            for (V, I), v, sd in zip(lists, (ex, p), seeds):
+                V[:], I[:] = _device_gate_merge(torch, V, I, v[:, a:z], r0 + a, sd)
+        return aux
+
 
 # ---------------------------------------------------------------------------------------------
 # the corpus as the checks see it
@@ -715,6 +1077,91 @@ def stream_batches(pf, vcol, d, row_groups=None, batch_bytes=None, threads=False
     return pf.iter_batches(batch_size=rows, row_groups=groups, columns=[vcol], use_threads=threads)
 
 
+def column_bytes(md, g, vcol) -> int:
+    """Uncompressed bytes of column ``vcol`` (all its leaves) in row group ``g`` of file metadata
+    ``md``: what reading that column of the row group holds in memory. The other columns of the
+    file (text, other embeddings) are never read, so they do not count."""
+    rg = md.row_group(g)
+    return sum(rg.column(i).total_uncompressed_size for i in range(rg.num_columns)
+               if rg.column(i).path_in_schema.split(".")[0] == vcol)
+
+
+def _column_ranges(md, groups, vcol):
+    """(offset, length) of every column chunk of ``vcol`` (all its leaves) in row groups
+    ``groups``: the only bytes a read of that column touches besides the footer."""
+    out = []
+    for g in groups:
+        rg = md.row_group(int(g))
+        for i in range(rg.num_columns):
+            c = rg.column(i)
+            if c.path_in_schema.split(".")[0] != vcol:
+                continue
+            starts = [c.data_page_offset]
+            if c.has_dictionary_page and c.dictionary_page_offset:
+                starts.append(c.dictionary_page_offset)
+            out.append((min(starts), c.total_compressed_size))
+    return out
+
+
+@contextlib.contextmanager
+def local_column(path, fs, vcol, groups=None, force=False):
+    """(path, fs) to read ``vcol`` of row groups ``groups`` (default all) from. A remote file whose
+    needed column exceeds BIG_GROUP_BYTES in one row group is copied first: Arrow fetches one
+    column chunk as a single request, so a file stored as one large row group would otherwise
+    download over one stream. The copy is a sparse local file of the same size holding only the
+    footer and those column chunks, fetched as COPY_GETS parallel ranged GETs of COPY_PART_BYTES;
+    it is decoded by the same pyarrow reader as the remote file (only the bytes moved changed),
+    and deleted on exit. Local files, and remote files whose needed row groups' columns are all
+    small, are read in place (``force`` copies anyway). The copy is written to $BENCH_CHECK_TMP
+    when set, else the system temp dir: a RAM-backed /tmp (tmpfs) would hold the copy in memory."""
+    import concurrent.futures as cf
+    import pyarrow.fs as pafs
+    import pyarrow.parquet as pq
+    with fs.open_input_file(path) as fh:
+        size = fh.size()
+        md = pq.read_metadata(fh)
+    groups = list(range(md.num_row_groups)) if groups is None else [int(g) for g in groups]
+    big = any(column_bytes(md, g, vcol) > BIG_GROUP_BYTES for g in groups)
+    if not force and (isinstance(fs, pafs.LocalFileSystem) or not big):
+        yield path, fs
+        return
+    tail = min(size, 8 + int.from_bytes(_read_at(fs, path, size - 8, 8)[:4], "little"))
+    parts = []
+    for off, n in _column_ranges(md, groups, vcol) + [(size - tail, tail)]:
+        parts += [(o, min(COPY_PART_BYTES, off + n - o)) for o in range(off, off + n, COPY_PART_BYTES)]
+    fd, tmp = tempfile.mkstemp(suffix=".parquet", prefix="check_copy_",
+                               dir=os.environ.get(COPY_DIR_ENV) or None)
+    try:
+        os.ftruncate(fd, size)
+
+        def get(part):
+            o, n = part
+            data = _read_at(fs, path, o, n)
+            if len(data) != n:
+                raise OSError(f"{path}: read {len(data)} of {n} bytes at {o}")
+            view, done = memoryview(data), 0
+            while done < n:                   # a write can store less than asked (a full disk)
+                w = os.pwrite(fd, view[done:], o + done)
+                if w <= 0:
+                    raise OSError(f"{tmp}: wrote {done} of {n} bytes at {o}")
+                done += w
+        with cf.ThreadPoolExecutor(min(_setting("BENCH_CHECK_COPY_GETS", COPY_GETS), len(parts))) as ex:
+            list(ex.map(get, parts))
+        os.close(fd)
+        fd = None
+        yield tmp, pafs.LocalFileSystem()
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.unlink(tmp)
+
+
+def _read_at(fs, path, offset, n):
+    """``n`` bytes of ``path`` at ``offset`` (one ranged GET on S3)."""
+    with fs.open_input_file(path) as fh:
+        return fh.read_at(n, offset)
+
+
 def needed_arrays(scorer, path, fs, local):
     """The stored ``vcol`` of the file's rows ``local`` (sorted, unique local row numbers), as
     (first, end, arrow array of rows local[first:end]) pieces in order: the row groups holding
@@ -724,8 +1171,14 @@ def needed_arrays(scorer, path, fs, local):
     import pyarrow.parquet as pq
     if not len(local):
         return
-    with pq.ParquetFile(path, filesystem=fs, buffer_size=STREAM_BUFFER_BYTES,
-                        pre_buffer=False) as pf:
+    with fs.open_input_file(path) as fh:
+        md0 = pq.read_metadata(fh)
+    n0 = np.cumsum([md0.row_group(i).num_rows for i in range(md0.num_row_groups)])
+    need = np.unique(np.searchsorted(n0, local[(local >= 0) & (local < (n0[-1] if len(n0) else 0))],
+                                     side="right")) if len(n0) else []
+    with local_column(path, fs, scorer.vcol, need) as (rpath, rfs), \
+            pq.ParquetFile(rpath, filesystem=rfs, buffer_size=STREAM_BUFFER_BYTES,
+                           pre_buffer=False) as pf:
         md = pf.metadata
         sizes = np.array([md.row_group(i).num_rows for i in range(md.num_row_groups)], np.int64)
         ends = np.cumsum(sizes)
@@ -738,8 +1191,9 @@ def needed_arrays(scorer, path, fs, local):
         base = np.zeros(md.num_row_groups, np.int64)  # where each selected group starts in the read
         base[sel] = np.concatenate([[0], np.cumsum(sizes[sel])[:-1]])
         pos = local - starts[rg] + base[rg]          # each needed row's place in the read (sorted)
-        if len(sel) > 1 and max(md.row_group(int(g)).total_byte_size for g in sel) <= BIG_GROUP_BYTES:
-            yield from _parallel_groups(path, fs, scorer.vcol, sel, starts, rg, local)
+        if len(sel) > 1 and max(column_bytes(md, int(g), scorer.vcol) for g in sel) <= BIG_GROUP_BYTES:
+            w = read_window(max(column_bytes(md, int(g), scorer.vcol) for g in sel), READ_GROUPS)
+            yield from _parallel_groups(path, fs, scorer.vcol, sel, starts, rg, local, w)
             return
         p0 = j = 0
         for b in stream_batches(pf, scorer.vcol, scorer.stream_width(pf), sel.tolist()):
@@ -750,6 +1204,8 @@ def needed_arrays(scorer, path, fs, local):
                 j = j1
             del b
             p0 += n
+            if j == len(local):
+                break                                # every needed row read: skip the rest
         if j != len(local):
             raise ValueError(f"{path}: read {p0} rows of its selected row groups, "
                              f"{len(local) - j} needed rows missing")
@@ -764,16 +1220,21 @@ def scan_batches(pf, path, fs, vcol, d, batch_bytes=None):
     import pyarrow.parquet as pq
     md = pf.metadata
     groups = list(range(md.num_row_groups))
-    if len(groups) <= 1 or max(md.row_group(g).total_byte_size for g in groups) > BIG_GROUP_BYTES:
+    pre = _PREFETCH.pop((path, vcol), None)
+    if pre is not None:                       # read ahead by build_reference (prefetch_files)
+        yield from pre.result()
+        return
+    if len(groups) <= 1 or max(column_bytes(md, g, vcol) for g in groups) > BIG_GROUP_BYTES:
         for b in stream_batches(pf, vcol, d, batch_bytes=batch_bytes, threads=True):
             yield b.column(0)
         return
 
     def read(g):
-        with pq.ParquetFile(path, filesystem=fs, pre_buffer=True) as f:
+        with pq.ParquetFile(path, filesystem=fs, pre_buffer=False) as f:
             return f.read_row_group(g, columns=[vcol], use_threads=False).column(0).combine_chunks()
-    with cf.ThreadPoolExecutor(min(READ_GROUPS, len(groups))) as ex:
-        window = collections.deque(ex.submit(read, g) for g in groups[:READ_GROUPS])
+    w = read_window(max(column_bytes(md, g, vcol) for g in groups), READ_GROUPS)
+    with cf.ThreadPoolExecutor(min(w, len(groups))) as ex:
+        window = collections.deque(ex.submit(read, g) for g in groups[:w])
         nxt = len(window)
         while window:
             col = window.popleft().result()
@@ -800,9 +1261,9 @@ def _batches_of(cols):
         yield _Batch(c)
 
 
-def _parallel_groups(path, fs, vcol, sel, starts, rg, local):
-    """needed_arrays' pieces read READ_GROUPS row groups at a time (a sliding window, so at most
-    that many are held): S3 serves one stream at a time far below its bandwidth. Each row
+def _parallel_groups(path, fs, vcol, sel, starts, rg, local, w):
+    """needed_arrays' pieces read ``w`` row groups at a time (read_window: a sliding window, so at
+    most that many are held): S3 serves one stream at a time far below its bandwidth. Each row
     group is read whole, its needed rows taken; the same rows, values and order as the
     streamed path."""
     import collections
@@ -811,13 +1272,13 @@ def _parallel_groups(path, fs, vcol, sel, starts, rg, local):
     import pyarrow.parquet as pq
 
     def read(g):
-        with pq.ParquetFile(path, filesystem=fs, pre_buffer=True) as pf:
+        with pq.ParquetFile(path, filesystem=fs, pre_buffer=False) as pf:
             return pf.read_row_group(int(g), columns=[vcol], use_threads=False).column(0).combine_chunks()
     bounds = np.searchsorted(rg, np.append(sel, sel[-1] + 1), side="left")
-    with cf.ThreadPoolExecutor(min(READ_GROUPS, len(sel))) as ex:
+    with cf.ThreadPoolExecutor(min(w, len(sel))) as ex:
         window = collections.deque()
         it = iter(range(len(sel)))
-        for _ in range(READ_GROUPS):
+        for _ in range(w):
             i = next(it, None)
             if i is None:
                 break
@@ -856,17 +1317,60 @@ def score_pairs(scorer, corpus: Corpus, qi, gids):
         return e, xn
     if gids.min() < 0 or gids.max() >= corpus.rows:
         raise ValueError("score_pairs: a row id outside the corpus")
+    import concurrent.futures as cf
     f_of = corpus.file_of(gids)
-    for f in np.unique(f_of):
+
+    def one(f):
         sel = np.flatnonzero(f_of == f)
+        ur, inv = np.unique(gids[sel] - corpus.offsets[f], return_inverse=True)
+        e[sel], xn[sel] = scorer.file_pairs(corpus.paths[f], corpus.fs, ur, qi[sel], inv)
+    # a file of one row group gets no parallelism inside it (needed_arrays streams it), so such
+    # files are read READ_FILES at a time when their read column is small. A file whose needed
+    # column is one large row group (a multivector file) is copied locally and streamed, holding
+    # only a batch and its needed rows (widened for rescoring) at a time, so LARGE_FILES of them run
+    # at once, fewer when the copy dir has no room for that many copies or half the available
+    # memory cannot hold that many files' needed rows (PAIR_ROW_COPIES of their stored bytes,
+    # plus the copy's GETs in flight); always at least one: their downloads and their
+    # single-threaded decodes overlap. A file of several small row groups reads those in
+    # parallel itself, so it runs alone.
+    single, multi, large, biggest, large_bytes, large_mem = [], [], [], 0, 0, 0
+    for f in np.unique(f_of):
         p = corpus.paths[f]
         with corpus.fs.open_input_file(p) as fh:
-            nr = pq.read_metadata(fh).num_rows
-        if nr != corpus.offsets[f + 1] - corpus.offsets[f]:
-            raise ValueError(f"{p}: {nr} rows, the corpus index "
+            md = pq.read_metadata(fh)
+        if md.num_rows != corpus.offsets[f + 1] - corpus.offsets[f]:
+            raise ValueError(f"{p}: {md.num_rows} rows, the corpus index "
                              f"{corpus.offsets[f + 1] - corpus.offsets[f]}")
-        ur, inv = np.unique(gids[sel] - corpus.offsets[f], return_inverse=True)
-        e[sel], xn[sel] = scorer.file_pairs(p, corpus.fs, ur, qi[sel], inv)
+        cb = column_bytes(md, 0, scorer.vcol) if md.num_row_groups == 1 else 0
+        small = md.num_row_groups <= 1 and cb <= BIG_GROUP_BYTES
+        big = any(column_bytes(md, g, scorer.vcol) > BIG_GROUP_BYTES
+                  for g in range(md.num_row_groups))
+        (single if small else large if big else multi).append(int(f))
+        if small:
+            biggest = max(biggest, cb)
+        if big:
+            large_bytes = max(large_bytes, corpus.fs.get_file_info(p).size or 0)
+            per_row = sum(column_bytes(md, g, scorer.vcol) for g in range(md.num_row_groups)) \
+                / max(1, md.num_rows)
+            need = len(np.unique(gids[f_of == f]))
+            large_mem = max(large_mem, int(need * per_row * PAIR_ROW_COPIES))
+    for f in multi:
+        one(f)
+    if large:
+        import shutil
+        room = shutil.disk_usage(os.environ.get(COPY_DIR_ENV) or tempfile.gettempdir()).free
+        gets = _setting("BENCH_CHECK_COPY_GETS", COPY_GETS) * COPY_PART_BYTES
+        avail = _mem_available()
+        w = min(_setting("BENCH_CHECK_LARGE_FILES", LARGE_FILES), len(large),
+                room // max(1, 2 * large_bytes))
+        if avail is not None:
+            w = min(w, (avail // 2) // max(1, large_mem + gets))
+        w = max(1, w)
+        with cf.ThreadPoolExecutor(w) as ex:
+            list(ex.map(one, large))
+    if single:
+        with cf.ThreadPoolExecutor(min(read_window(biggest, READ_FILES), len(single))) as ex:
+            list(ex.map(one, single))
     return e, xn
 
 
@@ -957,29 +1461,91 @@ def build_reference(scorer, corpus: Corpus, K, flt: Filter | None = None):
     """The true float64 top-K of every query over every file (one file at a time, a running
     top-K; filter applied before the top-K). -> dict of (n, K) arrays: D, I the reference (exact
     score, global ids), N its rows' ``aux`` (dense: norms), and P, PI the top-K by exact score minus bound (see
-    Dense.scan_file), and "device": where the score tiles were computed (scan_device; sparse
-    and multivector always "cpu"). Empty slot: (-inf, -1)."""
+    Dense.scan_file), and "device": where the score tiles were computed (scan_device). Empty
+    slot: (-inf, -1).
+    Sparse and multivector scans get the global lists' K-th values as a seed (RunningTopK):
+    file f's rows all have higher ids than the earlier files', so a row at or below the global
+    K-th can never enter, and the scan skips it."""
     n = scorer.n
-    name, dev = scan_device() if isinstance(scorer, Dense) else ("cpu", None)
+    name, dev = scan_device()
     D = np.full((n, K), -np.inf)
     I = np.full((n, K), -1, np.int64)
     N = np.full((n, K), np.nan)
     P = np.full((n, K), -np.inf)
     PI = np.full((n, K), -1, np.int64)
-    for f, p in enumerate(corpus.paths):
-        Df, If, Pf, PIf, xn, nrows = scorer.scan_file(p, corpus.fs, K, flt.tile(f) if flt else None,
-                                                      **({"dev": dev} if dev else {}))
-        if nrows != corpus.offsets[f + 1] - corpus.offsets[f]:
-            raise ValueError(f"{p}: {nrows} rows, the corpus index {corpus.offsets[f + 1] - corpus.offsets[f]}")
-        Nf = np.where(If >= 0, xn[np.maximum(If, 0)], np.nan) if nrows else np.full(If.shape, np.nan)
-        Ig = np.where(If >= 0, If + corpus.offsets[f], -1)
-        P, PI = O._merge_topk(P, PI, Pf, np.where(PIf >= 0, PIf + corpus.offsets[f], -1), K)
-        # merge (best first, ties to the lowest id), carrying the norms
-        DD, II, NN = (np.concatenate(z, axis=1) for z in ((D, Df), (I, Ig), (N, Nf)))
-        big = np.iinfo(np.int64).max
-        o = np.lexsort((np.where(II >= 0, II, big), -DD), axis=1)[:, :K]
-        D, I, N = (np.take_along_axis(z, o, axis=1) for z in (DD, II, NN))
+    with prefetch_files(corpus, scorer.vcol) as ahead:
+        for f, p in enumerate(corpus.paths):
+            ahead(f)
+            kw = {"dev": dev} if dev else {}
+            if isinstance(scorer, _Ragged) and K:
+                kw["seed"] = (D[:, K - 1].copy(), P[:, K - 1].copy())
+            Df, If, Pf, PIf, xn, nrows = scorer.scan_file(p, corpus.fs, K, flt.tile(f) if flt else None,
+                                                          **kw)
+            D, I, N, P, PI = _merge_file(D, I, N, P, PI, Df, If, Pf, PIf, xn, nrows, f, corpus, K)
     return {"D": D, "I": I, "N": N, "P": P, "PI": PI, "device": name}
+
+
+def _merge_file(D, I, N, P, PI, Df, If, Pf, PIf, xn, nrows, f, corpus, K):
+    """One file's lists merged into the running reference (best first, ties to the lowest id),
+    carrying the rows' aux."""
+    p = corpus.paths[f]
+    if nrows != corpus.offsets[f + 1] - corpus.offsets[f]:
+        raise ValueError(f"{p}: {nrows} rows, the corpus index {corpus.offsets[f + 1] - corpus.offsets[f]}")
+    Nf = np.where(If >= 0, xn[np.maximum(If, 0)], np.nan) if nrows else np.full(If.shape, np.nan)
+    Ig = np.where(If >= 0, If + corpus.offsets[f], -1)
+    P, PI = O._merge_topk(P, PI, Pf, np.where(PIf >= 0, PIf + corpus.offsets[f], -1), K)
+    DD, II, NN = (np.concatenate(z, axis=1) for z in ((D, Df), (I, Ig), (N, Nf)))
+    big = np.iinfo(np.int64).max
+    o = np.lexsort((np.where(II >= 0, II, big), -DD), axis=1)[:, :K]
+    D, I, N = (np.take_along_axis(z, o, axis=1) for z in (DD, II, NN))
+    return D, I, N, P, PI
+
+
+_PREFETCH: dict = {}   # (path, column) -> future of that file column's arrays (prefetch_files)
+
+
+@contextlib.contextmanager
+def prefetch_files(corpus, vcol):
+    """While the scan scores file f, read the next READ_FILES files' ``vcol`` in the background,
+    for files of one row group whose column is small (at most BIG_GROUP_BYTES): those get no
+    parallelism inside them, so overlapping them is the only way to keep several S3 streams busy.
+    Larger or multi-row-group files are read by scan_batches as usual. Yields ahead(f), called
+    before file f is scanned; scan_batches takes a prefetched file's arrays from _PREFETCH."""
+    import concurrent.futures as cf
+    import pyarrow.parquet as pq
+
+    def small(p):
+        """Its column's bytes when the file is one row group with a small read column, else 0."""
+        with corpus.fs.open_input_file(p) as fh:
+            md = pq.read_metadata(fh)
+        cb = column_bytes(md, 0, vcol) if md.num_row_groups == 1 else 0
+        return cb if 0 < cb <= BIG_GROUP_BYTES else 0
+
+    def read(p):
+        with pq.ParquetFile(p, filesystem=corpus.fs, pre_buffer=False) as pf:
+            return [pf.read_row_group(0, columns=[vcol], use_threads=False).column(0).combine_chunks()]
+    ex = cf.ThreadPoolExecutor(READ_FILES)
+    started = set()
+    w = [None]                                # the window, sized by the first small file
+
+    def ahead(f):
+        for g in range(f, min(len(corpus.paths), f + (w[0] or READ_FILES))):
+            p = corpus.paths[g]
+            if g not in started:
+                started.add(g)
+                cb = small(p)
+                if cb:
+                    if w[0] is None:
+                        w[0] = read_window(cb, READ_FILES)
+                    _PREFETCH[(p, vcol)] = ex.submit(read, p)
+    try:
+        yield ahead
+    finally:
+        for p in corpus.paths:
+            fut = _PREFETCH.pop((p, vcol), None)
+            if fut is not None:
+                fut.cancel()
+        ex.shutdown(wait=True)
 
 
 def cached_reference(cache_dir, key, build, shape):

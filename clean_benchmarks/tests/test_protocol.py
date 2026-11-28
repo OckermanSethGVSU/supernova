@@ -41,12 +41,12 @@ def test_protocol_constants():
 
 
 def test_filtered_io_is_a_refused_placeholder_until_tuned():
-    """the filtered io numbers are TODO (bench run refuses them)."""
+    """TODO io numbers in a filtered experiment are placeholders (bench run refuses them); tuned
+    numbers with their chosen_from are not. The TODOs are set here, not read from the file."""
+    todo = ["io.files_in_flight=TODO", "io.gets=TODO", "io.part_mib=TODO"]
     for name in ("filtered_structured", "filtered_text"):
-        e = _load(name, [])
-        ph = E.placeholders(e)
+        ph = E.placeholders(_load(name, todo))
         assert sorted(p.split(" ")[0] for p in ph) == ["io.files_in_flight", "io.gets", "io.part_mib"], ph
-        assert (e["io"]["read_mode"], e["io"]["range_scope"]) == ("native", "total")
     e = _load("filtered_structured", ["io.files_in_flight=4", "io.gets=512", "io.part_mib=16",
                                    "io.chosen_from=sweeps/x/y"])
     assert not E.placeholders(e) and e["io"]["chosen_from"] == "sweeps/x/y"

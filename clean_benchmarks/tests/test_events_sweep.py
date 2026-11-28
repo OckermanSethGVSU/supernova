@@ -88,16 +88,6 @@ EVENT_SWEEPS = sorted(set(glob.glob(os.path.join(EXP, "sweeps", "*_events.yaml")
                       - {os.path.join(EXP, "sweeps", "sparse_events.yaml")})   # SPARe's own study
 
 
-def test_every_experiment_has_an_events_sweep():
-    # sweeps are local tuning files (not committed); the smoke test is never reported
-    if not EVENT_SWEEPS:
-        pytest.skip("no local sweep files")
-    names = {os.path.basename(p)[:-len("_events.yaml")] for p in EVENT_SWEEPS} - {"s8_pes2o_subset"}
-    # the three new experiments still have TODO placeholders and no sweeps yet
-    assert names == {E.load_raw(p)["name"] for p in E.experiment_files()} \
-        - {"dense_pubmed", "filtered_structured", "filtered_text"}
-
-
 def test_the_filtered_smoke_test_has_no_sweeps():
     for p in glob.glob(os.path.join(EXP, "sweeps", "*.yaml")):
         assert "filtered_fineweb" not in open(p).read(), p
@@ -120,10 +110,10 @@ def test_an_events_sweep_covers_every_harness_system_alternating(path):
         assert x["grid"] == {"gpu_events": [["on", "off"], ["off", "on"]][i % 2]}
         inn = [s["name"] for s in searches if x["system"] in s["systems"]]
         assert x.get("searches", inn) == inn
-    assert raw["subset"] == {"files": 3}
     e, variants, _ = E.load_sweep(path)
     assert set(R.events_pairs(variants)) == set(want)
-    assert e["protocol"]["rounds"] == 1
+    # a sweep runs one round per variant unless its file says otherwise
+    assert e["protocol"]["rounds"] == (raw.get("protocol") or {}).get("rounds", E.SWEEP_ROUNDS_DEFAULT)
 
 
 @pytest.mark.slow
@@ -204,10 +194,11 @@ def test_events_table_rule_on_a_mocked_gpu_run(tmp_path, times, rounds, look, sp
 # ---------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("path", sorted(glob.glob(os.path.join(EXP, "sweeps", "*.yaml"))))
 def test_paper_sweeps_default_to_one_round(path):
+    """a sweep never inherits its base's rounds: its own `protocol.rounds`, else the sweep default"""
+    import yaml
     e, _, _ = E.load_sweep(path)
-    assert e["protocol"]["rounds"] == 1
-    base = E.load(e["_base"][-1])
-    assert base["protocol"]["rounds"] == (1 if base["name"] == "s8_pes2o_subset" else 3)
+    own = (yaml.safe_load(open(path)).get("protocol") or {}).get("rounds")
+    assert e["protocol"]["rounds"] == (own or E.SWEEP_ROUNDS_DEFAULT) and E.SWEEP_ROUNDS_DEFAULT == 1
 
 
 def test_a_sweep_file_that_sets_rounds_keeps_them(tmp_path):

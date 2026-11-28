@@ -18,7 +18,6 @@ include = ["bench*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-norecursedirs = ["tests/reference"]
 markers = [
     "slow: over ~2 s, or end-to-end bench run / sweep / nova-bf / reference runs; the fast tier is -m 'not slow'",
 ]

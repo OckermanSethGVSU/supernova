@@ -1,4 +1,4 @@
-"""Loading an experiment file of experiments/."""
+"""Loading an experiment by name: under the test conftest, the copy in tests/fixtures/experiments/."""
 
 import os
 
@@ -11,6 +11,6 @@ EXP = os.path.join(CB, "tests", "fixtures", "experiments")
 
 
 def _exp(name="dense_coyo", sets=()):
-    path = os.path.join(CB, E.path_of(name))
+    path = E.path_of(name)
     raw = runner._set(E.load_raw(path), list(sets))
     return E.finish(raw, path)

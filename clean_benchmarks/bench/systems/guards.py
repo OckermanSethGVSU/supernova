@@ -434,27 +434,46 @@ def _sparse_overlap_guard(args, source, footers, nq, free, total, backend=None):
             "--h2d-overlap")
 
 
+def mv_overlap_block_bytes(args, footer, host):
+    """Device bytes of the largest GPU block a multi-vector file of ``footer``
+    reaches the engine in: the whole packed file, or at most --mv-block-mib of
+    it when that cuts the file (loop.MvBlockStream). A single document larger
+    than the cap would be a larger block; the footer cannot tell, so that case
+    is not estimated."""
+    whole = multivec.CODEC.block_bytes(footer, host) or 0
+    cap = getattr(args, "mv_block_mib", 0) or 0
+    return min(whole, cap << 20) if cap else whole
+
+
 def _mv_overlap_guard(args, source, footers, nq, free, total):
-    """overlap_gpu_memory_guard for --modality multivector: two packed blocks,
-    the device widen of fp16 tokens, the outputs and PyLate's scratch."""
+    """overlap_gpu_memory_guard for --modality multivector: two GPU blocks
+    (whole files, or --mv-block-mib parts of them), the device widen of fp16
+    tokens (of one block), the outputs and PyLate's scratch."""
     host = np.float32 if args.widen == "host" else None
     feet = [footers[r.path] for r in source.files]
-    size = [multivec.CODEC.block_bytes(f, host) or 0 for f in feet]
+    size = [mv_overlap_block_bytes(args, f, host) for f in feet]
     i = max(range(len(feet)), key=size.__getitem__)
     f, block = feet[i], size[i]
-    widen = max(((g.mv_values or 0) * 4 for g in feet if g.mv_value_bits == 16),
-                default=0) if host is None else 0
+    cap = (getattr(args, "mv_block_mib", 0) or 0) << 20
+    # the widened float32 copy of one fp16 block: its values x 4 (a cut block
+    # holds at most cap / 2 values)
+    widen = max((min((g.mv_values or 0) * 4, 2 * cap) if cap else (g.mv_values or 0) * 4
+                 for g in feet if g.mv_value_bits == 16), default=0) if host is None else 0
     tile = pylate_engine.pylate_engine_bytes(args, feet, nq)
     need = (2 * block + widen + nq * args.k * OVERLAP_RESULT_BYTES_PER_CELL + tile
             + OVERLAP_GPU_MARGIN)
+    whole = multivec.CODEC.block_bytes(f, host) or 0
+    what = (f"two GPU blocks of <= {block / 2**30:.2f} GiB (--mv-block-mib {cap >> 20}; "
+            f"the largest file, {f.num_rows} documents, packs to {whole / 2**30:.2f} GiB)"
+            if block < whole else
+            f"two packed multi-vector blocks of {block / 2**30:.2f} GiB ({f.num_rows} documents)")
     if need > free:
         raise SystemExit(
             f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
-            f"queries (two packed multi-vector blocks of {block / 2**30:.2f} GiB "
-            f"({f.num_rows} documents){', the device widen' if widen else ''}, the "
+            f"queries ({what}{', the device widen' if widen else ''}, the "
             f"outputs, PyLate's scratch ({tile >> 20} MiB), {OVERLAP_GPU_MARGIN >> 20} MiB "
-            f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Run without "
-            "--h2d-overlap")
+            f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Lower "
+            "--mv-block-mib or --pylate-max-mib, or run without --h2d-overlap")
 
 
 # --modality multivector, --verify guard: Arrow's decode of a list<list<float>>

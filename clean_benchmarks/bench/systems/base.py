@@ -163,6 +163,10 @@ _add(_harness("pylate", "pylate", ("multivector",), {
     "pylate_rerank_results": Knob("--pylate-rerank-results", str, True,
                                   "where rerank ids are globalised", ("host", "device")),
     "pylate_query_buckets": Knob("--pylate-query-buckets", int, True, "scores-batched query buckets"),
+    # unset = the harness default (pylate_engine.MV_BLOCK_DEFAULT_MIB); 0 = one block per file
+    "mv_block_mib": Knob("--mv-block-mib", int, True,
+                         "largest GPU block, MiB of packed bytes (a larger file is searched in "
+                         "document ranges; 0 = one block per file)"),
 }, {
     # the multivector experiment's PyLate line: scores-batched
     "scores_batched": {"pylate_mode": "scores-batched"},

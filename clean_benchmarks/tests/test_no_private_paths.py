@@ -94,10 +94,12 @@ def test_mask_also_hides_the_schemeless_s3_form(tmp_path):
     try:
         paths.use({"name": "x"})
         rec = {"a": "s3://bkt-w/out/run/f.parquet", "b": "bkt-w/out/run/_bf_manifest.json",
-               "c": "Cannot list 'bkt-r/data/part-0.parquet'"}
+               "c": "Cannot list 'bkt-r/data/part-0.parquet'",
+               "d": "When getting information for key 'data' in bucket 'bkt-r': ACCESS_DENIED"}
         got = paths.mask(rec, path=str(f))
         assert got == {"a": "${WRITE}/run/f.parquet", "b": "${WRITE}/run/_bf_manifest.json",
-                       "c": "Cannot list '${READ}/part-0.parquet'"}
+                       "c": "Cannot list '${READ}/part-0.parquet'",
+                       "d": "When getting information for key 'data' in bucket '<bucket of READ>': ACCESS_DENIED"}
         assert "bkt" not in str(got)
     finally:
         if old is not None:

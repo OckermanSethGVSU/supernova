@@ -246,7 +246,7 @@ def test_pick_refuses_a_variant_named_only_by_a_checks_problem(tmp_path, capsys)
                                   "filtered_structured", "dense_coyo"])
 def test_an_io_placeholder_points_at_the_io_sweeps(name):
     from bench import runner
-    e = E.load(os.path.join(CB, E.path_of(name)))
+    e = E.load(E.path_of(name))
     hint = runner.io_hint(e, ["io.files_in_flight = 'TODO'"])
     assert "an io sweep over io.*" in hint and "--pick" in hint
     assert runner.io_hint(e, ["queries.nq = 'TODO'"]) == ""

@@ -228,6 +228,97 @@ def test_score_pairs_equals_a_brute_force(tmp_path, small_tiles, shape, metric):
     np.testing.assert_array_equal(a2, r["N"][sel])
 
 
+# ---------------------------------------------------------------------------------------------
+# the batched selection (RunningTopK, its seed) against a plain per-tile selection
+# ---------------------------------------------------------------------------------------------
+def old_scan_file(sc, path, fs, K):
+    """A plain ragged scan: a full _topk_rows of every tile and a merge (a simple reference the
+    batched scan is compared with bit for bit)."""
+    import pyarrow.parquet as pq
+    n = sc.n
+    with pq.ParquetFile(path, filesystem=fs) as pf:
+        nr = pf.metadata.num_rows
+        D, P = np.full((n, K), -np.inf), np.full((n, K), -np.inf)
+        I, PI = np.full((n, K), -1, np.int64), np.full((n, K), -1, np.int64)
+        aux = np.zeros(nr)
+        step = max(1, X.SCAN_CELLS // max(1, min(n, O.Q_CHUNK)))
+        r0 = 0
+        for b in X._batches_of(X.scan_batches(pf, path, fs, sc.vcol, sc.stream_width(pf))):
+            if not b.num_rows:
+                continue
+            blk = sc.decode(b.column(0), path)
+            aux[r0:r0 + blk.rows] = blk.aux
+            for a in range(0, blk.rows, step):
+                z = min(blk.rows, a + step)
+                for q0 in range(0, n, O.Q_CHUNK):
+                    q1 = min(n, q0 + O.Q_CHUNK)
+                    s = sc.scores(blk, q0, q1, a, z)
+                    s = np.where(blk.fin[None, a:z] & np.isfinite(s), s, -np.inf)
+                    p = s - sc.bound(np.arange(q0, q1)[:, None], blk.aux[None, a:z])
+                    for (A, AI), v in (((D, I), s), ((P, PI), p)):
+                        dd, ii = O._topk_rows(v, K)
+                        ii = np.where(ii >= 0, ii + r0 + a, -1)
+                        A[q0:q1], AI[q0:q1] = O._merge_topk(A[q0:q1], AI[q0:q1], dd, ii, K)
+            r0 += blk.rows
+    return D, I, P, PI, aux, nr
+
+
+def old_build_reference(sc, corpus, K):
+    n = sc.n
+    D, P = np.full((n, K), -np.inf), np.full((n, K), -np.inf)
+    I, PI = np.full((n, K), -1, np.int64), np.full((n, K), -1, np.int64)
+    N = np.full((n, K), np.nan)
+    for f, p in enumerate(corpus.paths):
+        Df, If, Pf, PIf, aux, nr = old_scan_file(sc, p, corpus.fs, K)
+        D, I, N, P, PI = X._merge_file(D, I, N, P, PI, Df, If, Pf, PIf, aux, nr, f, corpus, K)
+    return {"D": D, "I": I, "N": N, "P": P, "PI": PI}
+
+
+def _bits(a, b):
+    for k in a:
+        assert np.array_equal(a[k], b[k], equal_nan=True), k
+
+
+@pytest.mark.parametrize("shape", ["sparse", "multivector"])
+@pytest.mark.parametrize("metric", ["ip", "cosine"])
+@pytest.mark.parametrize("K", [1, 5, 12, 400])
+@pytest.mark.parametrize("pending_max", [1, 9, 1 << 21])
+def test_the_batched_scan_is_the_per_tile_scan_bit_for_bit(tmp_path, small_tiles, monkeypatch, shape,
+                                                          metric, K, pending_max):
+    """Each file's lists (no seed) and the whole reference (the seed from the global lists) equal
+    the old per-tile selection's exactly: values, ids, aux; K below, near and above a file's rows."""
+    monkeypatch.setattr(X.RunningTopK, "PENDING_MAX", pending_max)
+    monkeypatch.setenv(X.DEVICE_ENV, "cpu")
+    sc, corpus, _, _ = CASES[shape](tmp_path, metric)
+    for p in corpus.paths:
+        got, want = sc.scan_file(p, corpus.fs, K), old_scan_file(sc, p, corpus.fs, K)
+        for g, w in zip(got, want):
+            assert np.array_equal(g, w)
+    r = X.build_reference(sc, corpus, K)
+    assert r.pop("device") == "cpu"
+    _bits(r, old_build_reference(sc, corpus, K))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_seeded_reference_is_the_unseeded_one_with_exact_ties(tmp_path, small_tiles, monkeypatch, seed):
+    """Small integer weights over a tiny vocabulary: many exactly equal scores, ties with the
+    global K-th straddling every file boundary (the seed's equality case), many zero scores
+    (floor 0) and duplicate rows."""
+    monkeypatch.setattr(X.RunningTopK, "PENDING_MAX", 5)
+    monkeypatch.setenv(X.DEVICE_ENV, "cpu")
+    rng = np.random.default_rng(seed)
+    rows = [(rng.choice(6, m, replace=False), rng.integers(1, 3, m).astype(np.float32))
+            for m in rng.integers(0, 4, 160)]
+    corpus = _corpus(tmp_path, [_sp_array(r) for r in _split(rows, (50, 1, 0, 60, 49))])
+    qrows = [(rng.choice(6, m, replace=False), rng.integers(1, 3, m).astype(np.float32))
+             for m in rng.integers(1, 4, 7)]
+    sc = X.Sparse(_queries(tmp_path, _sp_array(qrows), SP), "ip", "v")
+    for K in (3, 20, 70):
+        r = X.build_reference(sc, corpus, K)
+        r.pop("device")
+        _bits(r, old_build_reference(sc, corpus, K))
+
+
 def test_the_bounds_are_the_documented_formulas(tmp_path):
     g = X.gamma
     sp_ip = sparse_case(tmp_path, "ip")[0]

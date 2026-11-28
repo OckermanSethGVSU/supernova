@@ -439,7 +439,7 @@ def test_cli_pylate_transfer_modes(mv_corpus, monkeypatch, tmp_path, mode, tmode
                 r["queries_mode"], r["widen_where"], r["temp_mem"]) == \
             ("pylate", "pylate", mode,
              "max_bytes=8192MiB" + (",per-query" if pylate_engine.pylate_released(mode)
-                                    else ",query_buckets=1"),
+                                    else ",query_buckets=1") + ",mv_block=1024MiB",
              "resident", "device", "n/a")
         assert r["engine_version"] == f"1.6.0+{pylate_engine.PYLATE_COMMIT[:7]}"
         assert r["pylate_rerank_results"] == ("device" if pylate_engine.pylate_released(mode) else "n/a")

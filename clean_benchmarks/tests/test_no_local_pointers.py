@@ -28,8 +28,6 @@ ALLOWED = {
     (".gitignore", "/clean_benchmarks/tests/reference/"),
     (".gitignore", "/clean_benchmarks/tests/equivalence/"),
     ("clean_benchmarks/.gitignore", "/.review_scratch/"),
-    # pytest must not collect the local reference dir when it exists
-    ("clean_benchmarks/pyproject.toml", 'norecursedirs = ["tests/reference"]'),
 }
 
 

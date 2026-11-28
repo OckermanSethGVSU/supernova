@@ -17,7 +17,8 @@ to run on a GPU node.
 Data locations are written as `${READ}` and `${WRITE}`.
 
 These files are the record of each experiment's final settings, for anyone recreating the
-runs. Tests never read them: they use their own copies in `tests/fixtures/experiments/`.
+runs. Tests use their own copies in `tests/fixtures/experiments/`; only `tests/test_real_experiments.py`
+reads these, to check that each loads and validates (never which values it holds).
 
 ## Experimental Workflow
 

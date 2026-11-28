@@ -27,7 +27,7 @@ NET_DEV = "/proc/net/dev"  # Linux; elsewhere net_rx_* are left empty
 CSV_FIELDS = [
     "regime", "backend", "engine", "engine_version", "queries_mode", "nq", "k", "metric",
     "modality", "d", "n_files", "max_files",
-    "rows", "rows_per_file", "nnz", "nnz_kept", "tokens", "prefetch", "workers", "readers", "reader", "reader_pool",
+    "rows", "rows_per_file", "gpu_blocks", "nnz", "nnz_kept", "tokens", "prefetch", "workers", "readers", "reader", "reader_pool",
     "reader_pa_cpu_threads",
     "reader_pa_io_threads", "vectors_mem_limit", "temp_mem",
     "rmm_pool", "cuvs_merge", "cuvs_sync", "sparse_batches", "spare_mode", "spare_events", "sparse_project", "pylate_mode",
@@ -103,6 +103,10 @@ EVENT_FIELDS = ("h2d_s", "widen_s", "search_s", "d2h_s", "engine_gap_s", "sync_w
                 "sync_waits", "h2d_exposed_s", "h2d_overlapped", "gpu_idle_s", "ids_s",
                 "lib_s", "search_harness_s")
 # The trace (always written, to results_io.trace_path(--csv)): one row per file per pass.
+# A multi-vector file searched as several GPU blocks (--mv-block-mib) still has one row: its
+# blocks' rows, stall, engine_call, merge, build, wait and h2d spans are summed into it, and
+# h2d_overlapped counts the file's blocks uploaded ahead (0 / 1 for a one-block file). The CSV's
+# gpu_blocks is the pass's block count (= n_files when no file was cut).
 # Consumer-side times (stall / engine_call / build / merge / t_got / t_done) and worker-side
 # times (w_start / w_end / fetch / read_table / convert / widen_host) share the perf_counter
 # clock (CLOCK_MONOTONIC, the same in the reader processes), as seconds since the pass began.

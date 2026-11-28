@@ -315,13 +315,17 @@ def list_parquet(uri, recursive=False):
     the same way); a file is used as-is."""
     if "://" not in uri:
         uri = os.path.abspath(uri)
+    is_dir = uri.split("?", 1)[0].endswith("/")   # from_uri drops the trailing "/"
     fs, path = pafs.FileSystem.from_uri(uri)
     path = path.rstrip("/") or path  # "s3://bucket/prefix/" lists like the prefix
-    info = fs.get_file_info(path)
-    if info.type == pafs.FileType.NotFound:
-        raise FileNotFoundError(uri)
-    if info.type == pafs.FileType.File:
-        return fs, [FileRef(info.path, info.size)]
+    if not is_dir:
+        # a trailing "/" names a prefix, which is listed without looking up the bare key: on S3
+        # that lookup is a HeadObject, which a role allowed only under "prefix/" is refused
+        info = fs.get_file_info(path)
+        if info.type == pafs.FileType.NotFound:
+            raise FileNotFoundError(uri)
+        if info.type == pafs.FileType.File:
+            return fs, [FileRef(info.path, info.size)]
     infos = fs.get_file_info(pafs.FileSelector(path, recursive=recursive))
     refs = sorted(
         (FileRef(i.path, i.size) for i in infos

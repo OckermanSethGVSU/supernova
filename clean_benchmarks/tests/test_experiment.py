@@ -117,9 +117,13 @@ def test_preset_then_entry_knobs():
 
 
 def test_placeholders_are_found():
-    e = E.load(os.path.join(CB, E.path_of("sparse_fineweb")))
-    assert E.placeholders(e) == ["queries.nq = 'TODO'"]   # its corpus is ${READ}/corpus/ now
-    assert E.placeholders(E.load(os.path.join(CB, E.path_of("dense_coyo")))) == []
+    """TODO io values are each reported; set to numbers, none is (the values are set here, so
+    the test does not depend on which experiments are tuned yet)."""
+    todo = ["io.files_in_flight=TODO", "io.gets=TODO", "io.part_mib=TODO"]
+    tuned = ["io.files_in_flight=4", "io.gets=512", "io.part_mib=16"]
+    assert E.placeholders(_exp("dense_coyo", todo)) == [
+        "io.files_in_flight = 'TODO'", "io.gets = 'TODO'", "io.part_mib = 'TODO'"]
+    assert E.placeholders(_exp("dense_coyo", tuned)) == []
 
 
 def test_base_inheritance_and_sweep_expansion():
@@ -256,7 +260,7 @@ def test_prep_schema_is_validated():
 def test_a_sweep_entry_searches_must_name_base_searches(tmp_path):
     from bench import experiment as E
     p = tmp_path / "s.yaml"
-    p.write_text(f"name: s\nbase: {os.path.join(CB, E.path_of('filtered_structured'))}\n"
+    p.write_text(f"name: s\nbase: {E.path_of('filtered_structured')}\n"
                  "io: {files_in_flight: 4, gets: 512, part_mib: 16}\n"
                  "sweep:\n  - {system: faiss_gather, searches: [nope], grid: {io.files_in_flight: [2]}}\n")
     with pytest.raises(E.ExperimentError, match="searches"):
@@ -323,7 +327,7 @@ def test_an_io_grid_covers_an_io_todo():
 
 def test_bench_experiment_get_reads_the_base_chain(tmp_path):
     sw = tmp_path / "sw.yaml"
-    sw.write_text(f"name: sw\nbase: {os.path.join(CB, E.path_of('filtered_structured'))}\n"
+    sw.write_text(f"name: sw\nbase: {E.path_of('filtered_structured')}\n"
                   "sweep: {system: novabf}\n")
     p = subprocess.run([sys.executable, "-m", "bench.experiment", str(sw), "--get", "modality"],
                        cwd=CB, capture_output=True, text=True)

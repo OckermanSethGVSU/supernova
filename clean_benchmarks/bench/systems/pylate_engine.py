@@ -19,6 +19,12 @@ from bench.data.formats import multivector as multivec
 # pinned at this commit (v1.6.0)
 PYLATE_COMMIT = "3389837ce465ee66e46f369a3f821a96788b7f29"
 PYLATE_DEFAULT_MAX_MIB = 8192
+# --mv-block-mib: the largest GPU block a multi-vector file reaches PyLate in,
+# MiB of packed bytes; a larger file is cut into consecutive document ranges
+# (loop.MvBlockStream), so --h2d-overlap holds two such blocks, not two files.
+# Sized so two blocks, the default PyLate scratch, the outputs and the overlap
+# margin fit an A10G's free memory; 0 = one block per file
+MV_BLOCK_DEFAULT_MIB = 1024
 # --pylate-rerank-results (rerank modes): device (default: results uploaded,
 # ids globalised on the device, copied back like every engine's) or host
 # (kept on the host, no round trip)
@@ -70,11 +76,32 @@ def mv_views(torch, buf_t, xb):
     """Device views of a packed multi-vector block's parts (no copy): token
     offsets int64 (n_rows + 1,) and tokens (n_tok, dim) float16 / float32 as
     stored; ``buf_t`` the block's bytes on the device, ``xb`` the host block
-    (its header)."""
-    n, nt, dim, vb, o_o, o_t = multivec.header_fields(xb)
+    (its header), or a multivec.MvPart (its device layout). A part's offsets
+    arrive counted from the file's first token and are rebased to its own
+    first token here (one small device subtraction, no sync)."""
+    part = isinstance(xb, multivec.MvPart)
+    n, nt, dim, vb, o_o, o_t = xb.device_fields() if part else multivec.header_fields(xb)
     off = buf_t[o_o:o_o + 8 * (n + 1)].view(torch.int64)
+    if part:
+        off = off - off[:1]
     tok = buf_t[o_t:o_t + vb * nt * dim].view(torch.float16 if vb == 2 else torch.float32)
     return off, tok.view(nt, dim)
+
+
+def part_to_device(torch, p, device, non_blocking):
+    """One device buffer laid out as ``p.device_fields()`` says, filled by two
+    copies straight from the part's source buffer (its offsets, then its
+    tokens): no host copy. From a page-locked ring slot (--h2d pinned) both are
+    async DMAs on the current stream. Always a fresh buffer, also on torch's CPU
+    device, so the cosine normalise may write it."""
+    _, _, _, _, _, o_t = p.device_fields()
+    buf = torch.empty(p.device_nbytes, dtype=torch.uint8, device=device)
+    ob = p.offsets_bytes()
+    buf[:ob.size].copy_(torch.from_numpy(ob), non_blocking=non_blocking)
+    tb = p.token_bytes()
+    if tb.size:
+        buf[o_t:o_t + tb.size].copy_(torch.from_numpy(tb), non_blocking=non_blocking)
+    return buf
 
 
 def own_token_index(torch, off_d, len_d, docs, L, n_tok):
@@ -131,7 +158,7 @@ class MvPylateBackend(base.ResidentBackend):
 
     def __init__(self, k, mode, device="cuda", events=True, metric="ip",
                  max_bytes=PYLATE_DEFAULT_MAX_MIB << 20, module=None, rerank_results="device",
-                 query_buckets=1):
+                 query_buckets=1, block_bytes=0):
         try:
             import torch  # noqa: F401
             rank, scores, version = module if module is not None else pylate_module()
@@ -150,6 +177,10 @@ class MvPylateBackend(base.ResidentBackend):
         if int(query_buckets) < 1 or (int(query_buckets) > 1 and pylate_released(mode)):
             raise ValueError("query_buckets: >= 1, and > 1 only for scores-batched")
         self.query_buckets = int(query_buckets)
+        if int(block_bytes) < 0:
+            raise ValueError("block_bytes: >= 0 (0 = one block per file)")
+        # read by run_pass: files over this many packed bytes come as MvPart blocks
+        self.mv_block_bytes = int(block_bytes)
         super().__init__(k, np.float32, device, events)
         self.queries_mode = "resident"
         self.metric, self.mode, self.max_bytes = metric, mode, int(max_bytes)
@@ -204,6 +235,11 @@ class MvPylateBackend(base.ResidentBackend):
 
     # ------------------------------------------------------------ per block
 
+    def _to_dev(self, x):
+        if isinstance(x, multivec.MvPart):
+            return part_to_device(self.torch, x, self.device, self._nb)
+        return super()._to_dev(x)
+
     def _block_search(self, xb, xb_h, e1):
         """Views of the packed block, fp16 tokens widened, cosine tokens
         normalised in place (copied first if the view is the host block, CPU
@@ -219,15 +255,18 @@ class MvPylateBackend(base.ResidentBackend):
             if ev:
                 e2 = self._mark()
         e2n = e2
+        part = isinstance(xb, multivec.MvPart)
         if self.normalize_blocks:
-            if not widened and not self._owned(xb_t, xb):
+            # a part's device buffer is always its own (part_to_device)
+            if not widened and not part and not self._owned(xb_t, xb):
                 tok = tok.clone()  # never write the host block (CPU device only)
             nrm = torch.linalg.vector_norm(tok, dim=1, keepdim=True)
             tok.div_(torch.where(nrm > 0, nrm, torch.ones_like(nrm)))
             del nrm
             if ev:
                 e2n = self._mark()
-        off_h = multivec.unpack(xb).offsets  # host: the planning reads these
+        # host: the planning reads these
+        off_h = xb.local_offsets() if part else multivec.unpack(xb).offsets
         D, I = self._engine_search(off_d, tok, off_h)
         return D, I, (e1, e2), (e2, e2n), e2n
 

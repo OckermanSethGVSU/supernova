@@ -10,7 +10,7 @@ import faiss  # must import after cudalibs.torch_first() has loaded torch's CUDA
 import numpy as np
 
 from bench.record import results_io, schema
-from bench.data.sources import NOT_READY
+from bench.data.sources import NOT_READY, Block
 from bench.timing import Stages, now
 from bench.systems import streaming as base, cuvs_engine
 from bench.data.formats import multivector as multivec
@@ -19,12 +19,97 @@ from bench.data.formats import sparse
 
 def block_rows(x):
     """Rows of a block: a packed sparse / multi-vector block's header count,
-    else shape[0]."""
+    a multi-vector part's documents, else shape[0]."""
+    if isinstance(x, multivec.MvPart):
+        return x.n_rows
     if sparse.is_packed(x):
         return sparse.packed_rows(x)
     if multivec.is_packed(x):
         return multivec.packed_rows(x)
     return x.shape[0]
+
+
+class MvBlockStream:
+    """The pass's file stream with every multi-vector file larger than
+    ``cap_bytes`` cut into GPU blocks (multivec.split_packed): consecutive
+    document ranges of the file, each yielded as a Block whose ``vectors`` is an
+    MvPart over the file's own buffer (no copy) and whose ``offset`` is the
+    global id of the range's first document. A file that fits is yielded as is.
+
+    Same interface as the stream it wraps (next / poll / close): ``poll()``
+    returns the file's next part at once while the file has parts left, and
+    polls the underlying stream only for the next file. The remaining parts of a
+    file are dropped as they are handed out, so a file's ring slot is released
+    once its last part has been searched."""
+
+    def __init__(self, it, cap_bytes):
+        self._it, self.cap = it, int(cap_bytes)
+        self._left = []  # the current file's parts not handed out yet
+
+    def __iter__(self):
+        return self
+
+    def _split(self, block):
+        parts = multivec.split_packed(block.vectors, self.cap) \
+            if multivec.is_packed(block.vectors) else None
+        if parts is None:
+            return block
+        self._left = [Block(block.offset + p.d0, p, block.path, block.info) for p in parts]
+        self._left.reverse()
+        return self._left.pop()
+
+    def __next__(self):
+        if self._left:
+            return self._left.pop()
+        return self._split(next(self._it))
+
+    def poll(self):
+        if self._left:
+            return self._left.pop()
+        got = self._it.poll()
+        if got is None or got is NOT_READY:
+            return got
+        return self._split(got)
+
+    def close(self):
+        self._left = []
+        close = getattr(self._it, "close", None)
+        if close is not None:
+            close()
+
+
+def _continues(block):
+    """True for a GPU block that is a later part of the file before it."""
+    v = block.vectors
+    return isinstance(v, multivec.MvPart) and v.index > 0
+
+
+def merge_part_rows(files, cont):
+    """Per-file trace tuples from per-GPU-block ones: consecutive entries with
+    ``cont`` True continue the previous file (a later part of it) and are added
+    into it. Rows, stall, engine_call, merge, wait, build and the h2d spans are
+    summed, t_got is the first part's and t_done the last's, waited is true if
+    any part waited, and h2d_overlapped counts the file's parts uploaded ahead."""
+    out = []
+    for f, c in zip(files, cont):
+        if not c or not out:
+            out.append(f)
+            continue
+        p = out[-1]
+        (path, n, stall, call, merge, t_got, _, info, (wait, waited), build, h2d) = p
+        (_, n2, stall2, call2, merge2, _, t_done2, _, (wait2, waited2), build2, h2d2) = f
+
+        def add(a, b):
+            return None if a is None or b is None else a + b
+        if h2d is None or h2d2 is None:
+            hh = None
+        else:
+            hh = tuple(add(a, b) for a, b in zip(h2d, h2d2))
+        out[-1] = (path, n + n2, stall + stall2, call + call2, merge + merge2, t_got, t_done2,
+                   info, (add(wait, wait2), None if waited is None or waited2 is None
+                          else bool(waited) or bool(waited2)),
+                   (build or 0.0) + (build2 or 0.0), hh)
+    return out
 
 
 # --------------------------------------------------------------- core loop
@@ -62,6 +147,11 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
     buckets are summed from, times relative to the pass start; ``trace_rows``
     turns it into rows after the pass.
 
+    A backend with ``mv_block_bytes`` > 0 (PyLate, --mv-block-mib) gets every
+    larger multi-vector file as several GPU blocks (MvBlockStream); each block
+    is searched, polled ahead, uploaded ahead and merged exactly as a file
+    would be, and its trace entries are added back into one per file.
+
     ``clock``: an optional bench.timing.LegClock, observe only, started just
     after ``t_start`` and stopped just after ``t_end``."""
     # A distance engine (cuVS cosine: 1 - cos, ascending) is merged as
@@ -90,6 +180,12 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
     nnz_kept = None  # ... the ones searched (after --sparse-project; else = nnz)
     tokens = None  # multi-vector blocks: their tokens, summed
     files = []
+    # per entry of ``files``: True when it is a later GPU block of the file before it
+    cont = []
+    # --mv-block-mib: multi-vector files over this many packed bytes reach the
+    # engine as several GPU blocks (MvBlockStream); 0 = one block per file
+    mv_cap = int(getattr(backend, "mv_block_bytes", 0) or 0) if filt is None else 0
+    gpu_blocks = 0
     rx0 = net_rx_bytes()
     ru0 = resource.getrusage(resource.RUSAGE_SELF)
     backend.alloc_peak_reset()  # host-side counter, no device sync
@@ -127,6 +223,7 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         files.append((blk.path, nb, fstall, sub + (t2 - tw), t3 - t2, tg - t_start, t3 - t_start,
                       blk.info, backend.last_wait, backend.last_build,
                       getattr(backend, "last_h2d", None)))
+        cont.append(_continues(blk))
     t_start_unix = time.time()
     t_start = now()
     if clock is not None:
@@ -135,6 +232,8 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         backend.begin_pass()  # a fresh running top-k, inside the clock
     it = source.stream(n_files or None, pollable=overlap) if n_files or overlap \
         else iter(source)
+    if mv_cap:
+        it = MvBlockStream(it, mv_cap)
     ahead = None       # block i+1, taken by the poll before search i
     ahead_stall = 0.0  # poll seconds spent on the next block (its stall)
     ended = False      # a poll found the end of the stream
@@ -157,25 +256,33 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
             xb = block.vectors
             off_kw = {"offset": block.offset} if on_device else {}
             n = block_rows(xb)
-            full_bytes = xb.nbytes  # the decoded file's bytes (the MAX_FILE_BYTES cap, max_block_bytes)
+            gpu_blocks += 1
+            part = isinstance(xb, multivec.MvPart)
+            # the decoded file's bytes (the MAX_FILE_BYTES cap, max_block_bytes) and rows
+            # (rows_per_file), also for a GPU block that is part of a file
+            full_bytes = xb.src.nbytes if part else xb.nbytes
+            fr = xb.file_rows if part else n
             comp = getattr(block, "compact", None)
             if comp is not None:
                 # compacted by its reader (gather / union): ``xb`` holds the
                 # kept rows; rows / bytes stay the file's
                 n = comp.n_rows
                 full_bytes = n * xb.shape[1] * xb.itemsize
+                fr = n
                 del comp
             if sparse.is_packed(xb):
                 # header reads: the file's stored nonzeros, and the ones kept
                 # by --sparse-project's projection (the same without it)
                 nnz = (nnz or 0) + sparse.packed_stored_nnz(xb)
                 nnz_kept = (nnz_kept or 0) + sparse.packed_nnz(xb)
+            elif part:
+                tokens = (tokens or 0) + xb.n_tok
             elif multivec.is_packed(xb):
                 tokens = (tokens or 0) + multivec.packed_tokens(xb)  # a header read
             elif d is not None and xb.shape[1] != d:
                 raise ValueError(f"{block.path}: block is {xb.shape[1]}-D, "
                                  f"queries are {d}-D")
-            if max_block_bytes and full_bytes > max_block_bytes:
+            if max_block_bytes and full_bytes > max_block_bytes and not (part and xb.index):
                 raise RuntimeError(f"{block.path}: decoded block {full_bytes} B > "
                                    f"the {max_block_bytes} B per-file cap (MAX_FILE_BYTES)")
             tc = t1  # engine_call starts here (after the poll, with --h2d-overlap)
@@ -220,8 +327,9 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
                     call += own
                     files.append((block.path, n, file_stall, own, 0.0, t1 - t_start,
                                   t2 - t_start, block.info, (None, None), 0.0, None))
+                    cont.append(False)
                     rows += n
-                    max_rows = max(max_rows, n)
+                    max_rows = max(max_rows, fr)
                     max_bytes = max(max_bytes, full_bytes)
                     del block, xb
                     continue
@@ -238,7 +346,7 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
                     del p  # else it pins block i-1's ring slot through next(it): the ring grows
                 pending = (tok, block, n, file_stall, t1, t2 - tc, prep)
                 rows += n
-                max_rows = max(max_rows, n)
+                max_rows = max(max_rows, fr)
                 max_bytes = max(max_bytes, full_bytes)
                 del tok, block, xb, prep  # the token / pending keep what must live
                 continue
@@ -261,8 +369,9 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
             files.append((block.path, n, file_stall, t2 - tc, t3 - t2,
                           t1 - t_start, t3 - t_start, block.info, backend.last_wait,
                           backend.last_build, getattr(backend, "last_h2d", None)))
+            cont.append(_continues(block))
             rows += n
-            max_rows = max(max_rows, n)
+            max_rows = max(max_rows, fr)
             max_bytes = max(max_bytes, full_bytes)
             del block, xb, got
     finally:
@@ -432,7 +541,10 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         "worker_cpu_sys_s": w_sys if procs else "",
         "t_start_unix": t_start_unix,
         "t_end_unix": t_end_unix,
-        "trace": (t_start, files),
+        # blocks handed to the engine: one per file, or more where --mv-block-mib
+        # cut a multi-vector file into several (the trace keeps one row per file)
+        "gpu_blocks": gpu_blocks,
+        "trace": (t_start, merge_part_rows(files, cont) if any(cont) else files),
     }
     if filt is not None:
         fst = filt.stats.as_dict()

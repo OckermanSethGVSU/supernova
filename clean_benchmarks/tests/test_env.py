@@ -20,7 +20,7 @@ def test_paper_run_hashes_textscan_for_a_filtered_sweep_file(tmp_path, base, tex
     if not os.path.isdir(os.path.join(repo, "crates", "nova-textscan")):
         pytest.skip("no crates/nova-textscan in this checkout")
     sw = tmp_path / "sw.yaml"
-    sw.write_text(f"name: sw\nbase: {os.path.join(CB, E.path_of(base))}\n"
+    sw.write_text(f"name: sw\nbase: {E.path_of(base)}\n"
                   "sweep: {system: novabf}\nsubset: {files: 1}\n")
     act, chk = tmp_path / "act.sh", tmp_path / "chk.py"
     act.write_text(f"export CONDA_PREFIX={os.path.dirname(os.path.dirname(sys.executable))}\n"

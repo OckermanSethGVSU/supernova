@@ -247,6 +247,118 @@ def table_ragged(table, column, out=None):
     return x
 
 
+# ------------------------------------------------- GPU blocks (sub-file parts)
+
+def block_ranges(x, cap_bytes):
+    """Consecutive document ranges ``[(d0, d1)]`` of packed block ``x`` whose
+    own packed bytes (``packed_nbytes`` of the range) are at most ``cap_bytes``.
+
+    Greedy from the first document: each range takes as many documents as fit.
+    A single document larger than the cap is a range of its own. A block with no
+    documents gives one empty range. Host only, reads the offsets alone."""
+    n, _, dim, vb, _, _ = header_fields(x)
+    if n == 0:
+        return [(0, 0)]
+    off = unpack(x).offsets
+
+    def cost(d0, d1):
+        return packed_nbytes(d1 - d0, int(off[d1] - off[d0]) * dim, vb)
+    out, d0 = [], 0
+    while d0 < n:
+        # largest d1 in (d0, n] with cost(d0, d1) <= cap (cost grows with d1), at least d0 + 1
+        lo, hi = d0 + 1, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if cost(d0, mid) <= cap_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        out.append((d0, lo))
+        d0 = lo
+    return out
+
+
+class MvPart:
+    """Documents ``[d0, d1)`` of a packed block ``src`` (a file, usually a
+    reader's ring slot), handed to a GPU engine as a block of its own.
+
+    Holds no copy of the token data: ``offsets_bytes`` / ``token_bytes`` are
+    byte views of ``src``'s own sections (the offsets still absolute, i.e.
+    counted from the file's first token), so an upload copies them straight
+    from the slot. On the device the part is laid out as ``device_fields``
+    says: the offsets at 0, the tokens at the next 256-byte boundary.
+    ``index`` / ``count``: the part's place among its file's parts."""
+
+    __slots__ = ("src", "d0", "d1", "index", "count", "t0", "t1", "_f")
+
+    def __init__(self, src, d0, d1, index=0, count=1):
+        self.src, self.d0, self.d1, self.index, self.count = src, d0, d1, index, count
+        self._f = header_fields(src)
+        off = unpack(src).offsets
+        self.t0, self.t1 = int(off[d0]), int(off[d1])
+
+    @property
+    def n_rows(self):
+        return self.d1 - self.d0
+
+    @property
+    def n_tok(self):
+        return self.t1 - self.t0
+
+    @property
+    def file_rows(self):
+        return self._f[0]
+
+    @property
+    def dim(self):
+        return self._f[2]
+
+    def device_fields(self):
+        """``(n_rows, n_tok, dim, value_itemsize, offsets_off, tokens_off)`` of
+        the part's device buffer (as header_fields gives for a packed block)."""
+        n = self.n_rows
+        return (n, self.n_tok, self._f[2], self._f[3], 0, _al(8 * (n + 1)))
+
+    @property
+    def device_nbytes(self):
+        _, nt, dim, vb, _, o_t = self.device_fields()
+        return o_t + _al(vb * nt * dim)
+
+    @property
+    def packed_bytes(self):
+        """The part's size as a packed block of its own (what the cap bounds)."""
+        return packed_nbytes(self.n_rows, self.n_tok * self._f[2], self._f[3])
+
+    def offsets_bytes(self):
+        """uint8 view of ``src``'s offsets d0 .. d1 (n_rows + 1 int64, absolute)."""
+        o_o = self._f[4]
+        return self.src[o_o + 8 * self.d0:o_o + 8 * (self.d1 + 1)]
+
+    def token_bytes(self):
+        """uint8 view of ``src``'s tokens of documents d0 .. d1-1."""
+        _, _, dim, vb, _, o_t = self._f
+        return self.src[o_t + vb * dim * self.t0:o_t + vb * dim * self.t1]
+
+    def local_offsets(self):
+        """The part's offsets counted from its own first token (host, n_rows + 1)."""
+        return unpack(self.src).offsets[self.d0:self.d1 + 1] - self.t0
+
+    def tokens(self):
+        """The part's (n_tok, dim) tokens: a view of ``src``."""
+        return unpack(self.src).tokens[self.t0:self.t1]
+
+
+def split_packed(x, cap_bytes):
+    """``x`` as a list of MvPart of at most ``cap_bytes`` packed bytes each
+    (block_ranges), or None when the whole block fits (it is then used as is)."""
+    if cap_bytes <= 0 or x.nbytes <= cap_bytes:
+        return None
+    rng = block_ranges(x, cap_bytes)
+    if len(rng) == 1:
+        return None
+    return [MvPart(x, a, b, i, len(rng)) for i, (a, b) in enumerate(rng)]
+
+
 def widen_packed(x, dtype):
     """``x`` with its tokens cast to ``dtype`` (a new packed block); ``x`` itself if already so."""
     r = unpack(x)
