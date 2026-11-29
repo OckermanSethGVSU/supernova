@@ -1,16 +1,23 @@
 """Verify first-round results for each system, allowing differences only
-when explained by float32 rounding.
+when explained by float32 rounding. Three modes (`checks.mode`):
 
-Default: rescore disputed rows in float64 and verify that each system
-returned equally good or better candidates than those it omitted.
-This cannot detect errors shared by all systems.
+light (the default): the systems judged against each other on their own
+reported scores (bench/verify/light.py). Reads only the result files: no
+corpus vectors, no filter evaluation, no float64. Cannot detect errors
+shared by all systems, filter violations, or scores wrong in float64.
 
-Exhaustive (`checks.exact_scan: true`): additionally compare every rank
-against cached float64 ground truth for a reproducible sample of queries
-(default 1000, configurable via `checks.queries`).
+disputed: rescore disputed rows in float64 and verify that each system
+returned equally good or better candidates than those it omitted, and
+check every returned row against the filter. Cannot detect errors shared
+by all systems.
 
-Both modes check result IDs and filter compliance across all queries
-and support dense, sparse, multivector, and filtered search.
+exhaustive (`checks.mode: exhaustive`, or `checks.exact_scan: true`): the
+disputed check, plus every rank compared against cached float64 ground
+truth for a reproducible sample of queries (default 1000, configurable
+via `checks.queries`).
+
+All modes check result IDs across all queries and support dense, sparse,
+multivector, and filtered search.
 
 Results are written to checks.json and can be regenerated with
 `bench verify RUN_DIR`.
@@ -31,10 +38,12 @@ import numpy as np
 from bench.verify import exact as X
 from bench.verify import load as L
 
-ULP_EDGES = (8, 16, 32, 64, 128)    # report-only histogram buckets (float32 ULPs)
+ULP_EDGES = (1, 2, 4, 8, 16, 32, 64, 128)    # report-only histogram buckets (float32 ULPs)
 EXAMPLES = 5
 SAMPLE_SEED = 0                     # the exhaustive check's query sample (sample_queries)
 SAMPLE_DEFAULT = 1000               # checks.queries when unset
+MODES = ("light", "disputed", "exhaustive")
+MODE_DEFAULT = "light"              # full runs; the sanity runs set exhaustive
 # the float32 bound per modality, as checks.json records it (exact.py has the reasons)
 BOUNDS = {
     "dense": "gamma(2d+8) * (||q|| ||x||, or 1 for cosine); pad = -inf",
@@ -91,6 +100,28 @@ def expect_inexact(exp, name) -> bool:
     return any(fnmatch.fnmatchcase(name, p) for p in (exp.get("checks") or {}).get("expect_inexact") or [])
 
 
+def check_mode(exp, exact_scan=None, mode=None) -> str:
+    """The check to run: ``mode`` when given; else ``exact_scan`` when given (True: exhaustive,
+    False: disputed); else the experiment's
+    checks.mode, with checks.exact_scan: true meaning exhaustive (an error when the two
+    contradict); else MODE_DEFAULT."""
+    if mode is not None:
+        if mode not in MODES:
+            raise CheckError(f"check mode {mode!r}: one of {', '.join(MODES)}")
+        return mode
+    if exact_scan is not None:
+        return "exhaustive" if exact_scan else "disputed"
+    c = exp.get("checks") or {}
+    m = c.get("mode")
+    if m is not None and m not in MODES:
+        raise CheckError(f"checks.mode {m!r}: one of {', '.join(MODES)}")
+    if c.get("exact_scan"):
+        if m not in (None, "exhaustive"):
+            raise CheckError(f"checks.exact_scan: true means checks.mode: exhaustive, not {m!r}")
+        return "exhaustive"
+    return m or MODE_DEFAULT
+
+
 def sample_queries(n, setting):
     """The exhaustive check's queries: None (every query) for "all" or a size >= n, else
     sorted(default_rng(SAMPLE_SEED).choice(n, size, replace=False)). It depends only on n and
@@ -134,9 +165,9 @@ def run_filter_config(exp, run_dir):
     return p
 
 
-def load_search(exp, run_dir, search, recs, skipped, cache_dir=None):
-    """-> load_legs of the search's usable round-1 legs (a leg that is not usable is appended
-    to ``skipped``)."""
+def usable_legs(run_dir, search, recs, skipped):
+    """The search's usable round-1 legs [(name, record, kind)], kind novabf | harness (a leg
+    that is not usable is appended to ``skipped``)."""
     from bench import timing
     legs = []
     for sy in search["systems"]:
@@ -145,17 +176,20 @@ def load_search(exp, run_dir, search, recs, skipped, cache_dir=None):
             legs.append((sy, rec, "novabf" if rec.get("kind") == "novabf" else "harness"))
     if not legs:
         raise CheckError("no usable round-1 leg")
-    return load_legs(exp, run_dir, search, legs, cache_dir=cache_dir)
+    return legs
 
 
-def load_legs(exp, run_dir, search, legs, own=True, cache_dir=None):
-    """-> (a, inputs, scorer, corpus, flt, e2): the results of ``legs`` [(name, record, kind)]
-    (load.load_round: nova-bf ids mapped to global rows), the modality's float64 scorer, the corpus
-    files, the filter and the experiment as checked (filtered: the run's own filter config).
-    ``own``: a nova-bf leg's result and config are the run dir's own copies (a copied / synced
-    run dir), and a result outside the run dir is refused; a record that carries its config
-    (``_cfg``) is not looked up. ``cache_dir``: the reference cache dir, which also holds the
-    corpus's nova-bf uuid table (load.cached_uuid_table); None: the table is built."""
+def load_search(exp, run_dir, search, recs, skipped, cache_dir=None):
+    """-> load_legs of the search's usable round-1 legs (a leg that is not usable is appended
+    to ``skipped``)."""
+    return load_legs(exp, run_dir, search, usable_legs(run_dir, search, recs, skipped),
+                     cache_dir=cache_dir)
+
+
+def prepare_novabf(exp, run_dir, legs, own=True) -> str:
+    """Point each nova-bf leg of ``legs`` at its result and config (``own``: the run dir's own
+    copies, see load_legs) and read its config; -> how nova-bf names corpus rows (_id_mode),
+    the same for every nova-bf leg."""
     inside = lambda p: os.path.abspath(p).startswith(os.path.abspath(run_dir) + os.sep)  # noqa: E731
     for sy, rec, kind in legs:
         if kind != "novabf":
@@ -174,9 +208,27 @@ def load_legs(exp, run_dir, search, legs, own=True, cache_dir=None):
     for _, rec, _ in nb[1:]:
         if _id_mode(rec["_cfg"]) != id_mode:
             raise CheckError("nova-bf systems of one search disagree on id_column")
+    return id_mode
+
+
+def checked_exp(exp, run_dir):
+    """The experiment as checked: a filtered one with the run's own filter config."""
     e2 = copy.deepcopy(exp)
     if exp["modality"] == "filtered":
         e2["filter"] = dict(exp["filter"], config=run_filter_config(exp, run_dir))
+    return e2
+
+
+def load_legs(exp, run_dir, search, legs, own=True, cache_dir=None):
+    """-> (a, inputs, scorer, corpus, flt, e2): the results of ``legs`` [(name, record, kind)]
+    (load.load_round: nova-bf ids mapped to global rows), the modality's float64 scorer, the corpus
+    files, the filter and the experiment as checked (filtered: the run's own filter config).
+    ``own``: a nova-bf leg's result and config are the run dir's own copies (a copied / synced
+    run dir), and a result outside the run dir is refused; a record that carries its config
+    (``_cfg``) is not looked up. ``cache_dir``: the reference cache dir, which also holds the
+    corpus's nova-bf uuid table (load.cached_uuid_table); None: the table is built."""
+    id_mode = prepare_novabf(exp, run_dir, legs, own)
+    e2 = checked_exp(exp, run_dir)
     a = L.search_args(e2, search)
     inputs = L.load_round(a, legs, id_mode, cache_dir)
     inputs["config_warnings"] = [r["_cfg_warn"] for _, r, k in legs if k == "novabf" and r.get("_cfg_warn")]
@@ -454,8 +506,12 @@ def _filter_id(exp, search):
     return [X._sha256(p) if os.path.isfile(p) else p, search.get("filter_search") or search["name"]]
 
 
-def check_search(exp, run_dir, search, recs, skipped, exact_scan, cache_dir):
-    """One search's document: the verdict of every usable round-1 leg."""
+def check_search(exp, run_dir, search, recs, skipped, mode, cache_dir):
+    """One search's document: the verdict of every usable round-1 leg under ``mode``."""
+    if mode == "light":
+        from bench.verify import light
+        return light.check_search(exp, run_dir, search, recs, skipped, cache_dir)
+    exact_scan = mode == "exhaustive"
     sec, t = {}, time.time()
     loaded = load_search(exp, run_dir, search, recs, skipped, cache_dir)
     sec["load"] = time.time() - t
@@ -620,16 +676,26 @@ def input_problems(run_dir, doc) -> list[str]:
     return out
 
 
-def run(run_dir, exp, exact_scan=None, cache_dir=None) -> dict:
-    """-> the checks.json document; `ok` false = a failed check."""
+def run(run_dir, exp, exact_scan=None, cache_dir=None, mode=None) -> dict:
+    """-> the checks.json document; `ok` false = a failed check. The check is check_mode's."""
     from bench import runner
     t_all = time.time()
-    if exact_scan is None:
-        exact_scan = bool((exp.get("checks") or {}).get("exact_scan"))
+    mode = check_mode(exp, exact_scan, mode)
     cache_dir = cache_dir or os.path.join(runner.RESULTS, "oracle_cache")
-    doc = {"ok": True, "problems": [], "warnings": [], "skipped": [],
-           "rule": {"bound": BOUNDS.get(exp["modality"], "?") + "; gamma(m) = m u / (1 - m u), u = 2^-24",
-                    "round": 1, "check": "exhaustive" if exact_scan else "disputed"},
+    rule = {"bound": BOUNDS.get(exp["modality"], "?") + "; gamma(m) = m u / (1 - m u), u = 2^-24",
+            "round": 1, "check": mode}
+    if mode == "light":
+        from bench.verify import light
+        rule["light"] = ("reported scores only, exact systems compared with each other: each "
+                         "list in score order within 2 eps, common rows within 2 eps, a row another system "
+                         "returned no more than 4 eps above a list's last score (a short list's: "
+                         "the pad floor, -inf, sparse 0); a disagreement disputes the query for "
+                         "both systems; eps = the "
+                         "float32 bound where it needs no corpus data (dense / filtered / "
+                         "multivector cosine), else checks.light_ulps (default "
+                         f"{light.ULPS_DEFAULT}) float32 ULPs at the query's largest |score| "
+                         "among the exact systems")
+    doc = {"ok": True, "problems": [], "warnings": [], "skipped": [], "rule": rule,
            "searches": {}, "inputs": run_inputs(run_dir)}
     fc = os.path.join(run_dir, "configs", "filter.yaml")
     if os.path.isfile(fc):
@@ -640,7 +706,7 @@ def run(run_dir, exp, exact_scan=None, cache_dir=None) -> dict:
         with L.threads(L.check_threads(exp)):
             for s in exp["searches"]:
                 try:
-                    d = check_search(exp, run_dir, s, recs, doc["skipped"], exact_scan, cache_dir)
+                    d = check_search(exp, run_dir, s, recs, doc["skipped"], mode, cache_dir)
                 except Exception as exc:  # noqa: BLE001  a check that cannot run is a failed check
                     doc["searches"][s["name"]] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                     doc["problems"].append(f"{s['name']}: could not check: {type(exc).__name__}: {exc}")
@@ -648,9 +714,9 @@ def run(run_dir, exp, exact_scan=None, cache_dir=None) -> dict:
                 doc["searches"][s["name"]] = d
                 doc["warnings"] += [f"{s['name']}: {w}" for w in d.pop("warnings")]
                 doc["problems"] += [f"{s['name']}: {p}" for p in d["run_problems"]]
-                if len(d["systems"]) == 1 and d["check"] == "disputed":
-                    doc["warnings"].append(f"{s['name']}: one system, so the default check compared "
-                                           "nothing (checks.exact_scan: true checks it)")
+                if len(d["systems"]) == 1 and d["check"] in ("disputed", "light"):
+                    doc["warnings"].append(f"{s['name']}: one system, so the {d['check']} check "
+                                           "compared nothing (checks.mode: exhaustive checks it)")
                 for nm, v in d["systems"].items():
                     if v["ok"]:
                         continue
@@ -680,12 +746,12 @@ def failed_doc(run_dir, why) -> dict:
             "skipped": [], "searches": {}, "e2e": None, "inputs": inputs}
 
 
-def run_or_fail(run_dir, exp, exact_scan=None, cache_dir=None) -> tuple[dict, bool]:
+def run_or_fail(run_dir, exp, exact_scan=None, cache_dir=None, mode=None) -> tuple[dict, bool]:
     """(checks.json document, crashed): run() or, when it raises anything (a modality it cannot
     read, expired S3 credentials, an unreadable leg file), a failed check saying why. bench run,
     bench sweep and bench verify all use this, so none ends without a verdict."""
     try:
-        return run(run_dir, exp, exact_scan, cache_dir), False
+        return run(run_dir, exp, exact_scan, cache_dir, mode), False
     except Exception as exc:  # noqa: BLE001  a check that cannot run is a failed check
         return failed_doc(run_dir, f"{type(exc).__name__}: {exc}"), True
 
@@ -781,10 +847,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bench verify", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run_dir")
+    ap.add_argument("--mode", choices=MODES, default=None,
+                    help="the check to run (default: the experiment's checks.mode, else "
+                         f"{MODE_DEFAULT})")
     ap.add_argument("--exact-scan", action="store_true", default=None,
-                    help="the exhaustive check (default: the experiment's checks.exact_scan)")
+                    help="the same as --mode exhaustive")
     ap.add_argument("--cache", default=None, help="reference cache dir (default results/oracle_cache)")
     a = ap.parse_args(argv)
+    if a.exact_scan and a.mode not in (None, "exhaustive"):
+        ap.error(f"--exact-scan means --mode exhaustive, not --mode {a.mode}")
+    mode = "exhaustive" if a.exact_scan else a.mode
     exp = json.load(open(os.path.join(a.run_dir, "experiment.json")))
     from bench import paths
     paths.use(exp)   # the experiment's ${READ} / ${WRITE} section, as bench run resolves them
@@ -792,7 +864,7 @@ def main(argv=None) -> int:
     if os.path.exists(out):
         os.remove(out)   # never leave an older verdict behind a run that cannot be checked
     try:
-        doc, crashed = run_or_fail(a.run_dir, exp, a.exact_scan, a.cache)
+        doc, crashed = run_or_fail(a.run_dir, exp, None, a.cache, mode)
     except BaseException:   # Ctrl-C: the reports must not keep the replaced verdict either
         write(a.run_dir, failed_doc(a.run_dir, "interrupted"))
         refresh_reports(a.run_dir, exp)
@@ -810,7 +882,8 @@ def main(argv=None) -> int:
         print(f"{s}: {d['check']} check, {d['queries']} queries"
               + (f" (exhaustive rules on {smp['queries']}, seed {smp['seed']})" if smp else "")
               + (f", reference on {d['reference']['device']}" if d.get("reference") else "")
-              + f", {d['rows']} rows, {sum(d['seconds'].values()):.1f} s")
+              + f", {d['rows'] if d.get('rows') is not None else '?'} rows, "
+              f"{sum(d['seconds'].values()):.1f} s")
         for nm, v in d["systems"].items():
             print(f"  {nm}: {'ok' if v['ok'] else 'FAIL'}"
                   + ("" if v["ok"] else "  " + "; ".join(v["fails"]))

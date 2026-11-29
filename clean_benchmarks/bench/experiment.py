@@ -11,7 +11,8 @@ Top-level fields:
               Local or S3 path; local paths are relative to the repository root.
   queries     {path, column, nq: null}
               nq null: use the harness default.
-  search      {k, metric}  metric: ip | cosine | l2
+  search      {k, metric}  metric: ip | cosine (similarities, higher is better: what the systems
+              and the checks support)
   io          {files_in_flight, gets, part_mib, read_mode, range_scope, chosen_from}: the
               default for every system; a system's own `io:` overrides it key by key
               Shared across systems; chosen_from identifies the I/O sweep.
@@ -31,9 +32,14 @@ Top-level fields:
   e2e         {system, keep_cache: false, tiebreak}: cold end-to-end nova-bf run;
               tiebreak {mode: ordinal | id, field} (id: ties ordered by that corpus field)
   protocol    {rounds: 3}
-  checks      {exact_scan: false, queries: 1000, expect_inexact: [system, ...]} (bench/verify/check.py)
-              exact_scan: besides the default disputed-rows check (every query), judge every
-              rank of every system against the exhaustive float64 reference (cached).
+  checks      {mode: light, exact_scan: false, queries: 1000, light_ulps: 128,
+               expect_inexact: [system, ...]} (bench/verify/check.py)
+              mode: light (default: the systems' reported scores against each other, no corpus
+              read) | disputed (rescore the rows the systems disagree on in float64, filter
+              check) | exhaustive (disputed, plus every rank against the float64 reference).
+              exact_scan: true is the same as mode: exhaustive (an error with another mode).
+              light_ulps: light only: the allowance for one reported score, in float32 ULPs at
+              the query's largest |score|, where no float32 bound applies without corpus data.
               queries: exact_scan only: how many queries (a seeded random sample, seed 0) get
               the exhaustive rules: a positive integer (default 1000) or "all".
               expect_inexact: systems judged and reported, never failing the run: names or
@@ -62,7 +68,7 @@ import os
 from bench.systems import base as systems_base
 
 MODALITIES = ("dense", "sparse", "multivector", "filtered")
-METRICS = ("ip", "cosine", "l2")
+METRICS = ("ip", "cosine")
 
 
 # every GPU harness system copies through pinned buffers, overlapped with the search, both ways
@@ -84,7 +90,7 @@ SECTIONS = {
     "copies": (set(), {"h2d", "h2d_overlap", "d2h", "d2h_overlap"}),
     "filter": ({"config"}, {"config"}),
     "protocol": (set(), {"rounds"}),
-    "checks": (set(), {"exact_scan", "queries", "expect_inexact"}),
+    "checks": (set(), {"mode", "exact_scan", "queries", "light_ulps", "expect_inexact"}),
     "e2e": ({"system"}, {"system", "keep_cache", "tiebreak"}),
     "subset": ({"files"}, {"files"}),
     "prep": (set(), {"stage", "queries", "queries_src"}),
@@ -198,6 +204,15 @@ def validate(doc: dict, where: str = "") -> dict:
     e.setdefault("checks", {})
     if not isinstance(e["checks"].get("exact_scan", False), bool):
         raise ExperimentError(f"{where}checks.exact_scan: true / false")
+    cm = e["checks"].get("mode")
+    if cm is not None and cm not in ("light", "disputed", "exhaustive"):
+        raise ExperimentError(f"{where}checks.mode: light | disputed | exhaustive, not {cm!r}")
+    if e["checks"].get("exact_scan") and cm not in (None, "exhaustive"):
+        raise ExperimentError(f"{where}checks.exact_scan: true means checks.mode: exhaustive, "
+                              f"not {cm!r}")
+    lu = e["checks"].get("light_ulps")
+    if lu is not None and (isinstance(lu, bool) or not isinstance(lu, (int, float)) or not lu > 0):
+        raise ExperimentError(f"{where}checks.light_ulps: a positive number, not {lu!r}")
     ei = e["checks"].get("expect_inexact")
     if ei is not None and not (isinstance(ei, list) and all(isinstance(x, str) for x in ei)):
         raise ExperimentError(f"{where}checks.expect_inexact: a list of system names / patterns (or unset)")

@@ -259,7 +259,8 @@ def score_error_lines(run_dir: str) -> list[str]:
     (searches.<s>.systems): the largest compared gap in float32 ULPs (ulp_gaps max), and with
     the exhaustive check the largest |reported - float64| score (max_score_error) and the
     largest gap over its float32 bound (max_gap_over_bound), the evidence behind "fp32-exact
-    outputs"."""
+    outputs"; with the light check (reported scores against each other's) the largest gap as
+    a plain score difference (max_abs_gap)."""
     try:
         doc = json.load(open(os.path.join(run_dir, "checks.json")))
     except (OSError, ValueError):
@@ -272,6 +273,8 @@ def score_error_lines(run_dir: str) -> list[str]:
             p = f"{nm} ulp gaps max {((v.get('ulp_gaps') or {}).get('max') or 0):.1f}"
             if v.get("max_score_error") is not None:
                 p += f", max score error {v['max_score_error']:.2e}"
+            if v.get("max_abs_gap") is not None:
+                p += f", max score difference {v['max_abs_gap']:.2e}"
             if v.get("max_gap_over_bound") is not None:
                 p += f", max gap / bound {v['max_gap_over_bound']:.3g}"
             parts.append(p)
@@ -390,10 +393,12 @@ def write(run_dir: str, rows, problems, excluded, e2e) -> str:
                          + " | ".join(f(r.get(c)) for c in ATTR_COLS) + " |")
     se = score_error_lines(run_dir)
     if se:
-        lines += ["", "Float64 checks per system (round 1, every query; ulp gaps = the compared float64 "
-                  "score gaps in float32 ULPs of the query's top score; max score error = "
-                  "|reported - float64| and gap / bound = the largest gap over its float32 bound, "
-                  "exhaustive check only; checks.json searches.<search>.systems):"] + se
+        lines += ["", "Checks per system (round 1, every query; ulp gaps = the compared score gaps in "
+                  "float32 ULPs of the query's top score: against float64 in the disputed and "
+                  "exhaustive checks, between the systems' reported scores in the light check; "
+                  "max score error = |reported - float64| and gap / bound = the largest gap over "
+                  "its float32 bound, exhaustive check only; checks.json "
+                  "searches.<search>.systems):"] + se
     lines += [""] + [f"Note: {n}" for n in COL_NOTES]
     if e2e:
         lines += ["", "e2e (cold: one fresh process, no warmup, Triton + CUDA JIT caches cleared):"]

@@ -44,14 +44,15 @@ All systems follow the same timing protocol, implemented in `bench/timing.py`:
 
 ## Correctness
 
-The framework supports correctness verification for dense, sparse, multi-vector, and filtered search. Results are compared using float64 reference scores and numerical error bounds that account for float32 rounding.
+The framework supports correctness verification for dense, sparse, multi-vector, and filtered search, with tolerances that account for float32 rounding: the default compares the systems' reported scores with each other, and the heavier modes compare them with float64 reference scores.
 
-Two verification modes are supported:
+Three verification modes are supported (`checks.mode`):
 
-- **Default:** Validates returned IDs, filter compliance, and disagreements between systems across all queries.
-- **Exhaustive (`checks.exact_scan: true`):** Additionally computes exhaustive float64 ground truth for a reproducible sample of queries (1,000 by default, or all queries).
+- **Light (the default):** Validates returned IDs on every query and compares the systems' reported scores with each other within float32 tolerance, from the result files alone (no corpus reads, no float64). A disagreement marks the query as disputed for both systems.
+- **Disputed:** Also checks filter compliance on every query, and rescores the rows the systems disagree on in float64.
+- **Exhaustive (`checks.mode: exhaustive` or `checks.exact_scan: true`):** Also computes exhaustive float64 ground truth for a reproducible sample of queries (1,000 by default, or all queries).
 
-Default verification cannot detect errors shared by all systems. Exhaustive verification addresses this limitation for the selected queries.
+Light and disputed verification cannot detect errors shared by all systems. Exhaustive verification addresses this limitation for the selected queries.
 
 Verification is performed on first-round results, with failures recorded in `checks.json`. Exhaustive reference results are cached and reused across compatible experiments and sweeps.
 

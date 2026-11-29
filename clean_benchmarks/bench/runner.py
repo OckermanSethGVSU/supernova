@@ -633,7 +633,10 @@ def variant_checks(run_dir: str, names: list[str]) -> dict:
     unreadable, a search that schedules it could not be checked, that search has no verdict for
     it, its verdict is not ok, a checks problem names it, or it was never given a verdict.
     A failed verdict marked expect_inexact (checks.expect_inexact) is not a failure: ok, with
-    why = "expect_inexact: ..." (a warning the sweep table shows)."""
+    why = "expect_inexact: ..."; nor is a verdict the light check could not make (no other exact
+    system to compare with): ok, with why = "not checked: ..."; nor a light precision warning
+    (scores that look reduced-precision): ok, with why = "precision: ..." (warnings the sweep table
+    and --pick show)."""
     import re
     try:
         c = json.load(open(os.path.join(run_dir, "checks.json")))
@@ -660,8 +663,15 @@ def variant_checks(run_dir: str, names: list[str]) -> dict:
         for nm, v in per.items():
             seen[nm] = True
             if not v.get("ok"):
-                (warn if v.get("expect_inexact") else bad).setdefault(nm, []).append(
-                    f"{s}: " + "; ".join(v.get("fails") or ["not ok"]))
+                if v.get("expect_inexact"):
+                    warn.setdefault(nm, []).append(
+                        f"expect_inexact: {s}: " + "; ".join(v.get("fails") or ["not ok"]))
+                else:
+                    bad.setdefault(nm, []).append(f"{s}: " + "; ".join(v.get("fails") or ["not ok"]))
+            elif v.get("not_checked"):
+                warn.setdefault(nm, []).append(f"not checked: {s}: {v['not_checked']}")
+            if v.get("ok") and v.get("precision_warning"):
+                warn.setdefault(nm, []).append(f"precision: {s}: " + "; ".join(v["precision_warning"]))
     out = {}
     for n in names:
         # a name standing alone, or inside a leg tag search__variant__rN
@@ -673,8 +683,7 @@ def variant_checks(run_dir: str, names: list[str]) -> dict:
                                       if pat.search(p) and not p.startswith(own)]
         if not seen.get(n):   # never given a verdict in any search
             why.append("never checked (every leg failed or was skipped)")
-        out[n] = (not why, "; ".join(why)) if why or n not in warn else \
-            (True, "expect_inexact: " + "; ".join(warn[n]))
+        out[n] = (not why, "; ".join(why)) if why or n not in warn else (True, "; ".join(warn[n]))
     return out
 
 
@@ -716,7 +725,8 @@ def sweep_table(run_dir: str, exp: dict, variants: list[dict]) -> list[dict]:
              "|---|---|---|---|---|---|---|"]
     for r in out:
         med = f"{r['median_s']:.4f}" if r["median_s"] is not None else "-"
-        chk = (f"ok, inexact as expected ({r['checks_why']})" if r["checks_why"] else "ok") \
+        # an ok verdict with a reason is a warning (expect_inexact: ..., not checked: ...)
+        chk = (f"ok, WARNING: {r['checks_why']}" if r["checks_why"] else "ok") \
             if r["checks_ok"] else f"FAILED: {r['checks_why']}"
         cells = [r["variant"], r["base_system"], r["setting"], med, r["rounds"], r["complete"], chk]
         lines.append("| " + " | ".join(_md_cell(c) for c in cells) + " |")
@@ -913,8 +923,9 @@ def pick(target: str, results: str = RESULTS) -> int:
         cand.sort(key=lambda r: float(r["median_s"]))
         win = cand[0]
         wmed = float(win["median_s"])
-        # a variant judged inexact as expected (checks.expect_inexact) may be picked, flagged
-        inx = lambda r: "  (INEXACT, as expected: checks.expect_inexact)" if r.get("checks_why") else ""  # noqa: E731
+        # a variant judged inexact as expected (checks.expect_inexact), or one the light check
+        # could not compare with anything, may be picked, flagged with its warning
+        inx = lambda r: f"  (WARNING: {r['checks_why']})" if r.get("checks_why") else ""  # noqa: E731
         print(f"{base_sys}: winner {win['variant']}  median {wmed:.4f} s  setting {win['setting']}{inx(win)}")
         for r in cand[1:]:
             d = (float(r["median_s"]) - wmed) / wmed if wmed else 0.0

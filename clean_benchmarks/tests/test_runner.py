@@ -97,11 +97,11 @@ def test_an_expect_inexact_variant_is_ok_with_a_warning_and_pick_may_choose_it(t
     t = {r["variant"]: r for r in runner.sweep_table(d, exp, variants)}
     assert t["c-x-1"]["checks_ok"] is True and t["c-x-1"]["checks_why"].startswith("expect_inexact: s: 3 queries")
     assert t["c-x-2"] == {**t["c-x-2"], "checks_ok": True, "checks_why": ""}
-    assert "ok, inexact as expected" in open(os.path.join(d, "sweep_table.md")).read()
+    assert "ok, WARNING: expect_inexact: " in open(os.path.join(d, "sweep_table.md")).read()
     capsys.readouterr()
     assert runner.pick(d, res) == 0
     out = capsys.readouterr().out
-    assert "c: winner c-x-1" in out and "INEXACT, as expected" in out and "REFUSED" not in out
+    assert "c: winner c-x-1" in out and "WARNING: expect_inexact" in out and "REFUSED" not in out
 
 
 def test_pick_chosen_from_is_relative_to_the_results_root_for_a_relative_dir(tmp_path, capsys, monkeypatch):

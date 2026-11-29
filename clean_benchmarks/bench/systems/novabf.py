@@ -246,7 +246,10 @@ class BoundaryGuard:
         self.sample_pauses = sample_pauses   # pauses that are not a search's (mv sample)
         # an S3 corpus: nova-bf's read paths are `bucket/key` (pyarrow's S3 form), never local
         self.s3 = str(corpus_path).startswith("s3://")
-        self.corpus = self._norm(corpus_path, self.s3).rstrip("/") + "/"
+        # a generated config's S3 corpus carries ?region=...; nova-bf's Store drops the query
+        # before it names a file, so the prefix its read paths start with is the part before it
+        base = str(corpus_path).split("?", 1)[0]
+        self.corpus = self._norm(base, self.s3).rstrip("/") + "/"
         self.reads: dict = {}        # (method, phase) -> count, corpus only
         self.writes: list = []       # (method, state, pauses at start)
         self.violations: list[str] = []

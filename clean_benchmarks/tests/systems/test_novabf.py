@@ -305,3 +305,17 @@ def test_result_paths_on_s3_are_recorded_as_uris():
     assert result_uri("bkt/run/tag/bf_q.parquet", "s3://bkt/run/tag") == "s3://bkt/run/tag/bf_q.parquet"
     assert result_uri("s3://bkt/x.parquet", "s3://bkt/") == "s3://bkt/x.parquet"
     assert result_uri("/res/out/x.parquet", "/res/out") == "/res/out/x.parquet"
+
+
+def test_the_boundary_guard_matches_a_corpus_url_with_a_region_query():
+    """A filtered leg's generated config names the corpus `s3://bucket/prefix/?region=...`;
+    nova-bf's Store reads `bucket/prefix/<file>` (the query dropped): those are corpus reads."""
+    from bench.systems.novabf import BoundaryGuard
+    c = LegClock()
+    g = BoundaryGuard(c, "s3://b/resharded/?region=us-east-1")
+    rd = g._read("read_columns_fetched", lambda store, *a, **k: None)
+    c.start()
+    rd(None, "b/resharded/00/f0.parquet")
+    rd(None, "b/other/f0.parquet")           # not the corpus
+    c.stop()
+    assert g.record()["corpus_reads"] == {"read_columns_fetched@running": 1}

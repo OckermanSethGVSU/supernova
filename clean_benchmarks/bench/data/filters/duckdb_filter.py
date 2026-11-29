@@ -453,7 +453,11 @@ def _static_bound(v, fmt: str | None) -> float:
           else datetime.strptime(s, fmt))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return float(int(dt.timestamp() * 1_000_000))
+    # integer microseconds since the epoch: scaling the float timestamp() rounds the wrong way
+    # for some fractional seconds, one microsecond off the corpus values Arrow converts exactly
+    from datetime import timedelta
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return float((dt - epoch) // timedelta(microseconds=1))
 
 
 def normalize_date_fields(raw) -> dict[str, str]:

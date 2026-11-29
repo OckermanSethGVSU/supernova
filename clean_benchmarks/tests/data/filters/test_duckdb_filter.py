@@ -284,7 +284,8 @@ def test_date_conversion(fmt, vals, typ):
 
 
 @pytest.mark.parametrize("bound", ["2014-01-01T00:00:00Z", "2014-01-01T00:00:00.000001Z",
-                                   "2014-03-01T12:30:00.5+01:00", "2014-01-01T00:00:00"])
+                                   "2014-03-01T12:30:00.5+01:00", "2014-01-01T00:00:00",
+                                   "2005-04-18T02:42:41.147961Z"])   # a float timestamp is 1 us off
 def test_static_date_bound(bound):
     from nova_bf.dates import parse_scalar_epoch_us
     assert dfm._static_bound(bound, "rfc3339") == float(parse_scalar_epoch_us(bound, "rfc3339"))
