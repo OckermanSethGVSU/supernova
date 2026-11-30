@@ -1621,13 +1621,61 @@ def fuse_available(Qh, Ch, cs) -> bool:
     if Qh.shape[1] != Ch.shape[1] or cs.shape[0] != Ch.shape[0]:
         return False
     M, K, N = int(Qh.shape[0]), int(Qh.shape[1]), int(Ch.shape[0])
+    return fused_shape_ok(M, N, K)
+
+
+def fused_shape_ok(M: int, N: int, K: int) -> bool:
+    """The shape limits of the fused kernel's int32 offsets. Every offset the
+    kernel forms is int32 in Triton unless the pointer arithmetic is widened;
+    the largest is (M-1)*K for `Q`."""
     if M <= 0 or N <= 0 or K <= 0:
         return False
-    # Every offset the kernel forms is int32 in Triton unless the pointer
-    # arithmetic is widened; the largest is (M-1)*K for `Q`.
-    if M * K >= 2 ** 31 or N * K >= 2 ** 31:
-        return False
-    return True
+    return M * K < 2 ** 31 and N * K < 2 ** 31
+
+
+def fused_tiles_ok(M: int, N: int, block_n: int) -> bool:
+    """The flattened `(n_tiles, M)` output offset stays within signed int32."""
+    return _triton.cdiv(N, block_n) * M < 2 ** 31
+
+
+def fused_launches(M: int, N: int, K: int, config) -> bool:
+    """Whether `fused_rowmax` launches the fused kernel for this shape and
+    configuration (dtypes, devices and contiguity always hold in the scan's
+    pass one). Used by the setup phase's plan."""
+    return (fused_off() is None and _gemm_rowmax is not None
+            and fused_shape_ok(M, N, K) and _config_ok(tuple(config))
+            and fused_tiles_ok(M, N, config[1]))
+
+def rowmax_scaled_call(g, cs, out):
+    """`(grid, args, kwargs)` of one `_rowmax_scaled` launch over the
+    materialized Gram `g` (rows = queries, columns = corpus rows). Shared by
+    the launch and `nova_bf.precompile`; tensor metadata only."""
+    import torch
+
+    n_q, n_cols = int(g.shape[0]), int(g.shape[1])
+    block = min(2048, _triton.next_power_of_2(n_cols))
+    args = (g, cs, out, g.stride(0), n_cols)
+    kwargs = dict(BLOCK=block, IS_F16=g.dtype is not torch.float32, num_warps=8)
+    return (n_q,), args, kwargs
+
+
+def gemm_rowmax_call(Qh, Ch, cs, part, config):
+    """`(grid, args, kwargs)` of one fused pass-one launch.
+
+    The single place the launch is assembled: `fused_rowmax` launches with it
+    and `nova_bf.precompile` compiles with it, so the version compiled ahead of
+    the scan is exactly the one the scan asks for. Tensor metadata only.
+    """
+    bm, bn, bk, gm, stages, warps = config
+    M, K = int(Qh.shape[0]), int(Qh.shape[1])
+    N = int(Ch.shape[0])
+    n_tiles = _triton.cdiv(N, bn)
+    grid = (_triton.cdiv(M, bm) * n_tiles,)
+    args = (Qh, Ch, cs, part, M, N, K, Qh.stride(0), Ch.stride(0), part.stride(0))
+    kwargs = dict(BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=gm,
+                  EVEN_K=(K % bk == 0), num_stages=stages, num_warps=warps)
+    return grid, args, kwargs
+
 
 def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     """Compute pass-one row maxima without materializing the Gram matrix.
@@ -1646,7 +1694,7 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     global _FUSE_LAUNCHES
     if not fuse_available(Qh, Ch, cs):
         return None
-    M, K = int(Qh.shape[0]), int(Qh.shape[1])
+    M = int(Qh.shape[0])
     N = int(Ch.shape[0])
     bm, bn, bk, gm, stages, warps = config or fuse_config(Qh, Ch)
     if not _config_ok((bm, bn, bk, gm, stages, warps)):
@@ -1654,7 +1702,7 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     n_tiles = _triton.cdiv(N, bn)
 
     # Keep the flattened output offset within signed int32 range.
-    if n_tiles * M >= 2 ** 31:
+    if not fused_tiles_ok(M, N, bn):
         return None
 
     try:
@@ -1663,14 +1711,9 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
             # only force a row live, never incorrectly prune it.
             part = torch.full((n_tiles, M), float("inf"),
                               dtype=torch.float32, device=Qh.device)
-            grid = (_triton.cdiv(M, bm) * n_tiles,)
-            compiled = _gemm_rowmax[grid](
-                Qh, Ch, cs, part, M, N, K,
-                Qh.stride(0), Ch.stride(0), part.stride(0),
-                BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=gm,
-                EVEN_K=(K % bk == 0),
-                num_stages=stages, num_warps=warps,
-            )
+            grid, args, kwargs = gemm_rowmax_call(
+                Qh, Ch, cs, part, (bm, bn, bk, gm, stages, warps))
+            compiled = _gemm_rowmax[grid](*args, **kwargs)
 
         if not probe:
             _FUSE_LAUNCHES += 1
@@ -2413,13 +2456,9 @@ def approx_rowmax(Qh, Ch, col_scale, out_dtype, with_tiles=False):
     if (_rowmax_scaled is not None and not _ROWMAX_OFF and not with_tiles
             and g.is_cuda and g.is_contiguous()):
         try:
-            block = min(2048, _triton.next_power_of_2(n_cols))
+            grid, args, kwargs = rowmax_scaled_call(g, cs, out)
             with torch.cuda.device(g.device):
-                _rowmax_scaled[(n_q,)](
-                    g, cs, out, g.stride(0), n_cols,
-                    BLOCK=block, IS_F16=g.dtype is not torch.float32,
-                    num_warps=8,
-                )
+                _rowmax_scaled[grid](*args, **kwargs)
 
             # Record success only after the kernel completes.
             _ROWMAX_USED = True

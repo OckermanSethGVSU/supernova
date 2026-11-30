@@ -2607,18 +2607,82 @@ def _trim_mask(keys, ext_key):
     return (keys < ext_key.unsqueeze(1)) & ~odd
 
 
-def _sample_mean_doc_tokens(store: Store, mine: list, column: str) -> float:
-    """Mean tokens-per-doc from this worker's FIRST corpus file (a metadata-
-    cheap, single-file read) — used only to derive the multivector tile shape
-    from `multivector_budget_mib`. Returns 1.0 if the worker has no files or the
-    sample is empty (a safe floor: it just makes the derived doc-tile larger)."""
-    if not mine:
-        return 1.0
+# Footers read to estimate the mean document length (the first files of this
+# worker's slice). The estimate only sets a default batch size, so a sample is
+# enough, and it keeps the footer reads bounded on corpora with many files.
+_MV_TOKEN_SAMPLE_FILES = 64
+
+
+def _footer_value_count(md, column: str) -> int | None:
+    """Total leaf values of `column` in one parquet footer, or None when the
+    column does not have exactly one leaf (not a list-of-vectors column)."""
+    if md.num_row_groups == 0:
+        return 0
+    prefix = column + "."
+    rg0 = md.row_group(0)
+    leaves = [i for i in range(md.num_columns)
+              if rg0.column(i).path_in_schema == column
+              or rg0.column(i).path_in_schema.startswith(prefix)]
+    if len(leaves) != 1:
+        return None
+    i = leaves[0]
+    total = 0
+    for g in range(md.num_row_groups):
+        n = md.row_group(g).column(i).num_values
+        if n is None or n < 0:
+            return None
+        total += int(n)
+    return total
+
+
+def _counted_mean_doc_tokens(store: Store, mine: list, column: str) -> float:
+    """Mean tokens per document counted from the first file's decoded column:
+    the fallback when the footers cannot give the count."""
     table = store.read_columns(mine[0][1].read_path, [column])
     doc_offsets, _ = multivector_to_ragged(table[column])
     n = len(doc_offsets) - 1
     total = int(doc_offsets[-1])
-    return total / n if n > 0 and total > 0 else 1.0
+    return max(1.0, total / n) if n > 0 else 1.0
+
+
+def _sample_mean_doc_tokens(store: Store, mine: list, column: str, dim: int) -> float:
+    """Mean tokens per document of this worker's corpus, used only to derive
+    the multivector tile shape from `multivector_budget_mib`.
+
+    Read from the parquet footers, not the vectors: a `list<list<float>>`
+    column's leaf value count is (tokens x `dim`) plus one placeholder value
+    per empty or null document, so value count / `dim` / rows is the mean
+    tokens per document, at most a little high. A high estimate only makes
+    the derived document batch smaller; the token budget is always enforced
+    from the real offsets at scoring time, so results do not depend on it.
+
+    Falls back to decoding the first file's column when a footer has no
+    usable value count. Never returns less than 1.0 for no files, no tokens or
+    a corpus of mostly empty documents (a safe floor: it just makes the derived
+    doc-tile larger)."""
+    if not mine:
+        return 1.0
+    if dim > 0:
+        paths = [f.read_path for _, f in mine[:_MV_TOKEN_SAMPLE_FILES]]
+        with ThreadPoolExecutor(max_workers=min(len(paths), 16)) as ex:
+            metas = list(ex.map(store.read_metadata, paths))
+        values = rows = 0
+        usable = True
+        for md in metas:
+            n = _footer_value_count(md, column)
+            if n is None:
+                usable = False
+                break
+            values += n
+            rows += md.num_rows
+        if usable:
+            # placeholders make a corpus of empty documents look like a
+            # fraction of a token each; such a corpus gets the floor
+            return max(1.0, values / dim / rows) if rows > 0 else 1.0
+    logger.warning(
+        "multivector: the corpus footers give no value count for column %r; "
+        "counting tokens from the first file's vectors instead", column)
+    return _counted_mean_doc_tokens(store, mine, column)
 
 
 # The fused MaxSim reducer's int32 limit and tile padding, mirrored from
@@ -3429,6 +3493,29 @@ def _row_scale_for(q_norms):
     return rs
 
 
+def _share_gram_refusal(share_gram: bool, tp_groups: dict, score_groups: dict) -> str | None:
+    """With a shared Gram, two-pass runs only if EVERY score group qualifies:
+    one-pass groups already need the full Gram, so pruning the others would
+    add work without avoiding that computation. Returns the groups that do
+    not qualify (the reason two-pass is off), or None."""
+    if share_gram and tp_groups and set(tp_groups) != set(score_groups):
+        return ", ".join(
+            f"{mt}{' (scaled)' if sc else ''}"
+            for mt, sc in sorted(set(score_groups) - set(tp_groups)))
+    return None
+
+
+def _score_groups(member_idxs, specs, spec_cos_scale) -> dict:
+    """Which members READ each score matrix, keyed by (metric, whether the
+    query-norm divide is left to the packer)."""
+    score_groups: dict[tuple, list[int]] = {}
+    for m in member_idxs:
+        score_groups.setdefault(
+            (specs[m].metric, spec_cos_scale[m] is not None), []
+        ).append(m)
+    return score_groups
+
+
 def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
                     spec_qsel, device, prune, two_pass=True):
     """Which score matrices this batch group may score in two passes.
@@ -3438,10 +3525,20 @@ def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
     skips rows of the matrix itself, so a single member that cannot have its
     liveness decided would silently lose candidates.
     """
+    if not isinstance(batch, DenseCorpusBatch):
+        return {}
+    return _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel,
+                               device, prune, two_pass=two_pass)
+
+
+def _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
+                        two_pass=True):
+    """`_twopass_groups` for a dense batch group: needs only run-wide state,
+    so the setup phase (`_precompile_plan`) asks the same question before the
+    scan."""
     import torch
 
-    if not (two_pass and twopass.enabled() and prune
-            and isinstance(batch, DenseCorpusBatch)):
+    if not (two_pass and twopass.enabled() and prune):
         return {}
     # CUDA only unless debugging
     on_cuda = str(device).startswith("cuda")
@@ -4422,11 +4519,9 @@ def _tp_rescore_tiles(g, sl, metric, idx, tile_live, tile_w):
 
     global _TILES_FALLBACK_WARNED, _TILES_DECLINE_WARNED
     st = twopass._STATS
-    cn = qn = None
-    if metric == "cosine":
-        cn = sl.col_norms()
-        if not g["scale_in_packer"]:
-            qn = g["q_norms"]
+    has_cn, has_qn = tile_rescore.norm_flags(metric, g["scale_in_packer"])
+    cn = sl.col_norms() if has_cn else None
+    qn = g["q_norms"] if has_qn else None
     why = tile_rescore.decline_reason(g["Q"], sl.Cb, tile_live, tile_w, cn, qn)
     if why is not None:
         if not _tiles_reference_allowed(sl.Cb.device):
@@ -5138,11 +5233,7 @@ def _process_batch_group(
         batch.share_gram = len({specs[m].metric for m in member_idxs}) > 1
 
     # Which members READ each score matrix.
-    score_groups: dict[tuple, list[int]] = {}
-    for m in member_idxs:
-        score_groups.setdefault(
-            (specs[m].metric, spec_cos_scale[m] is not None), []
-        ).append(m)
+    score_groups = _score_groups(member_idxs, specs, spec_cos_scale)
 
     # Per-query filters mask excluded scores to -inf. Fused corpus normalization
     # can turn these into NaN for non-finite norms, so affected groups fall back
@@ -5169,11 +5260,8 @@ def _process_batch_group(
     # Otherwise, one-pass groups already require the full Gram, so pruning
     # the others would add work without avoiding that computation.
     share_gram = bool(getattr(batch, "share_gram", False))
-    gram_refusal = None
-    if share_gram and tp_groups and set(tp_groups) != set(score_groups):
-        gram_refusal = ", ".join(
-            f"{mt}{' (scaled)' if sc else ''}"
-            for mt, sc in sorted(set(score_groups) - set(tp_groups)))
+    gram_refusal = _share_gram_refusal(share_gram, tp_groups, score_groups)
+    if gram_refusal is not None:
         tp_groups = {}
 
     # Block-max sub-block skipping in the sparse posting kernel.
@@ -5808,6 +5896,21 @@ def _sparse_skip_readers(batch, member_idxs, specs, spec_qsel, spec_cos_scale,
 
     if sp.mode() == "off" or not isinstance(batch, SparseCorpusBatch):
         return None
+    why = _sparse_skip_refusal(member_idxs, specs, spec_qsel, spec_cos_scale, prune,
+                               spec_Q, spec_thr)
+    if why is not None:
+        sp.note_gate(why)
+        return None
+    sp.note_gate("enabled")
+    return list(member_idxs)
+
+
+def _sparse_skip_refusal(member_idxs, specs, spec_qsel, spec_cos_scale, prune,
+                         spec_Q=None, spec_thr=None) -> str | None:
+    """Why block-max skipping cannot drive these sparse searches, or None.
+    Run-wide state only, so the setup phase asks the same question."""
+    from nova_bf import sparse_block_skip as sp
+
     why = None
     if not prune:
         why = "pruning off"
@@ -5831,11 +5934,7 @@ def _sparse_skip_readers(batch, member_idxs, specs, spec_qsel, spec_cos_scale,
                 break
         if why is None and not sp.active():
             why = "skipping disabled for the run"
-    if why is not None:
-        sp.note_gate(why)
-        return None
-    sp.note_gate("enabled")
-    return list(member_idxs)
+    return why
 
 
 def _skip_threshold(readers, spec_thr, spec_qsel, n_raw: int, device):
@@ -6883,8 +6982,8 @@ def configure_thread_pools(cfg, io_thread_count: int | None,
     manifest reports as 0, not as the 8 the pool actually is.
 
     MUST run before the first parquet read of the run, not just before the
-    corpus scan: the query loaders and `_sample_mean_doc_tokens` decode ahead of
-    it, and `_sample_mean_doc_tokens` pulls one whole multivector column. Those
+    corpus scan: the query loaders and `_sample_mean_doc_tokens` read ahead of
+    it (the latter footers only, or one multivector column in its fallback). Those
     used to run against whatever pool the environment left behind -- a single
     thread under a GPU launcher's OMP_NUM_THREADS=1.
 
@@ -6920,6 +7019,110 @@ def configure_thread_pools(cfg, io_thread_count: int | None,
         )
     pa.set_cpu_count(cpu_n)
     return cpu_n, itc
+
+
+def _qsel_start(q) -> int:
+    """The first row of a search's `rows` block when the scan reads it as a
+    view (`scores[qsel]`, a unit-step slice); 0 for no subset or an index
+    selection, which the scan copies (so it starts aligned)."""
+    if isinstance(q, slice) and q.step in (None, 1) and q.start:
+        return int(q.start)
+    return 0
+
+
+def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
+                     cfg, device, mv_docs_per_slice, spec_q_norms, spec_qsel,
+                     spec_cos_scale, spec_thr):
+    """What the setup phase (`nova_bf.precompile`) needs to know before the
+    scan: the searches, their query shapes and dtypes, each vector type's
+    slice size, and the scan's own gates, asked through the same functions
+    the scan calls: two-pass eligibility (`_twopass_group_plan`, the
+    shared-Gram rule), block skipping (`_sparse_skip_refusal`), pruning
+    (NOVA_BF_NO_PRUNE) and the packer's divides. Slice widths are left open
+    (every width up to the slice size): they depend on each file's row count
+    and, with a filter, on how many rows survive it."""
+    import torch
+
+    from nova_bf import precompile as pc
+    from nova_bf import sparse_block_skip as sbs
+
+    prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+    facts = []
+    for i, s in enumerate(specs):
+        rows = n_q if spec_rows[i] is None else len(spec_rows[i])
+        facts.append(pc.SearchFacts(
+            vector_type=s.vector_type, metric=s.metric, k=int(s.k),
+            cos_scale=spec_cos_scale[i] is not None, n_q=int(rows)))
+    plan = pc.RunPlan(searches=facts, device=device, prune=prune,
+                      gram_fp32=bool(os.environ.get("NOVA_BF_TWOPASS_FP32_OUT")))
+    for vt, batch in vt_batch_size.items():
+        plan.batch[vt] = batch
+        plan.widths[vt] = None
+    vts = list(dict.fromkeys(s.vector_type for s in specs))
+    for vt in vts:
+        members = [i for i, s in enumerate(specs) if s.vector_type == vt]
+        groups = _score_groups(members, specs, spec_cos_scale)
+        Q = spec_Q[members[0]]
+        if vt == "dense" and hasattr(Q, "shape"):
+            plan.dim["dense"] = int(Q.shape[1])
+            tp = _twopass_group_plan(groups, spec_Q, spec_q_norms, spec_qsel, device,
+                                     prune, two_pass=cfg.params.two_pass == "auto")
+            share_gram = len({specs[m].metric for m in members}) > 1
+            if _share_gram_refusal(share_gram, tp, groups) is not None:
+                tp = {}
+            for key, mems in groups.items():
+                metric, sip = key
+                # One-pass slices: the packer divides by the query norm when
+                # `sip`, and by the corpus norm too when that divide is fused.
+                cn_fused = (fuse_cnorm() and metric == "cosine" and sip
+                            and not share_gram)
+                per_query = any(_is_per_query(specs[m].filter) for m in mems)
+                for m in mems:
+                    # A member with a `rows` block reads `scores[qsel]` (a row
+                    # block starting at row `lo`) and its query norms as a view
+                    # at element `lo` (see `pc.SearchFacts.pack`).
+                    lo = _qsel_start(spec_qsel[m])
+                    scale_al = (lo % 4 == 0) if sip else True
+                    pack = {(sip, cn_fused, lo, scale_al)}
+                    if cn_fused and per_query:
+                        # masked cells with a non-finite corpus norm divide unfused
+                        pack.add((sip, False, lo, scale_al))
+                    if key in tp:
+                        # Two-pass slices: never the fused corpus divide, and the
+                        # query norms are gathered (aligned); with several
+                        # members each reads a row block of one compact matrix
+                        # at any row.
+                        pack.add((sip, False, 0, True))
+                        if len(mems) > 1:
+                            pack.add((sip, False, None, True))
+                    facts[m].pack = sorted(pack, key=repr)
+            plan.tp_groups = [{"metric": key[0], "sip": key[1],
+                               "rows": int(g["Q"].shape[0])} for key, g in tp.items()]
+        elif vt == "sparse" and hasattr(Q, "shape"):
+            # The posting kernel reads the queries as CSR built from this
+            # matrix (`_SparseQueryCache._csr`): int64 row offsets and column
+            # ids, values in the matrix's dtype.
+            plan.sparse_q = {"crow": torch.int64, "col": torch.int64,
+                             "values": Q.dtype, "vocab": int(Q.shape[1])}
+            for m in members:
+                facts[m].pack = [(False, False, _qsel_start(spec_qsel[m]), True)]
+            plan.block_skip = sbs.mode() != "off" and _sparse_skip_refusal(
+                members, specs, spec_qsel, spec_cos_scale, prune, spec_Q, spec_thr) is None
+        elif vt == "multivector":
+            for m in members:
+                facts[m].pack = [(False, False, _qsel_start(spec_qsel[m]), True)]
+            flat = getattr(Q, "flat", None)
+            plan.mv = {
+                "reduce": cfg.params.multivector_kernel in ("auto", "triton_reduce"),
+                "fp16": cfg.params.multivector_prune == "fp16",
+                "dim": int(flat.shape[1]) if flat is not None else 0,
+                "docs_per_slice": mv_docs_per_slice,
+                "similarity_dtypes": (torch.float32,),
+            }
+    plan.tiles = bool(plan.tp_groups) and twopass.tiles_mode()
+    plan.block_skip_sub = sbs._SUB
+    plan.block_skip_elide = sbs.elides()
+    return plan
 
 
 def run_compute(
@@ -6983,6 +7186,8 @@ def run_compute(
     _tt.reset_usage()
     from nova_bf import sparse_posting_triton as _sp
     _sp.reset()
+    from nova_bf import precompile as _precompile
+    _precompile.reset()
     # Sparse block skip: parse and validate its config and environment NOW,
     # before any query load or corpus listing, so a bad value fails fast with
     # the variable named.
@@ -7208,9 +7413,10 @@ def run_compute(
     if "multivector" in vts_needed:
         mv_budget_elements = _multivector_budget_elements(cfg.params.multivector_budget_mib)
         mean_q_tok = float(mv_q_offsets[-1]) / max(1, n_q) if n_q else 1.0
-        hooks.corpus_start()  # timing hook: this sample reads corpus data
+        hooks.corpus_start()  # timing hook: this sample reads corpus files (footers)
         mean_doc_tok = _sample_mean_doc_tokens(
-            cstore, mine, cfg.corpus.multivector_column
+            cstore, mine, cfg.corpus.multivector_column,
+            int(Q_np_by_vt["multivector"].shape[1]),
         )
         hooks.pause()  # timing hook: query-only setup follows until the scan
         hooks_started = True
@@ -8167,16 +8373,42 @@ def run_compute(
         max_workers=cpu_n, thread_name_prefix="bf-scan",
     )
 
-    # Timing hook (observe only): the scan's corpus readers start below.
-    if hooks_started:
-        hooks.resume()
-    else:
-        hooks.corpus_start()
-    # Shut down the shared filter pool on any scan exit; wait for in-flight tasks
-    # because they may still be writing into arrays owned by this process.
-    rank_thread = id_rank.get("thread")
-    if rank_thread is not None:
-        rank_thread.start()
+    # The setup phase: compile every Triton kernel version the scan will use,
+    # before the scan (and its clock) starts; timed apart from the scan as
+    # `setup_s` (see `nova_bf.precompile`).
+    setup_t0 = time.perf_counter()
+    if str(getattr(device, "type", device)).startswith("cuda"):
+        try:
+            pc_plan = _precompile_plan(specs, spec_Q, spec_rows, n_q, vt_batch_size,
+                                       cfg=cfg, device=device,
+                                       mv_docs_per_slice=mv_docs_per_slice,
+                                       spec_q_norms=spec_q_norms, spec_qsel=spec_qsel,
+                                       spec_cos_scale=spec_cos_scale, spec_thr=spec_thr)
+            pc_error = None
+        except Exception as exc:  # noqa: BLE001 - the scan compiles as it would without it
+            logger.warning("precompile: could not plan the run (%s: %s); kernels "
+                           "compile during the scan", type(exc).__name__, exc)
+            pc_plan = _precompile.RunPlan(searches=[], device=device)
+            pc_error = f"{type(exc).__name__}: {exc}"
+        _precompile.prepare(cfg, device, pc_plan, plan_error=pc_error)
+    setup_secs = time.perf_counter() - setup_t0
+
+    try:
+        # Timing hook (observe only): the scan's corpus readers start below.
+        if hooks_started:
+            hooks.resume()
+        else:
+            hooks.corpus_start()
+        _precompile.start_scan()
+        # Shut down the shared filter pool on any scan exit; wait for in-flight tasks
+        # because they may still be writing into arrays owned by this process.
+        rank_thread = id_rank.get("thread")
+        if rank_thread is not None:
+            rank_thread.start()
+    except BaseException:
+        # The scan's own `finally` below does this from here on.
+        _precompile.finish()
+        raise
     try:
         _start_threshold_exchange()
         work: Queue = Queue()
@@ -8778,6 +9010,9 @@ def run_compute(
                 )
                 prev_t, prev_gpu, prev_io = now, gpu_secs, io_wait
                 profiling.stop(bar.n)
+                # NOVA_BF_STRICT_NO_COMPILE: a kernel compiled during this file
+                # ends the run here, outside any kernel wrapper's fallback.
+                _precompile.check()
 
                 # Report this file's two-pass behavior from per-file stat deltas.
                 tp = twopass.stats()
@@ -8866,6 +9101,8 @@ def run_compute(
                 ", ".join(sorted(coalesce_eligible_vts)) or "none",
             )
     finally:
+        # Stop counting kernel builds and restore Triton's hooks, on every exit.
+        _precompile.finish()
         if thr_exchange is not None:
             # No final publish from a failed scan; just stop the threads.
             thr_exchange.close(final=False)
@@ -8890,6 +9127,9 @@ def run_compute(
                     _close_dense_staging()
                 finally:
                     _close_resident_pools()
+
+    # NOVA_BF_STRICT_NO_COMPILE: a compile in the scan's last file ends the run.
+    _precompile.check()
 
     # Wait for GPU work to finish so search timing includes execution,
     # not just kernel launches. The final sort would wait anyway.
@@ -8924,10 +9164,10 @@ def run_compute(
     logger.info(
         "bf-bench io_workers=%d cpu_threads=%d files=%d rows=%d gb=%.3f wall_s=%.1f "
         "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f gpu_s=%.1f filter_s=%.1f "
-        "read_wall_s=%.1f filter_wall_s=%.1f",
+        "read_wall_s=%.1f filter_wall_s=%.1f setup_s=%.1f",
         io_workers, cpu_n, len(mine), rows_seen, gb, wall,
         wall_mbps, stream_mbps, io_wait, gpu_secs, filter_secs,
-        read_wall, filter_wall,
+        read_wall, filter_wall, setup_secs,
     )
     _log_mv_prune_summary()
 
@@ -9341,8 +9581,8 @@ def run_compute(
     # through the sorted top-K on the host; query load, setup and result
     # writing excluded, as in a streaming baseline's timed pass.
     logger.info(
-        "bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f",
-        wall + result_sort_secs, wall, result_sort_secs,
+        "bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f setup_s=%.3f",
+        wall + result_sort_secs, wall, result_sort_secs, setup_secs,
     )
 
     # The run manifest — written LAST, so it only ever describes outputs that
@@ -9413,6 +9653,9 @@ def run_compute(
 
         # Record whether partial-result trimming was enabled with an active exchange.
         "trim_partials_effective": bool(thr_exchange is not None and cfg.params.trim_partials),
+        # Kernel versions compiled before the scan, and any the scan still had
+        # to compile (`nova_bf.precompile`).
+        "precompile": _precompile.stats(),
         # What actually RAN, not what the kill switches permitted.
         "kernels": run_manifest.kernel_usage(
             _PRUNE_APPLIED["count"],
@@ -9460,6 +9703,9 @@ def run_compute(
         # divide by io_workers to compare either with wall time.
         "timing": {
             "elapsed_seconds": round(time.perf_counter() - run_t0, 2),
+            # The setup phase before the scan (kernel precompilation, see
+            # `params.precompile`); not part of `scan_seconds` or `search_seconds`.
+            "setup_seconds": round(setup_secs, 3),
             "scan_seconds": round(wall, 2),
             # Final top-K sort + device-to-host copy, all searches (after the
             # scan), and the scan plus it: the figure to compare with an engine

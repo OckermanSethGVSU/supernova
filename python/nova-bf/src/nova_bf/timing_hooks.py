@@ -9,7 +9,7 @@ nova-bf calls them at fixed points and does nothing else with them:
                     has been read yet. Only file listing and footer/schema
                     reads happen before it. With a multivector search it comes
                     earlier, just before `_sample_mean_doc_tokens` (which reads
-                    the first file's token column); then `pause()` follows
+                    the corpus footers' token counts); then `pause()` follows
                     that sample and the scan position calls `resume()`.
     pause()         once per search, right after that search's final top-K
                     sort and copy to the host, before its result is decoded

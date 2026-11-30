@@ -58,6 +58,7 @@ SHAPES = {
 
 # Store entry points that read corpus bytes. `read_schema` reads a footer only.
 READ_METHODS = ("read_columns", "read_columns_fetched", "read_dense_versioned", "read_dense",
+                "read_metadata",
                 "read_schema", "_ranged_download")
 # Reads allowed BEFORE corpus_start (run_compute's pre-scan setup; D-S3-02 / D-S3-12 in
 # clean_benchmarks/DECISIONS.md): footer / schema reads only. The multivector tile-size
@@ -221,10 +222,12 @@ def test_hook_order_and_boundary(ds, shape, monkeypatch, reads):
     assert len(timed_data) == len(corpus_mod.FILE_SIZES), timed_data
     # nothing reads corpus data after done
     assert not [r for r in mine if r["phase"] == "after" and r["method"] != "read_schema"]
-    sample = [r for r in mine if r["caller"] == "_sample_mean_doc_tokens"]
+    # the tile-size sample reads footers from a thread pool, so it is found by method
+    sample = [r for r in mine if r["method"] == "read_metadata"]
     if has_mv:
-        # the tile-size sample reads file 0 INSIDE the clock (D-S3-12)
-        assert len(sample) == 1 and sample[0]["phase"] == "timed", sample
+        # the tile-size sample reads the files' footers only, INSIDE the clock (D-S3-12)
+        assert sample and all(r["phase"] == "timed" for r in sample), sample
+        assert not [r for r in mine if r["caller"] == "_counted_mean_doc_tokens"]
     else:
         assert not sample
 

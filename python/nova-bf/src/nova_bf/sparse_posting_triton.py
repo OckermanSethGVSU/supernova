@@ -475,6 +475,32 @@ def hot_table(ptr, prow, pval, hotidx, n_hot: int, n_rows: int, vocab: int):
     return table
 
 
+def posting_call(qcrow, qcol, qval, ptr, prow, pval, n_rows: int, out, n_q: int,
+                 bptr=None, hot=None):
+    """`(kernel, grid, args, kwargs)` of one posting-kernel launch: the hot,
+    blocked or per-row kernel, as `_launch` picks it. `bptr` is
+    `(block offsets, nblk)` and required when DOC_BLOCK is set. Shared by
+    `_launch` and `nova_bf.precompile`, so the version compiled ahead of the
+    scan is exactly the one the scan asks for; tensor metadata only."""
+    if DOC_BLOCK:
+        bp, nblk = bptr
+        if hot is not None:
+            hotidx, table = hot
+            return (_posting_scores_hot, (n_q, nblk),
+                    (qcrow, qcol, qval, hotidx, table, bp, prow, pval, out,
+                     n_rows, out.stride(0), nblk),
+                    dict(DB=DOC_BLOCK, BLOCK_P=min(BLOCK_P, DOC_BLOCK),
+                         num_warps=NUM_WARPS))
+        return (_posting_scores_blocked, (n_q, nblk),
+                (qcrow, qcol, qval, bp, prow, pval, out,
+                 n_rows, out.stride(0), nblk),
+                dict(DB=DOC_BLOCK, BLOCK_P=min(BLOCK_P, DOC_BLOCK),
+                     BLOCK_I=min(BLOCK_I, DOC_BLOCK), num_warps=NUM_WARPS))
+    return (_posting_scores, (n_q,),
+            (qcrow, qcol, qval, ptr, prow, pval, out, n_rows, out.stride(0)),
+            dict(BLOCK_P=BLOCK_P, BLOCK_I=BLOCK_I, num_warps=NUM_WARPS))
+
+
 def _launch(q_csr, ptr, prow, pval, n_rows, out, bptr=None, hot=None):
     """`hot = (hotidx, table)` selects the dense hot-token kernel."""
     qcrow = q_csr.crow_indices()
@@ -483,30 +509,11 @@ def _launch(q_csr, ptr, prow, pval, n_rows, out, bptr=None, hot=None):
     n_q = int(q_csr.shape[0])
     if n_q == 0 or n_rows == 0:
         return
-    if DOC_BLOCK:
-        if bptr is None:
-            bptr = block_ptr(ptr, prow, int(q_csr.shape[1]), n_rows, DOC_BLOCK)
-        bp, nblk = bptr
-        if hot is not None:
-            hotidx, table = hot
-            _posting_scores_hot[(n_q, nblk)](
-                qcrow, qcol, qval, hotidx, table, bp, prow, pval, out,
-                n_rows, out.stride(0), nblk,
-                DB=DOC_BLOCK, BLOCK_P=min(BLOCK_P, DOC_BLOCK), num_warps=NUM_WARPS,
-            )
-            return
-        _posting_scores_blocked[(n_q, nblk)](
-            qcrow, qcol, qval, bp, prow, pval, out,
-            n_rows, out.stride(0), nblk,
-            DB=DOC_BLOCK, BLOCK_P=min(BLOCK_P, DOC_BLOCK),
-            BLOCK_I=min(BLOCK_I, DOC_BLOCK), num_warps=NUM_WARPS,
-        )
-        return
-    _posting_scores[(n_q,)](
-        qcrow, qcol, qval, ptr, prow, pval, out,
-        n_rows, out.stride(0),
-        BLOCK_P=BLOCK_P, BLOCK_I=BLOCK_I, num_warps=NUM_WARPS,
-    )
+    if DOC_BLOCK and bptr is None:
+        bptr = block_ptr(ptr, prow, int(q_csr.shape[1]), n_rows, DOC_BLOCK)
+    kernel, grid, args, kwargs = posting_call(qcrow, qcol, qval, ptr, prow, pval,
+                                              n_rows, out, n_q, bptr, hot)
+    kernel[grid](*args, **kwargs)
 
 
 def scores(q_csr, Cb, cmin: float | None = None, skip_thr=None,

@@ -381,6 +381,13 @@ def mode() -> str:
     return _MODE
 
 
+def elides() -> bool:
+    """Whether the skip kernel leaves dead cells unwritten this run: write
+    elision is on and the mode is not `overhead` (which scores every cell).
+    Shared by `prepare` and the setup phase's plan."""
+    return bool(_ELIDE) and _MODE != "overhead"
+
+
 def active() -> bool:
     return _MODE != "off" and _OFF is None
 
@@ -640,6 +647,34 @@ def _post_meta(sub: int, elide: bool) -> dict:
             "ELIDE": bool(elide), "num_warps": sp.NUM_WARPS}
 
 
+def block_max_call(qtok, hotidx, table, ptr, prow, pval, bm, n_rows: int, n_sub: int,
+                   sub: int):
+    """`(grid, args, kwargs)` of one `_block_max` launch. This and the two
+    builders below are shared by the launches and `nova_bf.precompile`, so the
+    versions compiled ahead of the scan are exactly the ones the scan asks
+    for; tensor metadata only."""
+    return ((int(qtok.numel()),),
+            (qtok, hotidx, table, ptr, prow, pval, bm, n_rows, n_sub), _bm_meta(sub))
+
+
+def bound_call(qcrow, qcol, qval, qmap, bm_f32, F, SIG, thr_key, live, rowany, deadcnt,
+               n_q: int, n_sub: int):
+    """`(grid, args, kwargs)` of one `_bound` launch."""
+    return ((n_q,),
+            (qcrow, qcol, qval, qmap, bm_f32, F, SIG, thr_key, live, rowany, deadcnt,
+             n_sub), _bound_meta(n_sub))
+
+
+def hot_skip_call(qcrow, qcol, qval, hot, bptr, prow, pval, out, klive, n_rows: int,
+                  n_q: int, n_sub: int, sub: int, elide: bool):
+    """`(grid, args, kwargs)` of one `_posting_scores_hot_skip` launch."""
+    bp, nblk = bptr
+    hotidx, table = hot
+    return ((n_q, nblk),
+            (qcrow, qcol, qval, hotidx, table, bp, prow, pval, out, klive,
+             n_rows, out.stride(0), nblk, n_sub), _post_meta(sub, elide))
+
+
 def build_bm(q_csr, ptr, prow, pval, hot, n_rows: int, sub: int, plan=None):
     """`BM` as int32 fp32-bit patterns, `(n_qv * n_sub,)`."""
     import torch
@@ -650,8 +685,9 @@ def build_bm(q_csr, ptr, prow, pval, hot, n_rows: int, sub: int, plan=None):
     hotidx, table = hot
     bm = torch.zeros(max(1, n_qv * n_sub), dtype=torch.int32, device=prow.device)
     if n_qv:
-        _block_max[(n_qv,)](qtok, hotidx, table, ptr, prow, pval, bm, n_rows, n_sub,
-                            **_bm_meta(sub))
+        grid, args, kwargs = block_max_call(qtok, hotidx, table, ptr, prow, pval, bm,
+                                            n_rows, n_sub, sub)
+        _block_max[grid](*args, **kwargs)
     return bm
 
 
@@ -664,9 +700,10 @@ def run_bound(q_csr, bm, n_sub: int, thr_key, plan=None):
     live = torch.empty((n_q, n_sub), dtype=torch.int8, device=dev)
     rowany = torch.empty(n_q, dtype=torch.int8, device=dev)
     deadcnt = torch.empty(n_q, dtype=torch.int32, device=dev)
-    _bound[(n_q,)](q_csr.crow_indices(), q_csr.col_indices(), q_csr.values(), qmap,
-                   bm.view(torch.float32), F, SIG, thr_key, live, rowany, deadcnt,
-                   n_sub, **_bound_meta(n_sub))
+    grid, args, kwargs = bound_call(q_csr.crow_indices(), q_csr.col_indices(),
+                                    q_csr.values(), qmap, bm.view(torch.float32), F, SIG,
+                                    thr_key, live, rowany, deadcnt, n_q, n_sub)
+    _bound[grid](*args, **kwargs)
     return live, rowany, deadcnt
 
 
@@ -698,9 +735,9 @@ def prepare(q_csr, ptr, prow, pval, hot, n_rows: int, thr_key, out):
         if klive is None:
             klive = _ONES[(n_q, n_sub, str(dev))] = torch.ones(
                 (n_q, n_sub), dtype=torch.int8, device=dev)
-        elided = False
     else:
-        klive, elided = live, _ELIDE
+        klive = live
+    elided = elides()
     return SkipMask(live, klive, rowany, deadcnt, thr_key, sub, n_sub, n_rows,
                     elided, out)
 
@@ -710,13 +747,11 @@ def launch(q_csr, prow, pval, n_rows, out, hot, bptr, ctx, elide=None):
     compiled kernel on GPU, for register / spill reporting)."""
     from nova_bf import sparse_posting_triton as sp
 
-    n_q = int(q_csr.shape[0])
-    bp, nblk = bptr
-    hotidx, table = hot
-    return _posting_scores_hot_skip[(n_q, nblk)](
-        q_csr.crow_indices(), q_csr.col_indices(), q_csr.values(), hotidx, table,
-        bp, prow, pval, out, ctx.klive, n_rows, out.stride(0), nblk, ctx.n_sub,
-        **_post_meta(ctx.sub, ctx.elided if elide is None else elide))
+    grid, args, kwargs = hot_skip_call(q_csr.crow_indices(), q_csr.col_indices(),
+                                       q_csr.values(), hot, bptr, prow, pval, out,
+                                       ctx.klive, n_rows, int(q_csr.shape[0]), ctx.n_sub,
+                                       ctx.sub, ctx.elided if elide is None else elide)
+    return _posting_scores_hot_skip[grid](*args, **kwargs)
 
 
 def compile_key(dev, q_csr, ptr, prow, pval, out, hot, bptr, ctx, plan=None):

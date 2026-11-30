@@ -611,6 +611,12 @@ class Store:
         """
         return pq.read_schema(read_path, filesystem=self.fs)
 
+    def read_metadata(self, read_path: str) -> pq.FileMetaData:
+        """The file's parquet footer (row counts, per-column value counts),
+        footer only — no column data. Used to size multivector tiles from the
+        corpus's token counts without reading any vectors."""
+        return pq.read_metadata(read_path, filesystem=self.fs)
+
     def read_columns(self, read_path: str, columns: list[str] | None,
                      ranged: bool | None = None) -> pa.Table:
         """`columns` of one parquet file.

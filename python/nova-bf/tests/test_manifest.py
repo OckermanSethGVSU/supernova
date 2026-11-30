@@ -260,11 +260,15 @@ def test_single_node_manifest_describes_the_run(ds, tmp_path, monkeypatch, caplo
              if r.getMessage().startswith(("bf-bench-search ", "bf-bench io_workers"))]
     assert [x.split()[0] for x in lines] == ["bf-bench", "bf-bench-search"]
     m = re.fullmatch(r"bf-bench-search search_s=([\d.]+) scan_s=([\d.]+) "
-                     r"result_sort_s=([\d.]+)", lines[1])
+                     r"result_sort_s=([\d.]+) setup_s=([\d.]+)", lines[1])
     assert m, lines[1]
     assert abs(float(m.group(1)) - t["search_seconds"]) <= 0.011
     assert abs(float(m.group(2)) - t["scan_seconds"]) <= 0.011
     assert abs(float(m.group(3)) - t["result_sort_seconds"]) <= 0.0011
+    # the setup phase (kernel precompilation) is timed apart from the scan
+    assert abs(float(m.group(4)) - t["setup_seconds"]) <= 0.0011
+    assert t["setup_seconds"] <= t["elapsed_seconds"] + 0.011
+    assert doc["params"]["precompile"]["scan_compiles"] == 0
 
     # Every search it computed, with the filter that defined it.
     by_name = {s["name"]: s for s in doc["searches"]}

@@ -532,6 +532,46 @@ def _check_lmask(lmask, scores, thr, scale, cscale) -> None:
         raise ValueError("block-skip mask does not fit this top-k call")
 
 
+def cutfill_call(scores, ordinal, k, outk, outi, *, scale=None, cscale=None,
+                 rank=None, enc=None, thr=None, live=None, use_sel=False, lmask=None):
+    """`(grid, args, kwargs)` of one `_cutfill` launch.
+
+    The single place the launch is assembled: `topk` launches with it and
+    `nova_bf.precompile` compiles with it (passing stand-in tensors that carry
+    only shape, dtype and alignment), so the version compiled ahead of the
+    scan is exactly the one the scan asks for. It reads tensor metadata only.
+    """
+    n_q, n_cols = int(scores.shape[0]), int(scores.shape[1])
+    block = _triton.next_power_of_2(n_cols)
+    args = (
+        # `scores` doubles as the NRM placeholder when unscaled, as the
+        # THR/LIVE placeholders when unpruned, and as ENC when the caller
+        # wants column indices back.
+        scores, scale if scale is not None else scores,
+        cscale if cscale is not None else scores,
+        rank, ordinal.contiguous(),
+        enc if enc is not None else scores,
+        outk, outi,
+        thr if thr is not None else scores,
+        live if live is not None else scores,
+        scores.stride(0), n_cols, k,
+    )
+    kwargs = dict(
+        BLOCK=block,
+        RBITS=max(1, int(n_cols).bit_length()),   # w lands in [1, n_cols]
+        HAS_NRM=scale is not None,
+        HAS_CNRM=cscale is not None,
+        HAS_THR=thr is not None,
+        HAS_ENC=enc is not None,
+        HAS_SEL=use_sel,
+        **({"HAS_LM": True, "LSUB": lmask.sub, "LMASK": lmask.klive,
+            "ROWANY": lmask.rowany, "n_sub_l": lmask.klive.shape[1]}
+           if lmask is not None else {}),
+        num_warps=_warps_for(block),  # 4 spills at BLOCK=8192; 8 does not.
+    )
+    return (n_q,), args, kwargs
+
+
 def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=None,
          lmask=None):
     """Select top-K packed `(score, ordinal)` keys per query row.
@@ -567,7 +607,6 @@ def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=N
             f"shape={tuple(rank.shape)} device={rank.device}"
         )
 
-    _block = _triton.next_power_of_2(n_cols)
     outk = torch.empty((n_q, k), dtype=torch.int64, device=scores.device)
     outi = torch.empty((n_q, k),
                        dtype=torch.int64 if enc is not None else torch.int32,
@@ -587,33 +626,13 @@ def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=N
     _LAUNCHES += 1
     import contextlib
 
+    grid, args, kwargs = cutfill_call(scores, ordinal, k, outk, outi, scale=scale,
+                                      cscale=cscale, rank=rank, enc=enc, thr=thr,
+                                      live=live, use_sel=use_sel, lmask=lmask)
     # (CPU tensors only reach here under the Triton interpreter, in tests.)
     with (torch.cuda.device(scores.device) if scores.is_cuda
           else contextlib.nullcontext()):
-        _cutfill[(n_q,)](
-            # `scores` doubles as the NRM placeholder when unscaled, as the
-            # THR/LIVE placeholders when unpruned, and as ENC when the caller
-            # wants column indices back.
-            scores, scale if scale is not None else scores,
-            cscale if cscale is not None else scores,
-            rank, ordinal.contiguous(),
-            enc if enc is not None else scores,
-            outk, outi,
-            thr if thr is not None else scores,
-            live if live is not None else scores,
-            scores.stride(0), n_cols, k,
-            BLOCK=_block,
-            RBITS=max(1, int(n_cols).bit_length()),   # w lands in [1, n_cols]
-            HAS_NRM=scale is not None,
-            HAS_CNRM=cscale is not None,
-            HAS_THR=thr is not None,
-            HAS_ENC=enc is not None,
-            HAS_SEL=use_sel,
-            **({"HAS_LM": True, "LSUB": lmask.sub, "LMASK": lmask.klive,
-                "ROWANY": lmask.rowany, "n_sub_l": lmask.klive.shape[1]}
-               if lmask is not None else {}),
-            num_warps=_warps_for(_block),  # 4 spills at BLOCK=8192; 8 does not.
-        )
+        _cutfill[grid](*args, **kwargs)
     _SEL_LAUNCHES += int(use_sel)
     if lmask is not None:
         lmask.note_masked()          # counted only once the masked launch succeeded
