@@ -97,7 +97,8 @@ class _SearchSecondsTap(logging.Handler):
     # the timed run's `bf-bench io_workers=...` record args, unrounded (the printed line rounds
     # to 0.1 s). Kept in the leg record's `internal` as information only.
     BENCH_ARGS = ("io_workers", "cpu_threads", "files", "rows", "gb", "wall_s", "wall_mbps",
-                  "stream_mbps", "io_wait_s", "gpu_s", "filter_s", "read_wall_s", "filter_wall_s")
+                  "stream_mbps", "io_wait_s", "gpu_s", "filter_s", "read_wall_s", "filter_wall_s",
+                  "setup_s")
 
     def __init__(self):
         super().__init__(level=logging.INFO)
@@ -107,11 +108,17 @@ class _SearchSecondsTap(logging.Handler):
     def emit(self, record):
         if not isinstance(record.msg, str) or not isinstance(record.args, tuple):
             return
-        if record.msg.startswith("bf-bench-search ") and len(record.args) == 3:
-            s, scan, sort = record.args
+        if record.msg.startswith("bf-bench-search ") and len(record.args) in (3, 4):
+            # a 4th field, setup_seconds: nova-bf's setup phase (kernel precompilation)
+            # before the scan, outside LegClock and outside search_seconds; information
+            # only (a nova-bf without the setup phase logs 3)
+            s, scan, sort = record.args[:3]
             self.values = {"search_seconds": float(s), "scan_seconds": float(scan),
-                           "result_sort_seconds": float(sort)}
-        elif record.msg.startswith("bf-bench io_workers=") and len(record.args) == len(self.BENCH_ARGS):
+                           "result_sort_seconds": float(sort),
+                           "setup_seconds": float(record.args[3]) if len(record.args) == 4
+                           else None}
+        elif (record.msg.startswith("bf-bench io_workers=")
+              and len(record.args) in (len(self.BENCH_ARGS) - 1, len(self.BENCH_ARGS))):
             self.bench = {k: float(v) for k, v in zip(self.BENCH_ARGS, record.args)}
 
 
@@ -237,8 +244,8 @@ class BoundaryGuard:
     Corpus reads are told apart from query / output I/O by the config's corpus path prefix."""
 
     READS = ("read_columns", "read_columns_fetched", "read_dense_versioned", "read_dense",
-             "read_schema", "_ranged_download")
-    FOOTER_READS = ("read_schema",)
+             "read_schema", "read_metadata", "_ranged_download")
+    FOOTER_READS = ("read_schema", "read_metadata")
     WRITES = ("write", "write_bytes")
 
     def __init__(self, clock: LegClock, corpus_path: str, sample_pauses: int = 0):

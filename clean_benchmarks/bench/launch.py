@@ -128,6 +128,25 @@ def build_lines(exp: dict) -> list[str]:
     return L
 
 
+def prewarm_lines() -> list[str]:
+    """Read every shared library of the paper env once, before any leg runs.
+
+    The node's root volume is restored from the image snapshot, and AWS fetches each block
+    from S3 the first time it is read. Without this step the first leg on a fresh node pays
+    for reading torch, Triton and the CUDA libraries, so whichever system runs first is slower
+    than the rest. Parallel reads restore much faster than one process importing libraries in
+    order. A failure only logs a warning: the run is still correct, just slower to start."""
+    return ['log "STEP prewarm (read the paper env\'s shared libraries once: the volume restores '
+            'lazily from the image snapshot)"',
+            't0=$(date +%s)',
+            '( . $W/env/activate.sh && find "$CONDA_PREFIX" -type f -name "*.so*" -printf "%s\\n" '
+            '| awk \'{s+=$1} END {printf "prewarm reads %.2f GB\\n", s/1e9}\' | tee -a '
+            f'{RES}/progress.log && find "$CONDA_PREFIX" -type f -name "*.so*" -print0 '
+            '| xargs -0 -n 32 -P 32 cat > /dev/null ) \\',
+            '  || log "WARN prewarm did not finish (the run goes on; first library reads stay slow)"',
+            'log "prewarm $(( $(date +%s) - t0 ))s"']
+
+
 LAUNCH_ID_RE = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{7,40}|nogit)(?:-\d+)?")   # launch()'s ids
 
 
@@ -149,13 +168,15 @@ def run_line(exp_rel: str, job: str, sets: list[str], launch_id: str | None = No
 
 def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str | None = None,
               move_strays: bool = False) -> str:
-    """The task's `run:` script: setup, build, node prep, then the job command between markers."""
+    """The task's `run:` script: setup, build, prewarm, node prep, then the job command
+    between markers."""
     L = ["set -uo pipefail",
          f"W={WORKDIR}; mkdir -p {RES} ~/data; cd $W",
          f'log() {{ echo "[$(date -u +%FT%TZ)] $*" | tee -a {RES}/progress.log; }}',
          PATHS_LINE,
          *([STRAY_LINE] if move_strays else []),
          *build_lines(exp),
+         *prewarm_lines(),
          *prep.node_prep(exp),
          RUN_BEGIN,
          run_line(exp_rel, job, sets, launch_id),

@@ -189,13 +189,29 @@ def test_the_novabf_log_tap_keeps_the_unrounded_bf_bench_args():
     try:
         lg.info("bf-bench io_workers=%d cpu_threads=%d files=%d rows=%d gb=%.3f wall_s=%.1f "
                 "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f gpu_s=%.1f filter_s=%.1f "
-                "read_wall_s=%.1f filter_wall_s=%.1f",
-                4, 8, 3, 100, 0.123456, 1.23456, 9.0, 9.0, 0.123456, 1.04321, 0.0, 0.5, 0.0)
-        lg.info("bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f", 1.23456, 1.2, 0.03456)
+                "read_wall_s=%.1f filter_wall_s=%.1f setup_s=%.1f",
+                4, 8, 3, 100, 0.123456, 1.23456, 9.0, 9.0, 0.123456, 1.04321, 0.0, 0.5, 0.0, 7.25)
+        lg.info("bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f setup_s=%.3f",
+                1.23456, 1.2, 0.03456, 7.2534)
     finally:
         lg.removeHandler(tap)
     assert tap.bench["io_wait_s"] == 0.123456 and tap.bench["gpu_s"] == 1.04321   # not 0.1 / 1.0
     assert tap.values["search_seconds"] == 1.23456
+    # nova-bf's setup phase, kept beside (not inside) search_seconds
+    assert tap.values["setup_seconds"] == 7.2534 and tap.bench["setup_s"] == 7.25
+    # a nova-bf without the setup phase logs the shorter lines
+    tap = _SearchSecondsTap()
+    lg.addHandler(tap)
+    try:
+        lg.info("bf-bench io_workers=%d cpu_threads=%d files=%d rows=%d gb=%.3f wall_s=%.1f "
+                "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f gpu_s=%.1f filter_s=%.1f "
+                "read_wall_s=%.1f filter_wall_s=%.1f",
+                4, 8, 3, 100, 0.123456, 1.23456, 9.0, 9.0, 0.123456, 1.04321, 0.0, 0.5, 0.0)
+        lg.info("bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f", 1.5, 1.4, 0.1)
+    finally:
+        lg.removeHandler(tap)
+    assert tap.values["search_seconds"] == 1.5 and tap.values["setup_seconds"] is None
+    assert tap.bench["gpu_s"] == 1.04321 and "setup_s" not in tap.bench
 
 
 def test_stage_dirs_importable_sees_the_cwd_when_it_is_on_sys_path():

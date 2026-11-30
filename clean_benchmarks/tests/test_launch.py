@@ -515,3 +515,14 @@ def test_the_stage_lists_its_own_files_and_move_strays_is_opt_in(tmp_path, fake_
     run = L.run_block(e, "experiments/dense/coyo.yaml", "run", [], move_strays=True).splitlines()
     i = run.index(L.STRAY_LINE)
     assert run[i - 1] == L.PATHS_LINE and "STEP build" in " ".join(run[i + 1:i + 3])
+
+
+def test_the_prewarm_step_runs_after_the_build_and_before_any_leg():
+    """the job reads the env's shared libraries once after installing into it, before node prep
+    and the bench command, so no leg pays the volume's first reads"""
+    e = E.load(E.path_of("dense_coyo"))
+    run = L.run_block(e, "experiments/dense/coyo.yaml", "run", []).splitlines()
+    pw = next(i for i, x in enumerate(run) if "STEP prewarm" in x)
+    built = next(i for i, x in enumerate(run) if x.startswith('log "build $('))
+    assert built < pw < run.index(L.RUN_BEGIN)
+    assert run[pw:pw + len(L.prewarm_lines())] == L.prewarm_lines()
