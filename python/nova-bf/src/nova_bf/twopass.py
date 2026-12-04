@@ -13,10 +13,14 @@ The bound requires no measured conversion residuals. Its data-independent
 terms depend on dimension and numeric format, while its absolute-error terms
 depend only on the scale and norm summaries needed by the scoring path.
 
-Rows that remain live are recomputed with the ordinary fp32 `_scores` path.
-Because changing the GEMM height can change cuBLAS's accumulation order, live
-rows are padded to candidate heights and each execution shape is verified
-bit-for-bit against the full-height product before its scores are trusted.
+Rows that remain live are recomputed with the ordinary fp32 `_scores` path
+(or, in `tiles` mode, only their live query/tile pairs). The bound holds for
+an fp32 dot product summed in any order, so pass two may run at any GEMM
+height. By default (`slice`) it runs at exactly the live height; its scores
+can then differ from the one-pass ones in the last bits, because cuBLAS may
+pick a different kernel for a different height. `slice-padded` instead pads
+the live rows to candidate heights, each verified bit-for-bit against the
+full-height product, so its output is byte-identical to one-pass scoring.
 
 On CUDA, pruning requires the fused Triton pass-one kernel. `_gemm_rowmax`
 accumulates the half-input product in float32 and computes the scaled row max
@@ -588,8 +592,9 @@ def audit_live_rows(scores, n_live: int, idx, upper, row_scale=None,
                     eps_used=None) -> int:
     """Check `upper >= max_c s_e` on rows scored exactly.
 
-    `scores` contains the padded exact scores; only the first `n_live` rows are
-    real. `idx` maps those rows back to `upper` and `row_scale`.
+    `scores` contains the exact scores; only the first `n_live` rows are
+    real (`slice-padded` mode appends padding rows). `idx` maps those rows
+    back to `upper` and `row_scale`.
 
     If `row_scale` is provided, apply it before comparing against `upper`.
     Non-finite rows are excluded from the audit.
@@ -1040,9 +1045,10 @@ def prunability_cut_t(qn, cn_min, halves=None):
     return q_rows | ~cn_ok
 
 
-# Exact live-row GEMMs are padded to candidate heights before execution.
-# `_verify_shape` still checks every height actually used against the full
-# query height, so these constants only choose which shapes are attempted.
+# `slice-padded` mode only: the live-row GEMM is padded to one of these
+# heights so its scores are byte-identical to the full-height product.
+# `_verify_shape` checks every height actually used against the full query
+# height on the device, so these constants only choose which shapes are tried.
 PAD_QUANTUM = 1024
 PAD_FLOOR = 7168
 PAD_SMALL = (2048, 4096, 5120)
@@ -1055,25 +1061,33 @@ assert PAD_FLOOR % PAD_QUANTUM == 0, \
 # the full-height path.
 MAX_PAD_TRIES = 4
 
-# Below this query height, two-pass pruning is not expected to pay for itself.
-# At 8192 rows the smallest padded exact height (PAD_SMALL's 2048) is a quarter
-# of the full GEMM, so a late-run live fraction of a few percent still costs
-# ~0.25 (pass one) + 0.25 (padded pass two) of plain fp32.
-MIN_QUERY_ROWS = 8192
+# `slice-padded` mode only: the smallest query height it scores in two passes;
+# shorter groups are scored in one pass. The reproducibility mode keeps the
+# shapes it has always used: `_verify_shape` samples one gather per shape, and
+# at small heights a narrowed GEMM can round a row differently depending on
+# which rows it holds, which that sample may not see. `slice` and `tiles`
+# have no query floor.
+PADDED_MIN_QUERY_ROWS = 8192
 
 # Maximum live fraction for using the two-pass path by default.
 DEFAULT_THRESHOLD = 0.50
 
 # --- pass-two rescoring granularity -------------------------------------------
 
-# `slice` rescores live queries with a verified-height cuBLAS GEMM,
-# producing byte-identical one-pass scores.
-# `tiles` (default) rescores only live query/tile pairs in FP32, safely
-# reducing work but potentially changing near-tie rankings due to
-# different summation order. Pruned pairs are filled with -inf.
-# Falls back to slice mode when tile rescoring is inefficient or unavailable.
+# Every mode prunes safely; they differ in how much they rescore and whether
+# the scores are byte-identical to one-pass scoring.
+# `slice` rescores the live queries across the whole slice with a cuBLAS GEMM
+#   at exactly the live height. A different height can change cuBLAS's
+#   summation order, so scores may differ from one-pass in the last bits and
+#   near-ties may reorder.
+# `slice-padded` is `slice` with the GEMM padded to a verified height
+#   (`PAD_*`, `_verify_shape`): byte-identical to one-pass scoring, for ground
+#   truth that must reproduce it exactly.
+# `tiles` (default) rescores only live query/tile pairs in FP32, a different
+#   summation order again. Pruned pairs are filled with -inf. It falls back to
+#   the `slice` pass two when tile rescoring is inefficient or unavailable.
 # Configured via `two_pass_rescore`; NOVA_BF_TWOPASS_RESCORE overrides it.
-RESCORE_MODES = ("slice", "tiles")
+RESCORE_MODES = ("slice", "slice-padded", "tiles")
 _RESCORE: str | None = None
 _RESCORE_WARNED = False
 
@@ -1081,8 +1095,8 @@ _RESCORE_WARNED = False
 # threshold. Slice mode uses DEFAULT_THRESHOLD.
 DEFAULT_TILE_THRESHOLD = 0.20
 
-# Fall back to slice mode when tile rescoring becomes more expensive
-# than a padded GEMM. Both paths preserve correctness.
+# Fall back to the slice pass two when tile rescoring becomes more expensive
+# than the live-row GEMM. Both paths preserve correctness.
 TILE_CROSSOVER = 1.0 / 3.0
 
 # CPU tile width; CUDA uses the fused kernel's BLOCK_N.
@@ -1226,8 +1240,15 @@ try:
                 g = g.to(_tl.float32)
             cs = _tl.load(CS + offs, mask=m, other=0.0)
 
-            # Reapply the mask after multiplication so padded lanes remain -inf.
-            v = _tl.where(m, g * cs, float("-inf"))
+            # A half Gram entry too large for fp16 is +/-inf, and inf * 0 is
+            # NaN. After cosine scaling such an entry is not necessarily the
+            # row's smallest, and `maximum` drops NaN, so a max that skips it
+            # could fall below the row's true best: any non-finite product
+            # makes the row unprunable instead. The mask is applied last so
+            # padded lanes remain -inf.
+            v = g * cs
+            v = _tl.where(_tl.abs(v) < float("inf"), v, float("inf"))
+            v = _tl.where(m, v, float("-inf"))
             acc = _tl.maximum(acc, v)
 
         _tl.store(OUT + row, _tl.max(acc))
@@ -1344,6 +1365,17 @@ def rescore_mode() -> str:
 
 def tiles_mode() -> bool:
     return rescore_mode() == "tiles"
+
+
+def padded_mode() -> bool:
+    """Whether slice-mode pass two runs on verified padded heights."""
+    return rescore_mode() == "slice-padded"
+
+
+def padded_admits(n_full: int) -> bool:
+    """Whether a `slice-padded` run scores a group of `n_full` query rows in
+    two passes (see `PADDED_MIN_QUERY_ROWS`)."""
+    return int(n_full) >= PADDED_MIN_QUERY_ROWS
 
 
 # `params.pipeline_pass_one`, recorded per run by `run_compute`.
@@ -1838,12 +1870,15 @@ _STATS = {
     # Slices the two-pass CONSIDERED and declined, for any of three reasons:
     # no live-fraction measurement yet (the per-batch-group warm-up), the
     # measured fraction being too high to pay, or — after pass one has
-    # already run — no padded height below the full one. `slices_discarded`
+    # already run — no row reduction (every row live or, in `slice-padded`
+    # mode, no padded height below the full one). `slices_discarded`
     # separates that third case, which is the only one that wasted work.
     "slices_plain": 0,
     "rows_full": 0,        # query rows those two-pass slices spanned
-    "rows_live": 0,        # query rows that reached the exact GEMM (pre-pad)
-    "rows_padded": 0,      # query rows the exact GEMM actually ran on
+    "rows_live": 0,        # query rows that reached the exact GEMM
+    # Query rows the exact GEMM actually ran on: `rows_live` plus the padding
+    # rows of `slice-padded` mode (equal to `rows_live` in the other modes).
+    "rows_padded": 0,
     "slices_fused": 0,     # pass ones that ran the fused kernel
     "slices_unfused": 0,   # pass ones that fell back to cuBLAS + row max
     "verifications": 0,    # bit-identity checks that COMPLETED
@@ -1932,7 +1967,8 @@ _STATS = {
     # All-pruned slices are in `slices_twopass` but not here.
     "gemms": 0,
 
-    # Slices where pass one ran but padding removed any exact-GEMM savings.
+    # Slices where pass one ran but pass two could not run on fewer rows than
+    # the full height (every row live, or no smaller padded height).
     "slices_discarded": 0,
 
     # Tiles-mode pass two; also counted in `slices_twopass`.
@@ -2487,6 +2523,11 @@ def approx_rowmax(Qh, Ch, col_scale, out_dtype, with_tiles=False):
                                device=g.device)
         for r0 in range(0, n_q, chunk):
             blk = g[r0 : r0 + chunk].float() * cs[None, :]
+            # A half Gram turns large entries into +/-inf. After cosine
+            # scaling a -inf entry may not be the row's true smallest, and a
+            # max that skips it could prune a real candidate, so any
+            # non-finite entry makes the row unprunable.
+            blk = torch.where(_finite(blk), blk, _const(float("inf"), blk))
             out[r0 : r0 + chunk] = blk.amax(dim=1)
             if part is not None:
                 # The same scaled values the row max reads, so the row max is
@@ -3493,7 +3534,8 @@ def _verify_shape_locked(Q, Cn, M, key, n_full: int) -> bool | _Unverified:
     return ok
 
 def pad_candidates(n_live: int, n_full: int) -> list[int]:
-    """Return ascending GEMM heights to try for `n_live` rows.
+    """Return ascending GEMM heights to try for `n_live` rows
+    (`slice-padded` mode).
 
     Candidate heights follow the preferred padding pattern and are verified
     before use. `n_full` is always the final fallback.

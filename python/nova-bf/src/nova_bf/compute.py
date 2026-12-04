@@ -956,7 +956,20 @@ def fuse_cnorm() -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off")
 
 def _scores(Q, C, metric: str, q_norms=None, scale_in_packer: bool = False,
-            cnorm_in_packer: bool = False):
+            cnorm_in_packer: bool = False, c_norms=None):
+    """Score queries `Q` against corpus rows `C` (larger = nearer).
+
+    `c_norms`, cosine only: the corpus row L2 norms of this same `C`, already
+    clamped at `1e-12` (a `DenseBatchSlice.col_norms()`), on C's device. A
+    caller that owns a slice passes its cached norms so every consumer of a
+    slice divides by the one corpus norm. When absent, the norms are computed
+    here from `C`, with the same result.
+    """
+    if c_norms is not None and tuple(c_norms.shape) != (int(C.shape[0]),):
+        raise ValueError(
+            f"c_norms must have shape ({int(C.shape[0])},), one norm per "
+            f"corpus row; got {tuple(c_norms.shape)}"
+        )
     if metric == "cosine":
         # Normalize after GEMM to avoid rounding from pre-normalizing C and to
         # match DenseBatchSlice's shared-Gram path.
@@ -971,7 +984,9 @@ def _scores(Q, C, metric: str, q_norms=None, scale_in_packer: bool = False,
                 )
             return Q @ C.T
         
-        raw = (Q @ C.T).div_(C.norm(dim=1).clamp_min(1e-12)[None, :])
+        if c_norms is None:
+            c_norms = C.norm(dim=1).clamp_min(1e-12)
+        raw = (Q @ C.T).div_(c_norms[None, :])
         if scale_in_packer:
             # The packer already scaled the scores, so no need to
             # scale here
@@ -1311,9 +1326,15 @@ class DenseBatchSlice:
     def score(self, Q, metric: str, q_norms=None, scale_in_packer: bool = False,
               cnorm_in_packer: bool = False):
         if not self.share_gram:
+            # Cosine divides by this slice's cached corpus norms, the same
+            # ones the two-pass and the packer use. With `cnorm_in_packer`
+            # the packer divides instead, so none are passed.
+            c_norms = (self.col_norms()
+                       if metric == "cosine" and not cnorm_in_packer else None)
             return _scores(Q, self.Cb, metric, q_norms,
                            scale_in_packer=scale_in_packer,
-                           cnorm_in_packer=cnorm_in_packer)
+                           cnorm_in_packer=cnorm_in_packer,
+                           c_norms=c_norms)
 
         if cnorm_in_packer:
             raise ValueError("cnorm_in_packer is not supported on the "
@@ -3566,7 +3587,9 @@ def _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel, device, p
         Q = spec_Q[members[0]]
         if not (hasattr(Q, "shape") and Q.ndim == 2 and Q.dtype is torch.float32):
             continue
-        if Q.shape[0] < twopass.MIN_QUERY_ROWS:
+        if twopass.padded_mode() and not twopass.padded_admits(Q.shape[0]):
+            # `slice-padded` keeps its query floor; see
+            # `twopass.PADDED_MIN_QUERY_ROWS`.
             continue
         # Every member of a group must read the SAME query matrix — the
         # score cache already assumes it, but the two-pass would produce
@@ -3913,8 +3936,9 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                      audit_members=None, launched=None):
     """Build two-pass plans, falling back to full scoring when needed.
 
-    Use approximate bounds to select live rows, verify the padded GEMM
-    height, and compute exact scores only for surviving rows.
+    Use approximate bounds to select live rows and compute exact scores only
+    for surviving rows: at exactly the live height, or in `slice-padded` mode
+    at a padded height verified bit-for-bit against the full-height GEMM.
 
     `launched` contains speculative pass ones from phase A. All decisions
     use current state, as in unpipelined execution; eligible launches
@@ -3929,8 +3953,14 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
     # Tiles mode decides liveness per (query, tile) and hints a TILE-pair
     # fraction, so it has its own engage cutoff (see `twopass.threshold`).
     tiles = twopass.tiles_mode()
+    padded = twopass.padded_mode()
     thresh = twopass.threshold()
     force = twopass.force_engage()
+
+    def _pass_two_height(n_live, n_full):
+        # The first height tried for the slice pass two: the live height, or
+        # in `slice-padded` mode the smallest candidate padded height.
+        return twopass.pad_height(n_live, n_full) if padded else n_live
 
     for score_key, g in tp_groups.items():
         if not twopass.enabled():
@@ -4211,7 +4241,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                 _TP_LIVE_HINT[g["key"]] = n_live / max(1, n_full)
 
         if not use_tiles:
-            M = twopass.pad_height(n_live, n_full)
+            M = _pass_two_height(n_live, n_full)
             if M >= n_full:
                 # No useful query-row reduction remains.
                 twopass._STATS["slices_plain"] += 1
@@ -4255,7 +4285,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             # The tile re-score declined (CUDA without the kernel) or failed:
             # this slice takes the slice-mode pass two below, with the same
             # (exactly as safe) row-level live set.
-            M = twopass.pad_height(n_live, n_full)
+            M = _pass_two_height(n_live, n_full)
             if M >= n_full:
                 twopass._STATS["slices_plain"] += 1
                 if ran_pass_one:
@@ -4263,55 +4293,56 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                 continue
         del tile_up, tile_live
 
-        # Verify, once per distinct shape, that an M-row GEMM agrees
-        # bit-for-bit with the full-height one.
-        unchecked = False
-        for cand in twopass.pad_candidates(n_live, n_full):
-            if cand >= n_full:
+        if padded:
+            # Verify, once per distinct shape, that an M-row GEMM agrees
+            # bit-for-bit with the full-height one.
+            unchecked = False
+            for cand in twopass.pad_candidates(n_live, n_full):
+                if cand >= n_full:
+                    M = n_full
+                    break
+                verdict = twopass._verify_shape(Q, sl.Cb, cand)
+                if verdict is twopass.UNVERIFIED:
+                    unchecked = True
+                    continue
+                if verdict:
+                    M = cand
+                    break
+            else:
+                # Unreachable: `pad_candidates` always ends with `n_full` and the
+                # loop breaks on `cand >= n_full`, so the `for` cannot run to
+                # exhaustion. Kept as the same value the loop would have set, so
+                # that a future change to the ladder cannot leave `M` undefined.
                 M = n_full
-                break
-            verdict = twopass._verify_shape(Q, sl.Cb, cand)
-            if verdict is twopass.UNVERIFIED:
-                unchecked = True
-                continue
-            if verdict:
-                M = cand
-                break
-        else:
-            # Unreachable: `pad_candidates` always ends with `n_full` and the
-            # loop breaks on `cand >= n_full`, so the `for` cannot run to
-            # exhaustion. Kept as the same value the loop would have set, so
-            # that a future change to the ladder cannot leave `M` undefined.
-            M = n_full
-        if M >= n_full:
-            twopass._STATS["slices_plain"] += 1
-            twopass._STATS["slices_discarded"] += 1
-            if unchecked:
-                if twopass.warn_unchecked_once():
-                    logger.warning(
-                        "two-pass: could not complete the bit-identity check "
-                        "for a %d-row slice (out of memory); skipping the "
-                        "two-pass for that slice and any later one that hits "
-                        "the same thing. See verifications_incomplete for "
-                        "the count.", n_full,
-                    )
-                if twopass.note_unchecked_slice():
-                    twopass.disable(
-                        f"the padded-height bit-identity check could not be "
-                        f"COMPLETED (out of memory) for "
-                        f"{twopass.MAX_UNCHECKED_SLICES} consecutive slices; "
-                        f"this is no longer plausibly transient. No height "
-                        f"was found to disagree — none could be measured."
-                    )
+            if M >= n_full:
+                twopass._STATS["slices_plain"] += 1
+                twopass._STATS["slices_discarded"] += 1
+                if unchecked:
+                    if twopass.warn_unchecked_once():
+                        logger.warning(
+                            "two-pass: could not complete the bit-identity check "
+                            "for a %d-row slice (out of memory); skipping the "
+                            "two-pass for that slice and any later one that hits "
+                            "the same thing. See verifications_incomplete for "
+                            "the count.", n_full,
+                        )
+                    if twopass.note_unchecked_slice():
+                        twopass.disable(
+                            f"the padded-height bit-identity check could not be "
+                            f"COMPLETED (out of memory) for "
+                            f"{twopass.MAX_UNCHECKED_SLICES} consecutive slices; "
+                            f"this is no longer plausibly transient. No height "
+                            f"was found to disagree — none could be measured."
+                        )
+                    return _tp_abandon(notes)
+                # Every candidate height was checked and disagreed. Disable the 2 pass approach
+                twopass.disable(
+                    f"no padded GEMM height in {twopass.pad_candidates(n_live, n_full)} "
+                    f"is bit-identical to the full {n_full}-row one on this device"
+                )
                 return _tp_abandon(notes)
-            # Every candidate height was checked and disagreed. Disable the 2 pass approach
-            twopass.disable(
-                f"no padded GEMM height in {twopass.pad_candidates(n_live, n_full)} "
-                f"is bit-identical to the full {n_full}-row one on this device"
-            )
-            return _tp_abandon(notes)
 
-        twopass.note_checked_slice()
+            twopass.note_checked_slice()
 
         # Pad by repeating the last live row; padded rows are never consumed.
         idx_pad = idx if M == n_live else torch.cat(
@@ -4323,6 +4354,8 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             Qs, sl.Cb, metric,
             None if qn is None else qn.index_select(0, idx_pad),
             scale_in_packer=g["scale_in_packer"],
+            # The slice's cached norms, as one-pass `score()` passes them.
+            c_norms=sl.col_norms() if metric == "cosine" else None,
         )
         del Qs, idx_pad
 
@@ -4478,8 +4511,8 @@ def _tile_mask(n_tiles: int, n_full: int, device):
 
 
 def _tiles_reference_allowed(device) -> bool:
-    """Allow the torch reference on CPU; on GPU, slice mode is at least
-    as efficient and uses verified GEMM padding."""
+    """Allow the torch reference on CPU; on GPU, the slice pass two runs the
+    same live-row GEMM without the masking, so it is at least as efficient."""
     return not str(device).startswith("cuda")
 
 
@@ -4525,8 +4558,8 @@ def _tp_rescore_tiles(g, sl, metric, idx, tile_live, tile_w):
     why = tile_rescore.decline_reason(g["Q"], sl.Cb, tile_live, tile_w, cn, qn)
     if why is not None:
         if not _tiles_reference_allowed(sl.Cb.device):
-            # On a GPU the torch reference is the slice GEMM without slice
-            # mode's verified padding -- never better than the slice path.
+            # On a GPU the torch reference is the slice pass two's GEMM plus
+            # masking -- never better than the slice path.
             st["tiles_kernel_declined"] += 1
             st["tiles_kernel_decline_reason"] = why
             if not _TILES_DECLINE_WARNED:
@@ -5082,6 +5115,7 @@ def _mv_prune_usage(policy: str, mv_prune, inherited_disable=None) -> dict:
         # Slice-member passes that actually pruned (gate open, not declined).
         "launches": calls - declined,
         # Certification refusals by (dim, device); `None` when none refused.
+        # A refusal because TF32 matmuls are enabled is reported here too.
         # Other declines (e.g. no fused kernel off CUDA) are only in `declined`.
         "uncertified": (
             "; ".join(f"dim={d} on {dev}: {r}" for (d, dev), r in failed.items())

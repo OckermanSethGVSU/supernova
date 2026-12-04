@@ -28,7 +28,7 @@ import torch
 from nova_bf import twopass
 
 
-@pytest.fixture(autouse=True, params=["slice", "tiles"])
+@pytest.fixture(autouse=True, params=["slice", "slice-padded", "tiles"])
 def _clean(request, monkeypatch):
     # Both pass-two modes: the audits and the `_twopass_prepare` call sites
     # below must behave the same whichever granularity decides liveness.

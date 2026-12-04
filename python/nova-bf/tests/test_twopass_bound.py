@@ -210,6 +210,73 @@ def test_a_subnormal_fp16_gram_is_still_bounded(metric, seed):
 
 
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
+def test_an_fp16_overflowed_gram_entry_keeps_the_row_live(metric):
+    """On CPU the Gram is rounded to half, so an entry past 65504 becomes -inf.
+
+    Under cosine each entry is then scaled by its own corpus norm, so the -inf
+    entry (raw -1e5, cosine -0.5) is not the row's smallest: a row max that
+    skips it reads the other entry (raw -6000, cosine -1) and lands below the
+    true best cosine. The row must come out unprunable instead.
+    """
+    d = 64
+    Q = torch.zeros(1, d)
+    Q[0, 0] = 100.0
+    C = torch.zeros(2, d)
+    for i, (n, cos) in enumerate([(60.0, -1.0), (2000.0, -0.5)]):
+        C[i, 0] = n * cos
+        C[i, 1] = n * math.sqrt(max(0.0, 1 - cos * cos))
+    assert not bool(torch.isfinite((Q.half().float() @ C.half().float().T).half()).all()), (
+        "fixture does not overflow the half Gram")
+    cs, rs = _scales(C, Q, metric)
+    upper = twopass.upper_bounds(Q, C, cs, rs, None, metric)
+    assert torch.all(upper.double() >= _exact64(Q, C, metric).amax(dim=1))
+    assert torch.all(upper >= _fp32_scores(Q, C, metric).amax(dim=1))
+
+
+def _overflowing_fixture():
+    """One query and two corpus rows whose half Gram overflows (see the test
+    above): raw -6000 at cosine -1 and raw -1e5 at cosine -0.5."""
+    d = 64
+    Q = torch.zeros(1, d)
+    Q[0, 0] = 100.0
+    C = torch.zeros(2, d)
+    for i, (n, cos) in enumerate([(60.0, -1.0), (2000.0, -0.5)]):
+        C[i, 0] = n * cos
+        C[i, 1] = n * math.sqrt(max(0.0, 1 - cos * cos))
+    return Q, C
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("reduction", ["kernel", "portable"])
+@pytest.mark.parametrize("metric", ["cosine", "dot"])
+def test_an_fp16_overflowed_cuda_gram_entry_keeps_the_row_live(
+        monkeypatch, metric, reduction):
+    """The CUDA fallback when the fused kernel is off: a half Gram from
+    cuBLAS, reduced by `_rowmax_scaled` or by the portable loop. Both must
+    turn the overflowed entry into an unprunable row, as on CPU.
+
+    `upper_bounds` refuses to prune on this path anyway (its accumulator is
+    cuBLAS's), so the row max is checked directly: a bound built on it would
+    otherwise not show whether the reduction handled the overflow."""
+    monkeypatch.setenv("NOVA_BF_NO_FUSED_ROWMAX", "1")
+    if reduction == "portable":
+        monkeypatch.setattr(twopass, "_ROWMAX_OFF", True)
+    Q, C = _overflowing_fixture()
+    Qh, Ch = Q.cuda().half(), C.cuda().half()
+    assert not bool(torch.isfinite(Qh @ Ch.T).all()), (
+        "fixture does not overflow the half Gram")
+    cs, _ = _scales(C, Q, metric)
+    cs = None if cs is None else cs.cuda()
+    out, fused = twopass.approx_rowmax(Qh, Ch, cs, None)
+    assert not fused, "pass one did not run unfused"
+    used = twopass._ROWMAX_RUNS > 0
+    assert used is (reduction == "kernel"), (
+        f"the {reduction} reduction was not the one that ran")
+    assert out.cpu()[0].item() == float("inf"), (
+        "the overflowed row's max is not +inf, so the row could be pruned")
+
+
+@pytest.mark.parametrize("metric", ["cosine", "dot"])
 def test_bound_survives_thresholds_within_eps_of_a_real_candidate(metric):
     """Construct the hard case directly: a candidate exactly at, and a hair
     under, each row's threshold."""

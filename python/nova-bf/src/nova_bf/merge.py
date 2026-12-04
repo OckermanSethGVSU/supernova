@@ -2090,12 +2090,13 @@ def _reduce(
     exchange_stamp: str | bool = (
         (_xids.pop() if len(_xids) == 1 else "mixed") if exchange_active else False
     )
-    # Tiles-mode provenance comes from the partials, never from this merge's
-    # own config or environment: "tiles" when every partial carries it,
-    # "mixed" when only some do.
+    # Rescore provenance comes from the partials, never from this merge's own
+    # config or environment: the mode when every partial carries the same
+    # one, "mixed" when they differ (including some carrying none).
     _rescore = {(r.schema_arrow.metadata or {}).get(RESCORE_KEY) for r in readers}
     rescore_stamp = (None if _rescore == {None}
-                     else "tiles" if _rescore == {b"tiles"} else "mixed")
+                     else next(iter(_rescore)).decode() if len(_rescore) == 1
+                     else "mixed")
     # Validate that all partials belong to the same complete compute run.
     run_sha = _validate_one_run(cfg, spec, partials, readers, forced, exchange_active)
     for f, r in zip(partials, readers):

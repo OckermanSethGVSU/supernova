@@ -226,17 +226,17 @@ def test_keys_from_scores_tie_stays_live_and_slack_is_small():
 
 # ---------------------------------------------------------------- end to end
 
-def _dataset(tmp_path, n_files=6, rows=40, n_q=20, seed=0):
+def _dataset(tmp_path, n_files=6, rows=40, n_q=20, seed=0, dim=DIM):
     rng = np.random.default_rng(seed)
     cdir = tmp_path / "corpus"; cdir.mkdir()
     for fi in range(n_files):
-        v = rng.standard_normal((rows, DIM)).astype(np.float32)
+        v = rng.standard_normal((rows, dim)).astype(np.float32)
         pq.write_table(pa.table({
             "dense_embedding": pa.array(v.tolist(), pa.list_(pa.float32())),
             "id": pa.array([f"f{fi}r{r}" for r in range(rows)]),
             "lang": pa.array([("eng" if (fi + r) % 3 else "fra") for r in range(rows)]),
         }), str(cdir / f"part{fi}.parquet"))
-    q = rng.standard_normal((n_q, DIM)).astype(np.float32)
+    q = rng.standard_normal((n_q, dim)).astype(np.float32)
     pq.write_table(pa.table({
         "dense_embedding": pa.array(q.tolist(), pa.list_(pa.float32())),
         "qid": pa.array([f"q{i}" for i in range(n_q)]),
@@ -730,54 +730,78 @@ def test_mixed_on_off_ranks_merge_and_verify_only_the_exchanging_ranks(tmp_path,
     _assert_same(merged, single)
 
 
-def _mk_modes(cdir, qpath, out, exchange, tiebreak):
+def _mk_modes(cdir, qpath, out, exchange, tiebreak, euclidean=True):
+    searches = [SearchSpec(name="cos", vector_type="dense", metric="cosine", k=3)]
+    if euclidean:
+        searches.append(SearchSpec(name="euc", vector_type="dense",
+                                   metric="euclidean", k=4))
+    searches.append(SearchSpec(name="dot", vector_type="dense", metric="dot", k=2,
+                               rows=RowSelector(column="qset", isin=["a"])))
     return BruteForceConfig(
         corpus=CorpusConfig(path=cdir, id_column="id"),
         queries=QueriesConfig(path=qpath, id_column="qid", payload_fields=["qset"]),
         output=OutputConfig(path=str(out)),
         params=ParamsConfig(dense_batch_size=16, threshold_exchange=exchange,
                             threshold_exchange_refresh_s=0.2, tiebreak=tiebreak),
-        searches=[SearchSpec(name="cos", vector_type="dense", metric="cosine", k=3),
-                  SearchSpec(name="euc", vector_type="dense", metric="euclidean", k=4),
-                  SearchSpec(name="dot", vector_type="dense", metric="dot", k=2,
-                             rows=RowSelector(column="qset", isin=["a"]))],
+        searches=searches,
     )
 
 
-@pytest.mark.parametrize("twopass", [False, "slice", "tiles"])
+@pytest.mark.parametrize("twopass", [False, "slice", "slice-padded", "tiles"])
 @pytest.mark.parametrize("tiebreak", ["ordinal", "id"])
 @pytest.mark.parametrize("nj", [2, 3])
 def test_metrics_tiebreaks_and_two_pass(tmp_path, monkeypatch, twopass, tiebreak, nj):
-    """Cosine, euclidean (negative distances) and dot with a `rows` subset;
-    both tie-break modes; the FP16 two-pass forced on (CPU) with dead rows
-    poisoned so a wrongly pruned row cannot pass unnoticed -- in both pass-two
-    modes (tiles mode compared near-tie-aware: its scores may move an ULP)."""
+    """Both tie-break modes, sharded with threshold exchange against a single
+    run. Without the two-pass: cosine, euclidean (negative distances) and dot
+    with a `rows` subset, at DIM. With it, forced on (CPU) with dead rows
+    poisoned so a wrongly pruned row cannot pass unnoticed: cosine and dot
+    only (a euclidean member needs the full shared Gram, which keeps the
+    two-pass off for the whole batch group) at d=64 (the bound's smallest
+    dimension), in every pass-two mode -- `slice` and `tiles` compared
+    near-tie-aware (their scores may move an ULP), `slice-padded` byte for
+    byte with its query floor and pad ladder scaled to the fixture."""
     monkeypatch.setenv("NOVA_BF_DEVICE", TEST_DEVICE)
     monkeypatch.setenv("NOVA_BF_POISON_DEAD_ROWS", "1")
+    dim = DIM
     if twopass:
+        from nova_bf import twopass as _tp
+        dim = 64
         monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
         monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
         monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
         monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", twopass)
         if twopass == "tiles":
-            from nova_bf import twopass as _tp
             monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
             monkeypatch.setattr(_tp, "CPU_TILE", 4)
             monkeypatch.setattr(_tp, "TILE_CROSSOVER", 1.0)
-    cdir, qpath = _dataset(tmp_path, n_files=9, rows=48, n_q=24, seed=5)
+        if twopass == "slice-padded":
+            monkeypatch.setattr(_tp, "PADDED_MIN_QUERY_ROWS", 1)
+            monkeypatch.setattr(_tp, "PAD_QUANTUM", 8)
+            monkeypatch.setattr(_tp, "PAD_FLOOR", 8)
+            monkeypatch.setattr(_tp, "PAD_SMALL", ())
+    euclidean = not twopass
+    cdir, qpath = _dataset(tmp_path, n_files=9, rows=48, n_q=24, seed=5, dim=dim)
     s_out = tmp_path / "s"; s_out.mkdir()
     single = {n: pq.read_table(p).to_pydict()
-              for n, p in run_compute(_mk_modes(cdir, qpath, s_out, False, tiebreak), num_jobs=None).items()}
+              for n, p in run_compute(_mk_modes(cdir, qpath, s_out, False, tiebreak,
+                                                euclidean), num_jobs=None).items()}
+    if twopass:
+        from nova_bf import twopass as _tp
+        assert _tp.stats()["slices_twopass"] > 0, _tp.stats()
     out = tmp_path / "x"; out.mkdir()
-    cfg = _mk_modes(cdir, qpath, out, True, tiebreak)
+    cfg = _mk_modes(cdir, qpath, out, True, tiebreak, euclidean)
     for r in range(nj):
         run_compute(cfg, num_jobs=nj, job_rank=r)
     merged = {n: pq.read_table(p).to_pydict() for n, p in run_merge(cfg).items()}
-    if twopass == "tiles":
+    if twopass:
+        engaged = sum(m["params"]["kernels"]["twopass"]["slices_twopass"]
+                      for m in _manifests(str(out)))
+        assert engaged > 0, "the sharded runs never used the two-pass"
+    if twopass in ("slice", "tiles"):
         from twopass_compare import assert_same_results, norm_product, tolerance
         cols = ("query_id", "hit_ids", "hit_scores")
         # The gamma_d bound at the dot search's B = max|q|max|c| (>= cosine's 1).
-        tol = tolerance(DIM, max(1.0, norm_product(cdir, qpath)))
+        tol = tolerance(dim, max(1.0, norm_product(cdir, qpath)))
         for name in single:
             assert_same_results({c: merged[name][c] for c in cols},
                                 {c: single[name][c] for c in cols},

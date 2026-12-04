@@ -2181,13 +2181,13 @@ if _CHILD:
         from nova_bf import twopass
 
         monkeypatch.setattr(sp, "DOC_BLOCK", 64)
-        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
         monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
         monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
         monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
         monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
         monkeypatch.setattr(twopass, "PAD_SMALL", ())
-        monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 8)
+        monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
         if cpu_topk:
             _cpu_topk(monkeypatch)
         cdir, qpath = _combined_data(tmp_path)

@@ -368,7 +368,7 @@ def small(monkeypatch):
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setattr(twopass, "CPU_TILE", TILE)
     monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     monkeypatch.setattr(twopass, "_AUDIT_RATE", None)
@@ -470,7 +470,7 @@ def _engaged_reads(mode, metric, pipeline):
 
 @pytest.mark.parametrize("pipeline", [False, True])
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
-@pytest.mark.parametrize("mode", ["tiles", "slice"])
+@pytest.mark.parametrize("mode", ["tiles", "slice", "slice-padded"])
 def test_an_engaged_slice_reads_once_per_decision(
         ds, tmp_path, small, monkeypatch, mode, metric, pipeline):
     state = {"active": None, "reads": [], "lifts": 0, "nzs": 0}

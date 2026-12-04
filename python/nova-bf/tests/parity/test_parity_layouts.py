@@ -330,11 +330,11 @@ def forced_twopass(monkeypatch):
     from nova_bf import twopass
 
     monkeypatch.setenv("NOVA_BF_PIPELINE_PASS_ONE", "0")
-    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 2)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 2)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.delenv("NOVA_BF_TWOPASS_NO_VERIFY", raising=False)

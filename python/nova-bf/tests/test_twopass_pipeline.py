@@ -10,9 +10,8 @@ level at which the pieces are wired the way a run wires them — a direct
 tensor-level test would re-implement `process_slice` and pin the
 re-implementation instead.
 
-The two-pass thresholds are scaled down (`PAD_QUANTUM`/`PAD_FLOOR`,
-`MIN_QUERY_ROWS`) so a fixture-sized run reaches the path at all; nothing else
-is changed.
+The two-pass thresholds are scaled down (`PAD_QUANTUM`/`PAD_FLOOR`) so a
+fixture-sized run reaches the padded path at all; nothing else is changed.
 """
 
 from __future__ import annotations
@@ -109,38 +108,37 @@ def _cfg(ds, out, metric="cosine", tiebreak="ordinal") -> BruteForceConfig:
 
 
 # The pass-two mode the current test runs in; see `_small_twopass`.
-MODE = "slice"
+MODE = "slice-padded"
 
 
 TILES_TOL = tolerance(DIM, NORM_MAX ** 2)
 
 
 def _same(got, want, label=""):
-    """Byte identity in slice mode; near-tie-aware equality in tiles mode,
-    within the gamma_d bound on its summation-order difference (see
-    `twopass_compare`)."""
+    """Byte identity in `slice-padded` mode; near-tie-aware equality in the
+    `slice` and `tiles` modes, within the gamma_d bound on their
+    summation-order difference (see `twopass_compare`)."""
     assert_same(MODE, got, want, label, abs_tol=TILES_TOL)
 
 
-@pytest.fixture(autouse=True, params=["slice", "tiles"])
+@pytest.fixture(autouse=True, params=["slice-padded", "slice", "tiles"])
 def _small_twopass(monkeypatch, request):
     """Scale the two-pass down to fixture size, in each pass-two mode.
 
     `PAD_FLOOR` / `PAD_QUANTUM` are the GEMM heights that keep cuBLAS on one
-    kernel; `MIN_QUERY_ROWS` is the height below which pass one cannot pay for
-    itself. Neither is a correctness parameter.
+    kernel in `slice-padded` mode. Not a correctness parameter.
 
-    Every test runs in both `params.two_pass_rescore` modes (set through
+    Every test runs in every `params.two_pass_rescore` mode (set through
     `NOVA_BF_TWOPASS_RESCORE`, which overrides the config) unless marked
-    `slice_only` -- for the padded-height machinery tiles mode never uses.
+    `slice_only` -- for the padded-height machinery only `slice-padded` uses.
     Tiles mode shrinks `CPU_TILE` to 16 so a 64-row fixture slice has four
     tiles, and opens its own engage gate as `NOVA_BF_TWOPASS_THRESHOLD` opens
     slice mode's.
     """
     global MODE
     MODE = request.param
-    if MODE == "tiles" and request.node.get_closest_marker("slice_only"):
-        pytest.skip("slice-mode machinery (padded heights / verification)")
+    if MODE != "slice-padded" and request.node.get_closest_marker("slice_only"):
+        pytest.skip("slice-padded machinery (padded heights / verification)")
     if MODE == "tiles":
         monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "tiles")
         monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
@@ -150,11 +148,11 @@ def _small_twopass(monkeypatch, request):
         monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     else:
         # Pinned, not left to the default (`tiles` since 2026-10-17).
-        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", MODE)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     # `_verify_shape` stays ON. It is the guard the byte-identity of these
@@ -805,7 +803,7 @@ def test_multi_metric_two_pass_matches_single_metric_runs(ds, tmp_path,
 
 
 @pytest.mark.parametrize("how", ["cpu_without_debug_env", "no_twopass_env",
-                                 "config_off", "too_few_query_rows"])
+                                 "config_off", "below_the_padded_floor"])
 def test_shared_gram_is_kept_where_no_group_can_two_pass(
     ds, tmp_path, monkeypatch, how
 ):
@@ -824,7 +822,9 @@ def test_shared_gram_is_kept_where_no_group_can_two_pass(
     elif how == "config_off":
         params["two_pass"] = "off"
     else:
-        monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", NQ + 1)
+        # `slice-padded` below its query floor.
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+        monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", NQ + 1)
 
     built = []
     real_score = compute_mod.DenseBatchSlice.score
@@ -1030,18 +1030,21 @@ def test_an_eligibility_refusal_is_distinguishable_in_the_manifest(
     That is the difference between "your config silently disabled the
     optimisation" and "the optimisation looked and decided not to bother".
     """
-    # The query-height floor, not TF32: `run_compute` sets `allow_tf32` from
-    # the config on its way in, so monkeypatching the torch flag here is
-    # overwritten before `_twopass_groups` ever reads it. This guard is a
-    # module constant the run does not touch.
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 10 ** 9)
+    # `slice-padded` below its query floor, not TF32:
+    # `run_compute` sets `allow_tf32` from the config on its way in, so
+    # monkeypatching the torch flag here is overwritten before
+    # `_twopass_groups` ever reads it. This guard reads module constants the
+    # run does not touch.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 10 ** 9)
     out = tmp_path / "refused"
     out.mkdir()
     twopass.reset()
     run_compute(_cfg(ds, out), num_jobs=1, job_rank=0)
     refused = twopass.stats()
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", MODE)
     ok = tmp_path / "eligible"
     ok.mkdir()
     twopass.reset()
@@ -1450,7 +1453,6 @@ def _eligible(monkeypatch):
     import torch
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     torch.backends.cuda.matmul.allow_tf32 = False  # restored by conftest
     twopass.reset()
 
@@ -1608,7 +1610,6 @@ def test_tf32_turns_the_two_pass_off_rather_than_widening_the_bound(monkeypatch)
     # the device solely via `str(device).startswith("cuda")`, so a string
     # reaches the branch that a CPU box otherwise cannot.
     args = _groups_args(device="cuda:0")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
 
     # Control: with TF32 off the group is eligible, or the assertion below
     # would pass for any reason at all.
@@ -1706,7 +1707,7 @@ def test_members_with_different_k_union_their_live_rows(ds, tmp_path, monkeypatc
     for out, on in ((out_on, True), (out_off, False)):
         out.mkdir(parents=True, exist_ok=True)
         if not on:
-            monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 1 << 30)
+            monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
         cfg = BruteForceConfig(
             corpus=CorpusConfig(path=ds["cdir"], id_column="id"),
             queries=QueriesConfig(path=str(qpath), id_column="qid",
@@ -1751,7 +1752,7 @@ def test_the_prune_counter_does_not_move_with_the_two_pass(ds, tmp_path, monkeyp
     def _launches(out, twopass_on):
         out.mkdir(parents=True, exist_ok=True)
         if not twopass_on:
-            monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 1 << 30)
+            monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
         twopass.reset()
         # A SMALL k and a SMALL batch, deliberately: the missing increment
         # lives on the fully-pruned-slice path, and the module's default
@@ -1790,23 +1791,42 @@ def test_the_prune_counter_does_not_move_with_the_two_pass(ds, tmp_path, monkeyp
         f"invisible")
 
 
-def test_a_query_matrix_below_the_minimum_height_is_refused(_eligible, monkeypatch):
-    """Below `MIN_QUERY_ROWS` the padded exact GEMM is most of the full one,
-    so pass one cannot pay for itself. Performance only — but it is also the
-    gate that decides whether any of this machinery runs at all, and every
-    other test in this file monkeypatches it, so nothing was checking that it
-    still works."""
+def test_slice_padded_refuses_a_group_below_its_query_floor(
+        _eligible, monkeypatch):
+    """`slice-padded` scores a group shorter than `PADDED_MIN_QUERY_ROWS` in
+    one pass; the other modes admit the same group."""
     from nova_bf import compute as compute_mod
 
-    # Control FIRST, at the fixture's low minimum — `_refuses` cannot be used
-    # here because raising the threshold is a global change that would refuse
-    # its control too, so the helper would fail for the wrong reason.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 64)    # == the 64-row Q
     assert compute_mod._twopass_groups(**_groups_args()), (
-        "control: the 64-row Q should be eligible at the fixture's minimum")
+        "control: the 64-row Q should be eligible at a floor of 64")
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 128)   # above the 64-row Q
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 65)
     assert compute_mod._twopass_groups(**_groups_args()) == {}, (
-        "a query matrix shorter than MIN_QUERY_ROWS was admitted")
+        "slice-padded admitted a group below its query floor")
+
+    for mode in ("slice", "tiles"):
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
+        assert compute_mod._twopass_groups(**_groups_args()), mode
+
+
+@pytest.mark.parametrize("n_q", [1, 7])
+def test_any_query_height_is_admitted_without_padding(_eligible, monkeypatch, n_q):
+    """A one-row or seven-row matrix is eligible in the unpadded modes, and
+    refused by `slice-padded` at its production floor."""
+    import torch
+
+    from nova_bf import compute as compute_mod
+
+    Q = torch.randn(n_q, 64, dtype=torch.float32)
+    over = dict(spec_Q=[Q], spec_q_norms=[Q.norm(dim=1)])
+    for mode in ("slice", "tiles"):
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
+        assert compute_mod._twopass_groups(**_groups_args(**over)), mode
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 8192)
+    assert compute_mod._twopass_groups(**_groups_args(**over)) == {}
 
 
 def test_members_reading_different_query_matrices_are_refused(_eligible):
@@ -2379,7 +2399,6 @@ def test_tf32_does_not_veto_the_cpu_opt_in_path(monkeypatch):
     from nova_bf import compute as compute_mod
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     torch.backends.cuda.matmul.allow_tf32 = True  # restored by conftest
 
     assert compute_mod._twopass_groups(**_groups_args(device="cpu")), (
@@ -2420,7 +2439,6 @@ def test_only_a_contiguous_unit_stride_query_block_is_admitted(
     from nova_bf import compute as compute_mod
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
 
     assert compute_mod._twopass_groups(**_groups_args(spec_qsel=[slice(0, 8)])), (
         "control: a plain forward block must be admitted")
@@ -2441,12 +2459,9 @@ def test_a_numpy_built_slice_is_still_admitted():
     import os
     os.environ["NOVA_BF_TWOPASS_ON_CPU"] = "1"
     try:
-        real_min = twopass.MIN_QUERY_ROWS
-        twopass.MIN_QUERY_ROWS = 4
         got = compute_mod._twopass_groups(
             **_groups_args(spec_qsel=[slice(np.int64(0), np.int64(8))]))
     finally:
-        twopass.MIN_QUERY_ROWS = real_min
         os.environ.pop("NOVA_BF_TWOPASS_ON_CPU", None)
     assert got, "a numpy-built slice is a valid contiguous block"
 
@@ -2484,10 +2499,10 @@ def test_a_threshold_that_is_not_a_flat_vector_is_refused(
     # a fresh 32-row slice it has not. Without this the test reaches nothing
     # and "DID NOT RAISE" is the wrong reason for a failure.
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     twopass.reset()
 
     n_q, dim, rows = 64, 64, 32

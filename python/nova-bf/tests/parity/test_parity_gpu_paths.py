@@ -279,7 +279,8 @@ def production_twopass(monkeypatch):
     twopass.reset()
 
 
-# Use enough queries to enable two-pass, with a ragged final block.
+# Use enough queries for `slice-padded` to reach the production padded
+# heights (2048..7168 are below 8192), with a ragged final block.
 # A large corpus and small slices let the live query fraction fall
 # below the default 0.5 threshold, as it does in production.
 TP_TAIL = 37
@@ -289,11 +290,9 @@ TP_BATCH = 256
 
 @pytest.fixture(scope="module")
 def tp_ds(tmp_path_factory):
-    from nova_bf import twopass
-
     from .test_parity_layouts import _dense_ds
 
-    n_q = twopass.MIN_QUERY_ROWS + TP_TAIL
+    n_q = 8192 + TP_TAIL
     return {st: _dense_ds(tmp_path_factory.mktemp(f"gpu_tp_{st}"), f"tp_{st}",
                           [(n, st) for n in TP_FILES], seed=7, n_q=n_q)
             for st in ("float16", "float32")}
@@ -319,7 +318,7 @@ def _tp_naive(ds, storage, metric, queries, k):
     return _TP_ORACLE[key]
 
 
-TP = [(mode, pipe, fused) for mode in ("slice", "tiles") for pipe in ("0", "1")
+TP = [(mode, pipe, fused) for mode in ("slice-padded", "tiles") for pipe in ("0", "1")
       for fused in ("fused", "unfused")]
 
 

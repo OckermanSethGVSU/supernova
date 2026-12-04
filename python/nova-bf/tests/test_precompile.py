@@ -382,6 +382,62 @@ def test_two_pass_score_row_blocks_that_start_unaligned_are_planned(record):
                for arg_al in [key[1][0][1]])
 
 
+@pytest.mark.parametrize("n_full", [1, 7, 100, 2047, 9000])
+def test_unpadded_two_pass_heights_are_planned(record, monkeypatch, n_full):
+    """Unpadded pass two hands the packer a compact score matrix of exactly
+    the live rows; each member reads its row block of it. Every live count
+    and split the scan can produce (a block of one row, a row count of 1 or
+    not a multiple of 16, a block starting at any row) asks for a version in
+    the run's real plan (`compute._precompile_plan`, two cosine searches on
+    one query matrix), and pass one is planned at the full query height,
+    small ones included."""
+    monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+    monkeypatch.delenv("NOVA_BF_NO_PRUNE", raising=False)
+    monkeypatch.delenv("NOVA_BF_FUSE_AUTOTUNE", raising=False)
+    if not tp.enabled():
+        pytest.skip("two-pass is disabled in this environment")
+    k, d = 8, 64
+    Q, qn = torch.randn(n_full, d), torch.rand(n_full) + 1
+    plan = _plan_for([_spec(k=k), _spec(k=k)], [Q, Q], [qn, qn], monkeypatch)
+    assert plan.tp_groups == [{"metric": "cosine", "sip": True, "rows": n_full}]
+    assert not plan.tiles
+
+    rec = record(tk, "_cutfill")
+    for n in (33, 40):                       # rows of 16-byte multiples or not
+        for n_live in sorted({1, 2, 7, 15, 16, 17, n_full - 1, n_full} - {0}):
+            if n_live > n_full:
+                continue
+            compact = torch.randn(n_live, n)
+            cuts = sorted({0, n_live // 3, n_live})
+            for lo, hi in zip(cuts, cuts[1:]):
+                if hi <= lo:
+                    continue
+                dst = torch.arange(lo, hi)
+                tk.topk(compact[lo:hi], torch.arange(n, dtype=torch.int64), k,
+                        qn.index_select(0, dst),
+                        torch.zeros(n_full, dtype=torch.int64).index_select(0, dst),
+                        torch.arange(n, dtype=torch.int64))
+    assert rec.calls
+    assert recorded_keys(rec) <= planned_keys(plan, "topk")
+
+    # Pass one at the full height: the fused kernel where it launches,
+    # otherwise the unfused row max of the materialized Gram.
+    N = 40
+    Qh = torch.zeros(n_full, d, dtype=torch.float16)
+    Ch = torch.zeros(N, d, dtype=torch.float16)
+    cfg = tp.fuse_config(Qh, Ch)
+    if tp.fused_launches(n_full, N, d, cfg):
+        real = tp.gemm_rowmax_call(Qh, Ch, torch.ones(N),
+                                   torch.empty(-(-N // cfg[1]), n_full), cfg)
+        want, label = pc.WarmItem("", tp._gemm_rowmax, *real), "pass-one"
+    else:
+        real = tp.rowmax_scaled_call(torch.zeros(n_full, N, dtype=torch.float16),
+                                     torch.ones(N), torch.empty(n_full))
+        want, label = pc.WarmItem("", tp._rowmax_scaled, *real), "pass-one-unfused"
+    assert pc.item_key(want) in planned_keys(plan, label), (n_full, label)
+
+
 def test_pass_one_plans_the_unfused_row_max_only_where_the_fused_kernel_declines(monkeypatch):
     M, N, d = 9000, 40, 32
     planned = planned_keys(_dense_plan({N}, M, d=d, twopass=True), "pass-one-unfused")
@@ -455,11 +511,13 @@ def _spec(metric="cosine", vt="dense", k=8, filt=None):
 
 def test_plan_asks_the_scans_two_pass_gate(monkeypatch):
     """Two-pass is planned exactly when `_twopass_group_plan` (the scan's own
-    gate) admits a group: enough query rows, `two_pass: auto`, pruning on, no
-    TF32, and every score group eligible under a shared Gram."""
+    gate) admits a group: `two_pass: auto`, pruning on, no TF32, every score
+    group eligible under a shared Gram, and in `slice-padded` mode at least
+    `PADDED_MIN_QUERY_ROWS` query rows."""
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     monkeypatch.delenv("NOVA_BF_NO_PRUNE", raising=False)
-    n = tp.MIN_QUERY_ROWS
+    monkeypatch.delenv("NOVA_BF_TWOPASS_RESCORE", raising=False)
+    n = 64
     Q = torch.zeros(n, 4)
     qn = torch.ones(n)
     plan = _plan_for([_spec()], [Q], [qn], monkeypatch)
@@ -470,8 +528,18 @@ def test_plan_asks_the_scans_two_pass_gate(monkeypatch):
     assert sorted(plan.searches[0].pack, key=repr) == [(True, False, 0, True),
                                                        (True, True, 0, True)]
     assert not _plan_for([_spec()], [Q], [qn], monkeypatch, two_pass="off").tp_groups
-    small = torch.zeros(n - 1, 4)
-    assert not _plan_for([_spec()], [small], [torch.ones(n - 1)], monkeypatch).tp_groups
+    # Any query height in the unpadded modes, down to one row.
+    for mode in ("slice", "tiles"):
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
+        one = _plan_for([_spec()], [torch.zeros(1, 4)], [torch.ones(1)], monkeypatch)
+        assert one.tp_groups == [{"metric": "cosine", "sip": True, "rows": 1}], mode
+        assert one.tiles == (mode == "tiles")
+    # `slice-padded` scores a group below its query floor in one pass.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    assert not _plan_for([_spec()], [Q], [qn], monkeypatch).tp_groups
+    monkeypatch.setattr(tp, "PADDED_MIN_QUERY_ROWS", n)
+    assert _plan_for([_spec()], [Q], [qn], monkeypatch).tp_groups
+    monkeypatch.delenv("NOVA_BF_TWOPASS_RESCORE")
     monkeypatch.setenv("NOVA_BF_NO_PRUNE", "1")
     p = _plan_for([_spec()], [Q], [qn], monkeypatch)
     assert not p.tp_groups and not p.prune
@@ -486,7 +554,7 @@ def test_plan_asks_the_scans_two_pass_gate(monkeypatch):
 
 def test_plan_honours_tf32(monkeypatch):
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    n = tp.MIN_QUERY_ROWS
+    n = 64
     Q, qn = torch.zeros(n, 4), torch.ones(n)
     old = torch.backends.cuda.matmul.allow_tf32
     try:

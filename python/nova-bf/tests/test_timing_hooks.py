@@ -311,13 +311,13 @@ def test_two_pass_on_cpu(tmp_path, monkeypatch, reads):
     fixture scale on the CPU (none changes a result)."""
     from test_per_file_progress_line import _cfg
 
-    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 2)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 2)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     log, phase = reads
     cfg = _cfg(tmp_path, 5)
     off = _sha_outputs(run_compute(cfg))
