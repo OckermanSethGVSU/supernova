@@ -110,22 +110,21 @@ def test_clock_agrees_with_novabf_search_seconds(legs, name):
 @pytest.mark.slow
 def test_stock_nova_bf_settings_no_launcher_overrides(legs):
     """no launcher override is applied; the settings lines report nova-bf's own
-    defaults (ranged GET x 24, fetch pool 512, two-pass MIN_QUERY_ROWS 8192)."""
+    defaults (ranged GET x 24, fetch pool 512)."""
     lines = [ln for ln in legs["dense"]["log_on"].splitlines() if ln.startswith("novabf_launch:")]
-    assert [ln.split(" ")[1] for ln in lines] == ["stock", "two-pass", "warmup", "warmup", "TIMED_RUN_START"]
+    assert [ln.split(" ")[1] for ln in lines] == ["stock", "warmup", "warmup", "TIMED_RUN_START"]
     assert "x 24 per file (min file 256 MiB), fetch pool 512 (default)" in lines[0]
-    assert lines[1] == "novabf_launch: two-pass MIN_QUERY_ROWS = 8192 (stock)"
 
 
 @pytest.mark.slow
 def test_launcher_override_vars_are_ignored(tmp_path):
-    """The old NOVABF_RANGED_CONC / NOVABF_TWOPASS_MIN_ROWS change nothing; they are named."""
+    """The old NOVABF_RANGED_CONC changes nothing; it is named."""
     out = tmp_path / "out"
     p, rec = _leg(os.path.join(REF, "configs", "dense.yaml"), out, tmp_path / "c.json",
-                  NOVABF_RANGED_CONC="64", NOVABF_TWOPASS_MIN_ROWS="0")
+                  NOVABF_RANGED_CONC="64")
     assert p.returncode == 0, p.stderr[-2000:]
-    assert "x 24 per file" in p.stderr and "MIN_QUERY_ROWS = 8192 (stock)" in p.stderr
-    assert "NOVABF_RANGED_CONC=64 IGNORED" in p.stderr and "NOVABF_TWOPASS_MIN_ROWS=0 IGNORED" in p.stderr
+    assert "x 24 per file" in p.stderr
+    assert "NOVABF_RANGED_CONC=64 IGNORED" in p.stderr
 
 
 @pytest.mark.slow

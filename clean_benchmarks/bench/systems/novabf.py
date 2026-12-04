@@ -67,12 +67,12 @@ def clock_agreement(clock_seconds: float, novabf_timing: dict | None) -> dict:
 
 # Override variables that are never applied (nova-bf runs at its defaults); reported as
 # ignored if set.
-IGNORED_LAUNCHER_VARS = ("NOVABF_RANGED_CONC", "NOVABF_TWOPASS_MIN_ROWS")
+IGNORED_LAUNCHER_VARS = ("NOVABF_RANGED_CONC",)
 
 
 def report_stock_settings(err=None) -> None:
-    """Print (never change) nova-bf's stock I/O and two-pass settings, read from nova-bf
-    itself (imports nova_bf.io, then nova_bf.twopass)."""
+    """Print (never change) nova-bf's stock I/O settings, read from nova-bf itself
+    (imports nova_bf.io)."""
     err = err or sys.stderr
     import nova_bf.io as _io
 
@@ -80,10 +80,6 @@ def report_stock_settings(err=None) -> None:
     print(f"novabf_launch: stock nova-bf, no overrides: ranged GET {_io._RANGED_GET_BYTES >> 20} MiB x "
           f"{_io._RANGED_GET_CONCURRENCY} per file (min file {_io._RANGED_GET_MIN_BYTES >> 20} MiB), "
           f"fetch pool {pool}", file=err, flush=True)
-
-    import nova_bf.twopass as _tp
-
-    print(f"novabf_launch: two-pass MIN_QUERY_ROWS = {_tp.MIN_QUERY_ROWS} (stock)", file=err, flush=True)
     for var in IGNORED_LAUNCHER_VARS:
         if var in os.environ:
             print(f"novabf_launch: {var}={os.environ[var]} IGNORED (stock settings)",

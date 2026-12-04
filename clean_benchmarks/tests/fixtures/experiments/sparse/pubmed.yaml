@@ -29,7 +29,7 @@ search_name: sparse  # legs are sparse__<system>__r<N>
 systems:             # round-1 order: novabf, cuvs, spare, then the +proj lines
   novabf:
     system: novabf
-    # stock nova-bf: no NOVABF_RANGED_CONC / NOVABF_TWOPASS_MIN_ROWS override
+    # stock nova-bf: no NOVABF_RANGED_CONC override
     # (its own defaults)
     config: ../novabf/pubmed_mv_sparse_k1000.yaml
   # cuVS's stock sparse batch sizes until tuned (no cuvs_sparse_batches knob set).

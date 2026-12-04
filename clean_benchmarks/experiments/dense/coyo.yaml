@@ -33,7 +33,7 @@ search_name: coyo    # legs are coyo__<system>__r<N>
 systems:             # round-1 order
   novabf:
     system: novabf
-    # stock nova-bf: no NOVABF_RANGED_CONC / NOVABF_TWOPASS_MIN_ROWS override
+    # stock nova-bf: no NOVABF_RANGED_CONC override
     config: ../novabf/coyo_ve_k1000.yaml
   faiss: {system: faiss, preset: stock}     # stock faiss.knn_gpu
   cuvs: {system: cuvs, preset: stock}       # stock cuVS brute force, cuVS's own recipe
