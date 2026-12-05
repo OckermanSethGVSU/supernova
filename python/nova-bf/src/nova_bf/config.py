@@ -296,16 +296,14 @@ class ParamsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Concurrent corpus-file readers (one thread per in-flight file). IMPORTANT:
-    # pyarrow reads parquet with pre_buffer=True, which dispatches the actual S3
-    # byte-fetches to a SHARED global IO thread pool of size `io_thread_count`
-    # (default ~8). So raising io_workers past ~io_thread_count adds NO real S3
-    # concurrency — it only piles up read_table calls, inflates per-file latency,
-    # and holds more decoded arrays in RAM (each reader ≈ one file; io_workers ×
-    # file_size must fit host memory or the box OOMs. Keep it modest; the real S3
-    # concurrency knob is io_thread_count below. When `searches` mixes dense AND
-    # sparse specs, each in-flight file's reader decodes BOTH columns at once, so
-    # the per-file RAM budget above is (dense_bytes + sparse_bytes), not just one.
+    # Number of concurrent corpus-file readers. Actual S3 fetch concurrency
+    # is controlled by Arrow's shared IO pool (`io_thread_count`).
+    # Keep io_workers modest to limit memory usage, especially when reading
+    # both dense and sparse columns.
+    #
+    # Filtering runs on separate threads to overlap with downloads.
+    # Pending files are capped at 2 * io_workers, with uncompacted files
+    # further limited to 1.5 * io_workers to bound memory in filter-bound runs.
     io_workers: int = 16
     # pyarrow's global IO thread pool size = the TRUE S3 fetch concurrency (see
     # io_workers). 0 → leave pyarrow's default (~8). Raise it (e.g. 32) to test

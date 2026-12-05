@@ -969,3 +969,464 @@ def test_a_callers_planning_failure_is_recorded(monkeypatch):
                      plan_error="ValueError: bad")
     assert got["plan_error"] == "ValueError: bad" and got["planned"] == 0
     pc.reset()
+
+
+# ---------------------------------------------------------------------------
+# (f) per-query filter masks (NOVA_BF_PQ_MASK): a real filtered run's launches
+# ---------------------------------------------------------------------------
+
+class Running(Recorder):
+    """A recorder that also computes the launch's outputs with `reference`,
+    so a whole run can proceed on CPU while every launch is recorded."""
+
+    def __init__(self, kernel, reference):
+        super().__init__(kernel)
+        self.reference = reference
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.calls.append(pc.WarmItem("recorded", self, grid, args, kwargs))
+            self.reference(*args, **kwargs)
+        return launch
+
+
+def _cutfill_reference(inside):
+    """`_cutfill`'s outputs from the portable top-k (`pack_topk` with the
+    kernel declined), which gives the same answer."""
+    from nova_bf import pq_mask
+    from nova_bf.tiebreak import pack_topk
+
+    def run(S, NRM, CNRM, RANK, ORD, ENC, OUTK, OUTI, THR, LIVE, stride_s, n_cols, k, **kw):
+        assert not kw.get("HAS_LM")
+        inside[0] = True
+        try:
+            keys, vals, live = pack_topk(
+                S, ORD, k, scale=NRM if kw["HAS_NRM"] else None,
+                thr=THR if kw["HAS_THR"] else None,
+                encoded=ENC if kw["HAS_ENC"] else None,
+                cscale=CNRM if kw["HAS_CNRM"] else None,
+                bmask=pq_mask.CellBits(kw["BM"], n_cols) if kw.get("HAS_BM") else None)
+        finally:
+            inside[0] = False
+        OUTK.copy_(keys)
+        OUTI.copy_(vals.to(OUTI.dtype))
+        if kw["HAS_THR"]:
+            LIVE.copy_(live)
+    return run
+
+
+def _leaf_bits_reference(ARR, B0, B1, B2, B3, MEMB, ACC, OUT, n_q, n, w, memb_stride, **kw):
+    """`pq_mask._leaf_bits` in torch (see the kernel's comment)."""
+    from nova_bf import pq_mask
+
+    a = ARR[None, :]
+    if kw["KIND"] == 0:
+        t = torch.ones((n_q, n), dtype=torch.bool)
+        for has, b, cmp in ((kw["HAS0"], B0, torch.gt), (kw["HAS1"], B1, torch.ge),
+                            (kw["HAS2"], B2, torch.lt), (kw["HAS3"], B3, torch.le)):
+            if has:
+                t &= cmp(a, b[:, None])
+    elif kw["KIND"] == 1:
+        t = B0[:, None] == a
+    else:
+        valid = ARR >= 0
+        t = valid[None, :] & (MEMB[:, ARR.clamp(min=0)] != 0)
+    bits = pq_mask.pack_cols(t, n)
+    op = kw["OP"]
+    if op == 1:
+        bits = ACC & bits
+    elif op == 2:
+        bits = ACC | bits
+    elif op == 3:
+        bits = ACC & ~bits
+    OUT.copy_(bits)
+
+
+_PQ_ENV = ("NOVA_BF_PQ_MASK", "NOVA_BF_NO_TOPK_KERNEL", "NOVA_BF_NO_PRUNE",
+           "NOVA_BF_FUSE_CNORM", "NOVA_BF_NO_GPU_COMBO")
+
+
+def _pq_dataset(tmp_path, n_q, n=150, d=8, seed=3):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rng = np.random.default_rng(seed + n_q)
+    cdir = tmp_path / "corpus"
+    cdir.mkdir()
+    score = rng.random(n).round(2)
+    score[:40] = -1.0                       # whole slices excluded for the ranges
+    tenants = ["A", "B", "C", "D"]
+    pq.write_table(pa.table({
+        "id": [f"d{i:04d}" for i in range(n)],
+        "dense": pa.array(rng.standard_normal((n, d)).astype(np.float32).tolist(),
+                          pa.list_(pa.float32())),
+        "score": pa.array(score),
+        "tenant": [tenants[i % 4] for i in range(n)],
+        "day": pa.array(rng.integers(0, 30, n), pa.int64()),
+    }), cdir / "f.parquet")
+    lo = rng.random(n_q).round(2)
+    third = max(1, n_q // 3)
+    pq.write_table(pa.table({
+        "qid": [f"q{i}" for i in range(n_q)],
+        "dense": pa.array(rng.standard_normal((n_q, d)).astype(np.float32).tolist(),
+                          pa.list_(pa.float32())),
+        "lo": pa.array(lo), "hi": pa.array((lo + 0.5).round(2)),
+        "qt": [tenants[i % 4] for i in range(n_q)],
+        "qts": pa.array([[tenants[i % 4], tenants[(i + 1) % 4]] for i in range(n_q)],
+                        pa.list_(pa.string())),
+        "qday": pa.array(rng.integers(0, 30, n_q), pa.int64()),
+        # a contiguous block starting mid-file, and a scattered subset
+        "grp": ["a" if i < third else "b" if i < 2 * third else "c" for i in range(n_q)],
+        "par": ["odd" if i % 2 else "even" for i in range(n_q)],
+        # a block starting two rows after grp "b" does
+        "g2": ["z" if i >= third + 2 else "y" for i in range(n_q)],
+    }), tmp_path / "q.parquet")
+    return str(cdir), str(tmp_path / "q.parquet")
+
+
+def _pq_searches(n_q, metric=None):
+    from nova_bf.config import Filter, FilterCondition, RangeFromQuery, RowSelector, SearchSpec
+
+    rng_ = Filter(must=[FilterCondition(field="score",
+                                        range_from_query=RangeFromQuery(gte="lo", lt="hi"))])
+    any_ = Filter(must=[FilterCondition(field="tenant", match_from_query="qts")],
+                  must_not=[FilterCondition(field="day",
+                                            range_from_query=RangeFromQuery(gt="qday"))])
+    mix = Filter(must=[FilterCondition(field="score", range_from_query=RangeFromQuery(gte="lo")),
+                       FilterCondition(field="score", range_from_query=RangeFromQuery(lte="hi"))],
+                 should=[FilterCondition(field="tenant", match_from_query="qt"),
+                         FilterCondition(field="tenant", match_from_query="qts")],
+                 must_not=[FilterCondition(field="tenant", match="D")])
+    one = Filter(must=[FilterCondition(field="tenant", match_from_query="qt")])
+    sub = n_q >= 7
+    out = [
+        SearchSpec(name="r_dot", vector_type="dense", metric="dot", k=5, filter=rng_),
+        SearchSpec(name="r_cos_b", vector_type="dense", metric="cosine", k=4, filter=rng_,
+                   **({"rows": RowSelector(column="grp", isin=["b"])} if sub else {})),
+        SearchSpec(name="any_dot", vector_type="dense", metric="dot", k=3, filter=any_,
+                   **({"rows": RowSelector(column="par", isin=["odd"])} if sub else {})),
+        SearchSpec(name="mix_cos", vector_type="dense", metric="cosine", k=3, filter=mix),
+        SearchSpec(name="one_dot", vector_type="dense", metric="dot", k=6, filter=one,
+                   **({"rows": RowSelector(column="grp", isin=["b", "c"])} if sub else {})),
+        SearchSpec(name="all", vector_type="dense", metric="dot", k=4),
+    ]
+    if metric is not None:
+        out = [s.model_copy(update={"metric": metric}) for s in out]
+    return out
+
+
+def _pq_run(tmp_path, monkeypatch, mode, cdir, qpath, searches, batch, *, recording,
+            fallback=False):
+    """One `run_compute`; with `recording`, the top-k and condition kernels
+    are recorders that also compute their outputs, both are allowed on CPU,
+    and the setup phase's plan is captured instead of compiled. Returns
+    (outputs, cutfill recorder, leaf recorder, plan). With `fallback`, every
+    slice of a `packed` run takes `nosync`, as after the mask-reading top-k
+    failed (`pq_mask.effective`)."""
+    import pyarrow.parquet as pq
+
+    from nova_bf import compute as C
+    from nova_bf import pq_mask
+    from nova_bf.config import (BruteForceConfig, CorpusConfig, OutputConfig,
+                                ParamsConfig, QueriesConfig)
+
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", mode)
+    rec_tk = rec_leaf = None
+    got_plan = []
+    with monkeypatch.context() as mp:
+        if recording:
+            inside = [False]
+            real_avail = tk._available
+
+            def avail(scores, ordinal, k, scale=None, thr=None, enc=None, cscale=None):
+                if inside[0]:
+                    return False
+                # `_available` without its CUDA requirement
+                n_q, n_cols = scores.shape
+                return bool(scores.dtype is torch.float32 and scores.is_contiguous()
+                            and ordinal.dtype is torch.int64 and ordinal.numel() == n_cols
+                            and n_q > 0 and 0 < k <= n_cols <= tk.MAX_BLOCK
+                            and (thr is None or thr.is_contiguous())
+                            and (scale is None or scale.is_contiguous())
+                            and (cscale is None or cscale.is_contiguous())
+                            and (enc is None or tk._enc_ok(enc, n_cols, scores.device)))
+
+            assert real_avail is not None
+            rec_tk = Running(tk._cutfill, _cutfill_reference(inside))
+            rec_leaf = Running(pq_mask._leaf_bits, _leaf_bits_reference)
+            mp.setattr(tk, "_available", avail)
+            mp.setattr(tk, "_cutfill", rec_tk)
+            mp.setattr(tk, "_BM_UNAVAILABLE", None)
+            mp.setattr(pq_mask, "_leaf_bits", rec_leaf)
+            mp.setattr(pq_mask, "_kernel_ok", lambda t: pq_mask._leaf_bits is not None)
+            mp.setattr(C, "_setup_phase_runs", lambda device: True)
+
+            def prepare(cfg, device, plan=None, plan_error=None):
+                assert plan_error is None, plan_error
+                got_plan.append(plan)
+                return {}
+            mp.setattr(pc, "prepare", prepare)
+        if fallback:
+            real_eff = pq_mask.effective
+            mp.setattr(pq_mask, "effective",
+                       lambda m: real_eff("nosync" if m == "packed" else m))
+        cfg = BruteForceConfig(
+            corpus=CorpusConfig(path=cdir, id_column="id", dense_column="dense"),
+            queries=QueriesConfig(path=qpath, id_column="qid", dense_column="dense"),
+            output=OutputConfig(path=str(tmp_path / f"out_{mode}_{recording}")),
+            searches=searches,
+            params=ParamsConfig(dense_batch_size=batch, io_workers=1,
+                                threshold_exchange=False))
+        out = {k: pq.read_table(p) for k, p in C.run_compute(cfg).items()}
+    return out, rec_tk, rec_leaf, (got_plan[0] if got_plan else None)
+
+
+def _assert_pq_run_planned(rec_tk, rec_leaf, plan, mode):
+    # only the two kernel lists in question (the fold's list is large)
+    planned_tk = keys(pc._topk_items(plan))
+    planned_leaf = keys(pc._leaf_items(plan))
+    missing = recorded_keys(rec_tk) - planned_tk
+    assert not missing, (mode, sorted(missing, key=repr)[:3])
+    bm = [c for c in rec_tk.calls if c.kwargs.get("HAS_BM")]
+    if mode == "packed":
+        assert bm and rec_leaf.calls, (len(bm), len(rec_leaf.calls))
+        missing = recorded_keys(rec_leaf) - planned_leaf
+        assert not missing, sorted(missing, key=repr)[:3]
+    else:
+        # only the packed path launches the mask-reading top-k and the
+        # condition kernel, and only it plans them
+        assert not bm and not rec_leaf.calls
+        assert not planned_leaf
+        assert not any(dict(k[2]).get("HAS_BM") for k in planned_tk)
+
+
+def _assert_same_outputs(got, want, what):
+    assert set(got) == set(want), what
+    for name in want:
+        for col in want[name].schema.names:
+            assert got[name][col].equals(want[name][col]), (what, name, col)
+
+
+# 125: a tail-free full slice whose bit rows are 16 bytes (ceil(125 / 8)) where
+# a floor would give 15, so the planned bits stride must use the ceiling.
+@pytest.mark.parametrize("batch", [16, 40, 125])
+@pytest.mark.parametrize("n_q", [1, 7, 16, 17, 100])
+def test_per_query_mask_launches_are_planned(tmp_path, monkeypatch, n_q, batch):
+    """A filtered per-query run on CPU with the Triton launches recorded:
+    under every mask path, each top-k and condition-kernel version the scan
+    asks for is in the setup phase's plan (`_precompile_plan` with the scan's
+    own state). Query counts around the int classes (1, 16) and the block
+    sizes, `rows` subsets that are a block starting mid-file (a view of the
+    filter bits) or scattered (a copy), shared filters, every condition kind
+    and combining op, full and tail slices, dot and cosine."""
+    for k in _PQ_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+    cdir, qpath = _pq_dataset(tmp_path, n_q)
+    searches = _pq_searches(n_q)
+    want = _pq_run(tmp_path, monkeypatch, "nosync", cdir, qpath, searches, batch,
+                   recording=False)[0]
+    for mode in ("nosync", "packed"):
+        got, rec_tk, rec_leaf, plan = _pq_run(tmp_path, monkeypatch, mode, cdir, qpath,
+                                              searches, batch, recording=True)
+        assert plan is not None and rec_tk.calls
+        _assert_pq_run_planned(rec_tk, rec_leaf, plan, mode)
+        # the recorders' stand-in outputs are the real answer
+        _assert_same_outputs(got, want, (mode, n_q, batch))
+    if n_q >= 7:
+        # a row block of the filter bits starting at a row that is not a
+        # multiple of 16 bytes really was read unaligned
+        assert any(c.kwargs["BM"].data_ptr() % 16 for c in rec_tk.calls
+                   if c.kwargs.get("HAS_BM"))
+
+
+@pytest.mark.parametrize("n_q", [17, 100])
+@pytest.mark.parametrize("metric", ["dot", "cosine"])
+def test_per_query_mask_launches_are_planned_with_twopass(tmp_path, monkeypatch, n_q,
+                                                          metric):
+    """The same on two-pass slices, where the bits follow the two-pass row
+    compaction (`index_select`) and several members read row blocks of one
+    compact score matrix."""
+    for k in _PQ_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(tp, "PAD_QUANTUM", 8)
+    monkeypatch.setattr(tp, "PAD_FLOOR", 8)
+    monkeypatch.setattr(tp, "PAD_SMALL", ())
+    monkeypatch.setattr(tp, "PADDED_MIN_QUERY_ROWS", 1)
+    monkeypatch.setattr(tp, "CPU_TILE", 16)
+    monkeypatch.setattr(tp, "TILE_CROSSOVER", 1.0)
+    monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+    cdir, qpath = _pq_dataset(tmp_path, n_q, d=64)
+    # no `rows` subsets: a scattered subset keeps its group off the two-pass on CPU
+    searches = [s.model_copy(update={"rows": None}) for s in _pq_searches(n_q, metric)]
+    tp.reset()
+    want = _pq_run(tmp_path, monkeypatch, "nosync", cdir, qpath, searches, 40,
+                   recording=False)[0]
+    for mode in ("nosync", "packed"):
+        tp.reset()
+        got, rec_tk, rec_leaf, plan = _pq_run(tmp_path, monkeypatch, mode, cdir, qpath,
+                                              searches, 40, recording=True)
+        assert tp._STATS["slices_twopass"] > 0 and plan.tp_groups
+        _assert_pq_run_planned(rec_tk, rec_leaf, plan, mode)
+        _assert_same_outputs(got, want, (mode, metric, n_q))
+
+
+def test_per_query_mask_plan_without_scan_state_covers_every_case(monkeypatch):
+    """`nova-bf precompile CONFIG` has no loaded filter state: it plans both
+    match kinds and every membership-stride class, and any starting row of
+    the filter bits for a search with a `rows` subset."""
+    from nova_bf.compute import _precompile_plan
+    from nova_bf.config import Filter, FilterCondition, RangeFromQuery
+
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
+    f = Filter(must=[FilterCondition(field="t", match_from_query="q")],
+               must_not=[FilterCondition(field="s", range_from_query=RangeFromQuery(gt="lo"))])
+    specs = [_spec("dot", filt=f), _spec("dot", filt=f)]
+    Q = torch.zeros(40, 8)
+    plan = _precompile_plan(specs, [Q, Q], [None, list(range(5, 40))], 40, {"dense": 64},
+                            cfg=_cfg(), device=CPU, mv_docs_per_slice=None,
+                            spec_q_norms=[None, None], spec_qsel=[None, None],
+                            spec_cos_scale=[None, None], spec_thr=None)
+    leaves = {(e["kind"], tuple(sorted(e["ops"]))): e for e in plan.leaf_bits}
+    assert set(leaves) == {("scalar", ("and", "set")), ("any", ("and", "set")),
+                           ("range", ("andnot", "set"))}
+    assert leaves[("any", ("and", "set"))]["memb_strides"] == (1, 16, 17)
+    assert all(e["n_q"] == 40 for e in plan.leaf_bits)
+    assert {p[4] for p in plan.searches[0].bm_pack} == {0}
+    assert {p[4] for p in plan.searches[1].bm_pack} == {None}
+    # an unknown start plans both alignments of the bits
+    bits_al = {dict(k[2])["BM"][1] for k in keys(pc._topk_items(plan))
+               if dict(k[2]).get("HAS_BM")}
+    assert bits_al == {"D", ""}
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "nosync")
+    p = _precompile_plan(specs, [Q, Q], [None, list(range(5, 40))], 40, {"dense": 64},
+                         cfg=_cfg(), device=CPU, mv_docs_per_slice=None,
+                         spec_q_norms=[None, None], spec_qsel=[None, None],
+                         spec_cos_scale=[None, None], spec_thr=None)
+    assert not p.leaf_bits and not any(s.bm_pack for s in p.searches)
+
+
+@pytest.mark.parametrize("batch", [15, 17, 40])
+@pytest.mark.parametrize("n_q", [9, 17])
+def test_packed_falling_back_to_nosync_is_planned(tmp_path, monkeypatch, n_q, batch):
+    """A `packed` run whose mask-reading top-k has been switched off takes
+    `nosync` (masked copies, row offset 0) for the rest of the run; those
+    versions are planned too, so the fallback compiles nothing in the scan."""
+    for k in _PQ_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+    cdir, qpath = _pq_dataset(tmp_path, n_q)
+    searches = _pq_searches(n_q)
+    want = _pq_run(tmp_path, monkeypatch, "nosync", cdir, qpath, searches, batch,
+                   recording=False)[0]
+    got, rec_tk, rec_leaf, plan = _pq_run(tmp_path, monkeypatch, "packed", cdir, qpath,
+                                          searches, batch, recording=True, fallback=True)
+    assert not any(c.kwargs.get("HAS_BM") for c in rec_tk.calls) and not rec_leaf.calls
+    missing = recorded_keys(rec_tk) - keys(pc._topk_items(plan))
+    assert not missing, sorted(missing, key=repr)[:3]
+    _assert_same_outputs(got, want, ("fallback", n_q, batch))
+
+
+@pytest.mark.parametrize("metric", ["dot", "cosine"])
+def test_two_pass_members_with_mid_file_rows_read_gathered_bits(tmp_path, monkeypatch,
+                                                                metric):
+    """Two members of a two-pass group start their `rows` block mid-file, so
+    on one-pass slices their filter bits are a view at an unaligned row; on
+    two-pass slices the bits are an `index_select` copy, which starts
+    aligned, and that version is planned for them as well. A whole-file
+    member keeps the filter full height; its k is a multiple of 16, a
+    different int class, so its own row-0 versions cannot stand in for the
+    subset members'."""
+    from nova_bf.config import RowSelector
+
+    for k in _PQ_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(tp, "PAD_QUANTUM", 8)
+    monkeypatch.setattr(tp, "PAD_FLOOR", 8)
+    monkeypatch.setattr(tp, "PAD_SMALL", ())
+    monkeypatch.setattr(tp, "PADDED_MIN_QUERY_ROWS", 1)
+    monkeypatch.setattr(tp, "CPU_TILE", 16)
+    monkeypatch.setattr(tp, "TILE_CROSSOVER", 1.0)
+    monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+    n_q = 100
+    cdir, qpath = _pq_dataset(tmp_path, n_q, d=64)
+    r = {s.name: s for s in _pq_searches(n_q)}["r_dot"].model_copy(update={"metric": metric})
+    f = r.filter
+    searches = [
+        r.model_copy(update={"name": "whole", "k": 16}),
+        r.model_copy(update={"name": "blk_b", "k": 5,
+                             "rows": RowSelector(column="grp", isin=["b", "c"])}),
+        r.model_copy(update={"name": "blk_z", "k": 3,
+                             "rows": RowSelector(column="g2", isin=["z"])}),
+    ]
+    assert all(s.filter == f for s in searches)
+    tp.reset()
+    want = _pq_run(tmp_path, monkeypatch, "nosync", cdir, qpath, searches, 40,
+                   recording=False)[0]
+    tp.reset()
+    got, rec_tk, rec_leaf, plan = _pq_run(tmp_path, monkeypatch, "packed", cdir, qpath,
+                                          searches, 40, recording=True)
+    assert tp._STATS["slices_twopass"] > 0 and plan.tp_groups
+    assert any(c.kwargs.get("HAS_BM") and c.args[12] == 5
+               and c.kwargs["BM"].data_ptr() % 16 == 0 for c in rec_tk.calls)
+    # the subset members' one-pass bit rows start mid-file (33 and 35)
+    for m, r0 in ((1, 33), (2, 35)):
+        assert r0 in {p[4] for p in plan.searches[m].bm_pack}
+    _assert_pq_run_planned(rec_tk, rec_leaf, plan, "packed")
+    _assert_same_outputs(got, want, ("twopass rows", metric))
+
+
+def test_plan_from_config_uses_the_files_query_count(tmp_path, monkeypatch):
+    """`nova-bf precompile CONFIG`: a search without `rows`, and its filter,
+    span every query of the file even when the last vector type loaded is
+    restricted to another search's subset. The packed path's condition
+    kernel is in the full plan (`plan_items`)."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from nova_bf.config import (BruteForceConfig, CorpusConfig, Filter, FilterCondition,
+                                OutputConfig, ParamsConfig, QueriesConfig, RangeFromQuery,
+                                RowSelector, SearchSpec)
+
+    for k in _PQ_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
+    rng = np.random.default_rng(0)
+    n = 40
+    qpath = tmp_path / "q.parquet"
+    pq.write_table(pa.table({
+        "qid": [f"q{i}" for i in range(n)],
+        "dense": pa.array(rng.standard_normal((n, 8)).astype(np.float32).tolist(),
+                          pa.list_(pa.float32())),
+        "sparse_embedding": pa.array(
+            [{"indices": [i % 7, 9], "values": [1.0, 0.5]} for i in range(n)],
+            type=pa.struct([pa.field("indices", pa.list_(pa.uint32())),
+                            pa.field("values", pa.list_(pa.float32()))])),
+        "lo": pa.array(rng.random(n)),
+        "grp": ["x" if i < 16 else "y" for i in range(n)],
+    }), qpath)
+    (tmp_path / "c").mkdir()
+    f = Filter(must=[FilterCondition(field="score",
+                                     range_from_query=RangeFromQuery(gte="lo"))])
+    cfg = BruteForceConfig(
+        corpus=CorpusConfig(path=str(tmp_path / "c"), dense_column="dense"),
+        queries=QueriesConfig(path=str(qpath), id_column="qid", dense_column="dense"),
+        output=OutputConfig(path=str(tmp_path / "o")),
+        searches=[
+            SearchSpec(name="d", vector_type="dense", metric="dot", k=4, filter=f),
+            SearchSpec(name="s", vector_type="sparse", metric="dot", k=4,
+                       rows=RowSelector(column="grp", isin=["x"])),
+        ],
+        params=ParamsConfig(dense_batch_size=64, sparse_batch_size=64))
+    plan = pc.plan_from_config(cfg, CPU)
+    assert [s.n_q for s in plan.searches] == [40, 16]
+    assert [e["n_q"] for e in plan.leaf_bits] == [40]
+    assert any(it.label == "pq-leaf-bits" for it in pc.plan_items(plan))

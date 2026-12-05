@@ -165,8 +165,22 @@ F_GPU = Filter(must=[FilterCondition(field="tenant", match_from_query="tenant"),
 F_STATIC = Filter(must=[FilterCondition(field="tenant", match="A")])
 
 
+def _keep_numpy(cm):
+    """A selected mask as a bool KEEP array, whichever path built it
+    (`NOVA_BF_PQ_MASK`: exclusion mask or packed bits)."""
+    if cm is None:
+        return None
+    if isinstance(cm, compute.pq_mask.CellBits):
+        return cm.unpack().cpu().numpy().copy()
+    assert isinstance(cm, compute._Excluded), type(cm)
+    return (~cm.mask).cpu().numpy().copy()
+
+
+@pytest.mark.parametrize("pq_mode", ["nosync", "packed"])
 @pytest.mark.parametrize("with_baseline", [False, True])
-def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch, with_baseline):
+def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch,
+                                                         with_baseline, pq_mode):
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", pq_mode)
     cdir, qpath = _dataset(tmp_path)
     # Each per-query filter is SHARED: the text filter by two specs over
     # different `rows:` (so its mask spans both), the GPU filter by a `rows:`
@@ -207,7 +221,7 @@ def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch, 
             cm = got[2]
             seen.append((m, cols, isinstance(tr, slice), got[0] is None,
                          None if sel_cols is None else sel_cols.cpu().numpy().copy(),
-                         None if cm is None else cm.cpu().numpy().copy()))
+                         _keep_numpy(cm)))
             return got
 
     monkeypatch.setattr(compute, "_SliceFilters", Rec)

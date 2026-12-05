@@ -26,6 +26,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Callable, NamedTuple
 
 logger = logging.getLogger(__name__)
@@ -245,6 +246,9 @@ class SearchFacts:
     # columns): 0 for a block that starts aligned, a row number, or None for
     # a block that can start at any row.
     pack: list = field(default_factory=lambda: [(False, False, 0, True)])
+    # Packed-mask top-K entries, extending `pack` with the starting mask row:
+    # 0 for a copy, a row index for a view, or None for any row.
+    bm_pack: list = field(default_factory=list)
 
 
 @dataclass
@@ -272,6 +276,11 @@ class RunPlan:
     block_skip: bool = False                         # the sparse group skips blocks
     block_skip_sub: int = 64
     block_skip_elide: bool = True
+    # Per-query conditions built by the packed mask kernel, each specifying
+    # vector type (`vt`), query count (`n_q`), condition type (`kind`),
+    # range bounds (`has`), combining operations (`ops`), and MatchAny
+    # membership strides (`memb_strides`).
+    leaf_bits: list = field(default_factory=list)
 
 
 def _width_candidates(widths, batch: int | None, lo: int = 1, hi: int | None = None) -> list[int]:
@@ -330,11 +339,12 @@ def _topk_items(plan: RunPlan) -> list[WarmItem]:
                                       lo=s.k + 1, hi=tk.MAX_BLOCK)
         # The scan prunes every slice unless NOVA_BF_NO_PRUNE turns pruning off.
         pruned = plan.prune
-        lm_opts = [False]
-        if vt == "sparse" and plan.block_skip and plan.block_skip_elide and pruned:
-            lm_opts.append(True)
+        lm_on = vt == "sparse" and plan.block_skip and plan.block_skip_elide and pruned
+        # (pack entry, whether it reads packed filter bits, the first bit row)
+        variants = ([(tuple(p), False, 0) for p in s.pack]
+                    + [(tuple(p[:4]), True, p[4]) for p in s.bm_pack])
         for n in cands:
-            for has_nrm, has_cn, lo, scale_al in s.pack:
+            for (has_nrm, has_cn, lo, scale_al), has_bm, bm_row in variants:
                 # A score block starting at row lo begins at byte lo * n * 4:
                 # 16-byte aligned when lo * n is a multiple of 4. A block that
                 # can start at any row (None) adds the unaligned version only
@@ -346,18 +356,24 @@ def _topk_items(plan: RunPlan) -> list[WarmItem]:
                     aligned = False
                 else:
                     aligned = (lo * n) % 4 == 0
-                for lm in lm_opts:
-                    if lm and (has_nrm or has_cn or lo != 0):
-                        continue
-                    lmask = None
-                    if lm:
+                # The masks this variant launches with, as (lmask, bmask): the
+                # packed filter bits, or none and, where the scan can pass it,
+                # the sparse block-skip mask (never with a divide or a row
+                # block). The two are never combined.
+                masks = []
+                if has_bm:
+                    w = -(-n // 8)
+                    masks += [(None, SimpleNamespace(
+                        bits=SpecTensor(torch.uint8, (n_q, w), aligned=al), n_cols=n))
+                        for al in _bm_alignments(bm_row, w)]
+                else:
+                    masks.append((None, None))
+                    if lm_on and not (has_nrm or has_cn or lo != 0):
                         sub = plan.block_skip_sub
-                        n_sub = -(-n // sub)
-                        from types import SimpleNamespace
-                        lmask = SimpleNamespace(
-                            sub=sub,
-                            klive=SpecTensor(torch.int8, (n_q, n_sub)),
-                            rowany=SpecTensor(torch.int8, (n_q,)))
+                        masks.append((SimpleNamespace(
+                            sub=sub, klive=SpecTensor(torch.int8, (n_q, -(-n // sub))),
+                            rowany=SpecTensor(torch.int8, (n_q,))), None))
+                for lmask, bmask in masks:
                     grid, args, kw = tk.cutfill_call(
                         SpecTensor(torch.float32, (n_q, n), aligned=aligned),
                         SpecTensor(torch.int64, (n,)), s.k,
@@ -370,8 +386,62 @@ def _topk_items(plan: RunPlan) -> list[WarmItem]:
                         enc=SpecTensor(torch.int64, (n,)),
                         thr=SpecTensor(torch.int64, (n_q,)) if pruned else None,
                         live=SpecTensor(torch.uint8, (n_q,)) if pruned else None,
-                        use_sel=pruned and use_sel_on, lmask=lmask)
+                        use_sel=pruned and use_sel_on, lmask=lmask, bmask=bmask)
                     items.append(WarmItem("topk", tk._cutfill, grid, args, kw))
+    return items
+
+
+def _bm_alignments(row, width: int) -> list[bool]:
+    """Whether packed filter bits read from `row` on (each `width` bytes
+    long) start 16-byte aligned; both for an unknown row (None) where rows
+    can start unaligned."""
+    if row is None:
+        return [True] if width % 16 == 0 else [True, False]
+    return [(int(row) * width) % 16 == 0]
+
+
+def _leaf_items(plan: RunPlan) -> list[WarmItem]:
+    """Packed per-query condition kernel for each slice width.
+
+    All input tensors start aligned. Kernel variants depend on query count,
+    slice width in columns and bytes, and MatchAny membership stride.
+    """
+    from nova_bf import pq_mask as pm
+    if pm._leaf_bits is None or not plan.leaf_bits:
+        return []
+    torch = _torch()
+    items = []
+    for leaf in plan.leaf_bits:
+        vt, n_q, kind = leaf["vt"], max(1, int(leaf["n_q"])), leaf["kind"]
+        if vt == "multivector":
+            per = plan.mv.get("docs_per_slice")
+            cands = _width_candidates(None, per, hi=_open_cap(per))
+        else:
+            batch = plan.batch.get(vt)
+            cands = _width_candidates(plan.widths.get(vt), batch, hi=_open_cap(batch))
+        # Only the integer classes of the width in columns and in bytes reach
+        # the compiled version, so one width per pair of classes is enough.
+        reps = {}
+        for n in cands:
+            reps.setdefault((int_class(n), int_class(-(-n // 8))), n)
+        f64, i64, u8 = torch.float64, torch.int64, torch.uint8
+        for n in reps.values():
+            w = -(-n // 8)
+            arr = SpecTensor(f64 if kind == "range" else i64, (n,))
+            out = SpecTensor(u8, (n_q, w))
+            for ms in (leaf.get("memb_strides") or (1,)) if kind == "any" else (0,):
+                if kind == "range":
+                    q = {name: SpecTensor(f64, (n_q,))
+                         for name, h in zip(("gt", "gte", "lt", "lte"), leaf["has"]) if h}
+                elif kind == "scalar":
+                    q = SpecTensor(i64, (n_q,))
+                else:
+                    q = SpecTensor(u8, (n_q, max(1, int(ms))))
+                for op in sorted(leaf["ops"]):
+                    acc = SpecTensor(u8, (n_q, w)) if op != "set" else None
+                    grid, args, kw = pm.leaf_bits_call(kind, arr, q, out, n_q, n, w,
+                                                       acc, op)
+                    items.append(WarmItem("pq-leaf-bits", pm._leaf_bits, grid, args, kw))
     return items
 
 
@@ -593,7 +663,7 @@ def _mv_items(plan: RunPlan) -> list[WarmItem]:
 
 
 ITEM_SOURCES: list[Callable[[RunPlan], list[WarmItem]]] = [
-    _topk_items, _fold_items, _twopass_items, _sparse_items, _mv_items,
+    _topk_items, _fold_items, _twopass_items, _sparse_items, _mv_items, _leaf_items,
 ]
 
 
@@ -887,25 +957,32 @@ def plan_from_config(cfg, device) -> RunPlan:
     subset_cols = sorted({s.rows.column for s in specs if s.rows is not None})
     spec_rows: list = [None] * len(specs)
     vt_rows: dict = {}
+    # `n_q` is the queries file's row count, as in the scan: a search without
+    # a `rows` subset, and a filter one shares, span every row, whatever
+    # subset another vector type's matrix is restricted to.
+    n_q = None
     if subset_cols:
         pre = C._load_query_columns(qstore, cfg.queries, subset_cols)
-        spec_rows, vt_rows = C._resolve_spec_rows(specs, pre, len(next(iter(pre.values()))))
+        n_q = len(next(iter(pre.values())))
+        spec_rows, vt_rows = C._resolve_spec_rows(specs, pre, n_q)
     vts = list(dict.fromkeys(s.vector_type for s in specs))
-    q_by_vt, n_q = {}, 0
+    q_by_vt, loaded = {}, 0
     for vt in vts:
         if vt == "sparse":
             Q_np = C.load_queries_sparse(qstore, cfg.queries, rows=vt_rows.get(vt))[0]
             q_by_vt[vt] = torch.zeros(Q_np.shape, dtype=torch.from_numpy(
                 np.zeros(0, dtype=Q_np.dtype)).dtype, device="meta")
-            n_q = Q_np.shape[0]
+            loaded = Q_np.shape[0]
         elif vt == "multivector":
             flat, offs = C.load_queries_multivector(qstore, cfg.queries)[:2]
             q_by_vt[vt] = type("MVQ", (), {"flat": torch.zeros((0, flat.shape[1]))})()
-            n_q = len(offs) - 1
+            loaded = len(offs) - 1
         else:
             Q_np = C.load_queries(qstore, cfg.queries, rows=vt_rows.get(vt))[0]
             q_by_vt[vt] = torch.zeros(Q_np.shape, dtype=torch.float32, device="meta")
-            n_q = Q_np.shape[0]
+            loaded = Q_np.shape[0]
+    if n_q is None:
+        n_q = int(loaded)                # no subsets: every matrix is full height
     spec_Q = [q_by_vt[s.vector_type] for s in specs]
     norms = {vt: torch.ones(max(1, int(getattr(q_by_vt[vt], "shape", (1,))[0])))
              for vt in vts if vt != "multivector"}

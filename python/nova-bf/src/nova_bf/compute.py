@@ -47,7 +47,7 @@ from nova_bf import manifest as run_manifest
 from nova_bf import mv_fp16
 from nova_bf import profiling
 from nova_bf import thresholds as _thresholds
-from nova_bf import topk_triton
+from nova_bf import pq_mask, topk_triton
 from nova_bf import twopass
 from nova_bf.config import BruteForceConfig, Filter, FilterCondition, SearchSpec
 from nova_bf.filters import (
@@ -3087,6 +3087,30 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
 
     Returns (n_queries, n_rows) boolean tensor, or None if no rows match.
     """
+    got = _combo_packed_device(cm, true_rows, device)
+    if got is None:
+        return None
+    R, combo_of_query, bit_offset, n = got
+    return _expand_unpack(R, combo_of_query, bit_offset, n)
+
+
+def _combo_bits_device(cm: "TextPart", true_rows, device):
+    """`_combo_mask_device` as packed bits (`pq_mask.CellBits`), or None if no
+    rows match. The shared combinations are aligned to bit 0 first (one small
+    shift over the distinct combinations), then gathered per query."""
+    got = _combo_packed_device(cm, true_rows, device)
+    if got is None:
+        return None
+    R, combo_of_query, bit_offset, n = got
+    R0 = pq_mask.shift_to_zero(R, bit_offset, n)
+    return pq_mask.CellBits(R0.index_select(0, combo_of_query), n)
+
+
+def _combo_packed_device(cm: "TextPart", true_rows, device):
+    """The shared part of `_combo_mask_device`: `(R, combo_of_query,
+    bit_offset, n)`, where row `combo_of_query[q]` of the packed `R` holds
+    query q's bits `bit_offset .. bit_offset + n`, or None if no rows match
+    (decided from host-side data, without a device sync)."""
     import torch
 
     n_p, nb = cm.parts.shape
@@ -3119,7 +3143,7 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
                                     device=part.device)
                 R[:, lo - b0:hi - b0] = cm.combine_torch(part)
         filters_mod._count("device_builds")
-        return _expand_unpack(R, cm.device_index(R.device)[3], r0 & 7, n)
+        return R, cm.device_index(R.device)[3], r0 & 7, n
     sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
     if not (host_union[true_rows >> 3] & sel).any():
         return None
@@ -3146,7 +3170,7 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
     R = cm.combine_torch(P)
     filters_mod._count("device_builds")
     del P
-    return _expand_unpack(R, cm.device_index(R.device)[3], 0, n)
+    return R, cm.device_index(R.device)[3], 0, n
 
 
 # Byte budget of one row chunk of the compacted gather (n_parts x rows bytes).
@@ -5219,6 +5243,7 @@ def _process_batch_group(
     mv_prune=None,
     spec_thr_ext: list | None = None,
     slice_filters=None,
+    pq_mode: str | None = None,
 ) -> float:
     """Process one vector-type batch, sharing work across search members.
 
@@ -5228,10 +5253,14 @@ def _process_batch_group(
     Member row/column selection comes from one of two sources:
     `slice_filters(rows, true_rows, n_cols)` builds a `_SliceFilters` per slice
     before scoring (the filtered path, `_process_shared_batch`), whose `select`
-    is used; otherwise the plain `select(m, rows, true_rows, cache)` callable.
+    is used; otherwise the plain `select(m, rows, true_rows, cache)` callable,
+    which returns no per-query cell masks. `pq_mode` is the run's per-query
+    mask path (`pq_mask.mode`), required with `slice_filters`.
     """
     if (select is None) == (slice_filters is None):
         raise ValueError("pass exactly one of `select` and `slice_filters`")
+    if slice_filters is not None and pq_mode not in pq_mask.MODES:
+        raise ValueError(f"`slice_filters` needs a per-query mask path, got {pq_mode!r}")
     import torch
 
     n_rows = batch.n_rows
@@ -5276,6 +5305,14 @@ def _process_batch_group(
         (specs[m].metric, spec_cos_scale[m] is not None)
         for m in member_idxs if _is_per_query(specs[m].filter)
     }
+    # Determine whether corpus norms are guaranteed finite without checking them.
+    # FP16 inputs are checked at read time and their squared sums cannot overflow
+    # in FP32. This allows the filled path to fuse the norm divide while preserving
+    # masked scores as -inf. The packed path masks after division and needs no
+    # check. The plain select path always checks each slice.
+    cn_batch_finite = (
+        pq_mode is not None and isinstance(batch, DenseCorpusBatch)
+        and batch.arr.dtype == np.float16)
 
     # Buffer slice top-Ks so they can be merged in larger batches.
     pending: dict[int, list[tuple]] = {m: [] for m in member_idxs}
@@ -5408,6 +5445,10 @@ def _process_batch_group(
         # inform them; it builds masks only on request.
         sf = (None if slice_filters is None
               else slice_filters(rows, true_rows, sl.n_rows))
+        # Mask path for this slice, matching `slice_filters`.
+        # Packed permanently falls back to nosync if masked top-K fails.
+        # None if no per-query masks are used.
+        pq_slice = pq_mask.effective(pq_mode) if sf is not None else None
 
         if skip_readers and isinstance(sl, SparseBatchSlice):
             # Skip against the EFFECTIVE thresholds `_thr(m)`: the own state's
@@ -5470,10 +5511,26 @@ def _process_batch_group(
         # Whether every corpus norm of this slice is finite; read once, and
         # only when a masked group would otherwise take the fused cnorm path.
         cn_finite: list = [None]
+        # Per filter mask object: whether any query has an allowed cell.
+        has_cell: dict = {}
+
+        def _has_cell(cm) -> bool:
+            """Whether any cell of this filter mask is allowed; false for a
+            member folded as all `-inf` (see `_process_shared_batch`). Reads
+            a device value, so it is asked only on probe slices."""
+            got = has_cell.get(id(cm))
+            if got is None or got[0] is not cm:
+                if isinstance(cm, pq_mask.CellBits):
+                    v = bool(cm.unpack().any())
+                else:
+                    v = not bool(cm.mask.all())
+                got = has_cell[id(cm)] = (cm, v)
+            return got[1]
 
         def _cn_finite() -> bool:
             if cn_finite[0] is None:
-                cn_finite[0] = bool(torch.isfinite(sl.col_norms()).all())
+                cn_finite[0] = (cn_batch_finite
+                                or bool(torch.isfinite(sl.col_norms()).all()))
             return cn_finite[0]
 
         for m in member_idxs:
@@ -5505,7 +5562,9 @@ def _process_batch_group(
                 # masked cells: divide BEFORE masking when a norm is
                 # non-finite, so an excluded cell stays -inf (not NaN). The
                 # unfused path gives the same bits for every finite column.
-                and (score_key not in masked_score_keys or _cn_finite())
+                # The packed path needs no check, see `cn_batch_finite`.
+                and (score_key not in masked_score_keys or pq_slice == "packed"
+                     or _cn_finite())
             )
             scores = None
             if plan is None:
@@ -5609,14 +5668,42 @@ def _process_batch_group(
             sel_encoded = encoded_rows if sel_cols is None else encoded_rows[sel_cols]
             sel_ordinals = (ordinals if sel_cols is None
                             else _subset_for(subset_cache, ordinals, sel_cols))
-            if cell_mask is not None:
+            bits = None
+            if isinstance(cell_mask, pq_mask.CellBits):
+                # Packed path: the top-K reads the bits, no masked copy.
+                bits = cell_mask
                 if qsel is not None:
-                    # Convert from the filter's query space to this member's rows.
-                    cell_mask = cell_mask[spec_qrows[m]]
+                    bits = bits.rows(spec_qrows[m])
                 if dst is not None:
-                    # Follow two-pass query-row compaction.
-                    cell_mask = cell_mask.index_select(0, dst)
-                sel_scores = sel_scores.masked_fill(~cell_mask, float("-inf"))
+                    bits = bits.index_select(dst)
+                if not sel_scores.is_contiguous():
+                    # The top-K kernel reads contiguous rows; the other paths
+                    # got that from the masked copy.
+                    sel_scores = sel_scores.contiguous()
+            elif isinstance(cell_mask, _Excluded):
+                excl = cell_mask.mask
+                if qsel is not None:
+                    excl = excl[spec_qrows[m]]
+                if dst is not None:
+                    excl = excl.index_select(0, dst)
+                # Fill in place only when no other reader can see this
+                # matrix: a gather made for this member, or one-pass dense
+                # scores not cached for a sibling, not a shared Gram, and not
+                # read again by the two-pass probe below.
+                private = plan is None and (
+                    sel_cols is not None
+                    or (qsel is not None and not isinstance(qsel, slice))
+                    or (isinstance(sl, DenseBatchSlice)
+                        and not getattr(sl, "share_gram", False)
+                        and score_share_count[score_key] == 1
+                        and not (probe and score_key in tp_groups)))
+                if private:
+                    sel_scores.masked_fill_(excl, float("-inf"))
+                else:
+                    sel_scores = sel_scores.masked_fill(excl, float("-inf"))
+            elif cell_mask is not None:
+                raise TypeError(
+                    f"unexpected per-query cell mask {type(cell_mask).__name__}")
 
             # Append to the pending buffer; merge only once
             # >= k columns accumulate.
@@ -5631,11 +5718,15 @@ def _process_batch_group(
                     thr=thr_m if prune else None,
                     encoded=sel_encoded, rank=sel_rank,
                     **({"cscale": cscale} if cscale is not None else {}),
-                    **({"lmask": lmask} if lmask is not None else {}))
+                    **({"lmask": lmask} if lmask is not None else {}),
+                    **({"bmask": bits} if bits is not None else {}))
             else:
                 part_key = (pack(sel_scores, sel_ordinals, cos_scale, cscale)
                             if cscale is not None
                             else pack(sel_scores, sel_ordinals, cos_scale))
+                if bits is not None:
+                    part_key = pq_mask.mask_keys(part_key, bits.unpack(), sel_ordinals,
+                                                 cos_scale)
                 part_enc = sel_encoded
                 # Narrow slices apply the same prune rule after packing.
                 if prune:
@@ -5647,7 +5738,12 @@ def _process_batch_group(
                     part_key, part_enc, live, dst, full_height)
             if live is not None:
                 _live_stats_add(m, live, live.shape[0])
-                if probe and score_key in tp_groups and score_key not in tp_plan:
+                # A member whose every cell is excluded is folded (as -inf)
+                # but left out of the probe, as if the slice were skipped:
+                # its rows would otherwise feed the two-pass hint, which
+                # decides which slices two-pass and so the output bits.
+                if (probe and score_key in tp_groups and score_key not in tp_plan
+                        and (cell_mask is None or _has_cell(cell_mask))):
                     if twopass.tiles_mode():
                         # Tiles mode hints a TILE-pair fraction, so the probe
                         # measures one, from this member's unfiltered scores.
@@ -6073,6 +6169,35 @@ def _encode_against_vocab(vocab: np.ndarray, vals: np.ndarray, lut=None) -> np.n
     return codes
 
 
+def _encode_strings_arrow(vocab: np.ndarray, col) -> np.ndarray | None:
+    """Encode string columns against a vocabulary using Arrow.
+
+    Returns int64 vocabulary indices (-1 for null or unknown values), or
+    None if the inputs require the NumPy fallback. Arrow avoids Python
+    object conversion and GIL contention between scan threads.
+
+    Supports string and large_string columns with a unique string vocabulary.
+    Matches strings exactly, including trailing NUL characters.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if vocab is None:
+        return None
+    if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+        return None
+    if vocab.dtype.kind == "O":
+        if not all(type(v) is str for v in vocab):
+            return None
+    elif vocab.dtype.kind != "U" and len(vocab):
+        return None
+    if len(vocab) == 0:
+        return np.full(len(col), -1, dtype=np.int64)
+    value_set = pa.array(vocab.tolist(), type=col.type)
+    pos = pc.fill_null(pc.index_in(col, value_set=value_set), -1)
+    return np.asarray(pos.to_numpy(), dtype=np.int64)
+
+
 def _safe_extreme(vals: np.ndarray, kind: str) -> float | None:
     """`min`/`max` of `vals`, excluding null entries — `None` if every entry
     is null (nothing to extremize). Used by `_row_union_from_gpu_leaves` so
@@ -6249,6 +6374,10 @@ def _corpus_leaf_array(
         return _condition_mask(cond, table)
     # Decode dictionary columns before checking for nulls, which must never match.
     col = filters_mod._decode_dictionary(table[cond.field])
+    if cond.match_from_query is not None:
+        codes = _encode_strings_arrow(vocab_for_cond, col)
+        if codes is not None:
+            return codes
     nulls = col.is_null().to_numpy(zero_copy_only=False) if col.null_count else None
     vals = filters_mod.corpus_values(col)     # exact ints even with nulls
     if cond.match_from_query is not None:
@@ -6349,7 +6478,11 @@ def _plan_mask_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, de
     """Build the per-query filter mask for this slice on the GPU.
 
     Combine text bitmaps, static row masks, and structured predicates
-    according to the filter's Boolean logic. Return None if no rows match.
+    according to the filter's Boolean logic. Return None if the text part has
+    no match on this slice (known on the host). Whether any cell of the
+    result matches is not checked, as that would read a device value on the
+    host: an all-False mask is folded instead, which cannot change a result
+    (see `_process_shared_batch`).
     """
     import torch
 
@@ -6392,7 +6525,114 @@ def _plan_mask_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, de
         and_(~_gpu_cond_mask(cond, leaf_gpu, rows, query_gpu))
     if m is None or m.dim() != 2:
         raise RuntimeError("a per-query filter plan produced no per-query mask")
-    return m if bool(m.any()) else None
+    return m
+
+
+def _gpu_cond_bits(cond: FilterCondition, leaf_gpu: dict, rows, query_gpu: dict,
+                   acc=None, op: str = "set"):
+    """Combine packed condition masks into `acc` using `op`.
+
+    Static masks are broadcast across queries. Per-query masks use the
+    condition kernel when supported, otherwise `_gpu_cond_mask` followed by packing.
+    """
+    arr = leaf_gpu[cond][rows]
+    n = int(arr.shape[0])
+    if cond.match_from_query is None and cond.range_from_query is None:
+        return pq_mask.combine(acc, pq_mask.pack_cols(arr.view(1, -1), n), op)
+    if cond.match_from_query is not None:
+        kind, qstate = query_gpu[cond]
+        kind = "scalar" if kind == "scalar" else "any"
+        n_q = int(qstate.shape[0])
+    else:
+        kind, qstate = "range", query_gpu[cond]
+        n_q = int(next(iter(qstate.values())).shape[0])
+    got = pq_mask.condition_bits(kind, arr, qstate, n_q, acc, op)
+    if got is not None:
+        return got
+    leaf = pq_mask.pack_cols(_gpu_cond_mask(cond, leaf_gpu, rows, query_gpu), n)
+    return pq_mask.combine(acc, leaf, op)
+
+
+def _gpu_evaluate_bits(f: Filter, leaf_gpu: dict, rows, query_gpu: dict, n_q: int):
+    """`_gpu_evaluate` as packed bits (`pq_mask.CellBits`), same logic."""
+    import torch
+
+    n = rows.numel()
+    acc = None
+    for cond in _static_first(f.must):
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "and")
+    if f.should:
+        any_ = None
+        for cond in _static_first(f.should):
+            any_ = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, any_, "or")
+        acc = pq_mask.combine(acc, any_, "and")
+    for cond in _static_first(f.must_not):
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "andnot")
+    if acc is None:
+        acc = torch.full((1, pq_mask.n_bytes(n)), 0xFF, dtype=torch.uint8,
+                         device=rows.device)
+    if acc.shape[0] != n_q:
+        acc = acc.expand(n_q, -1)
+    return pq_mask.CellBits(acc.contiguous(), n)
+
+
+def _plan_bits_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, device):
+    """`_plan_mask_device` as packed bits (`pq_mask.CellBits`):
+    the same combination, done on bytes. None only where that function
+    returns None without a device sync (no text match on this slice, from
+    host-side data)."""
+    n = rows.numel()
+    acc = None
+    per_query = False
+    if plan.text is not None:
+        tb = _combo_bits_device(plan.text, true_rows, device)
+        if tb is None:
+            return None
+        if not (plan.struct_must or plan.struct_not or plan.should_applies):
+            return tb
+        acc, per_query = tb.bits, True
+
+    keep_t, or_t = _plan_static_device(plan, device)
+    if keep_t is not None:
+        acc = pq_mask.combine(acc, pq_mask.pack_cols(keep_t[rows].view(1, -1), n), "and")
+    for cond in plan.struct_must:
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "and")
+        per_query = True
+    if plan.should_applies:
+        any_ = None
+        if plan.should_text is not None:
+            sb = _combo_bits_device(plan.should_text, true_rows, device)
+            if sb is not None:
+                any_ = sb.bits
+                per_query = True
+        if or_t is not None:
+            any_ = pq_mask.combine(any_, pq_mask.pack_cols(or_t[rows].view(1, -1), n), "or")
+        for cond in plan.struct_should:
+            any_ = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, any_, "or")
+        if any_ is None:
+            # Unreachable, as in `_plan_mask_device`.
+            raise RuntimeError(
+                "per-query filter plan has should_applies but no should member")
+        per_query |= bool(plan.struct_should)
+        acc = pq_mask.combine(acc, any_, "and")
+    for cond in plan.struct_not:
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "andnot")
+        per_query = True
+    if acc is None or not per_query:
+        raise RuntimeError("a per-query filter plan produced no per-query mask")
+    if acc.shape[0] != plan.n_queries:
+        acc = acc.expand(plan.n_queries, -1)
+    return pq_mask.CellBits(acc.contiguous(), n)
+
+
+class _Excluded:
+    """A per-query filter's EXCLUSION mask (True = excluded cell), as the
+    `nosync` path caches it: inverted once per filter and slice."""
+
+    __slots__ = ("mask",)
+
+    def __init__(self, mask):
+        self.mask = mask
 
 
 def _plan_static_device(plan, device):
@@ -6420,7 +6660,10 @@ class _SliceFilters:
 
     Coordinates: cell_mask(f) is (filter_n_q[f], n_cols), indexed by filter
     query rows and slice columns (including union-compacted batches); the
-    caller maps a member's own query rows into it.
+    caller maps a member's own query rows into it. Its form depends on the
+    mask path (`NOVA_BF_PQ_MASK`, see `_process_shared_batch`): an
+    `_Excluded` exclusion mask (`nosync`) or packed bits, `pq_mask.CellBits`
+    (`packed`).
 
     A filter's mask is released after the last member using it calls select().
     """
@@ -6452,8 +6695,9 @@ class _SliceFilters:
     # -- masks ---------------------------------------------------------------
 
     def cell_mask(self, f):
-        """`(filter_n_q[f], n_cols)` bool mask for per-query filter `f`, or
-        `None` when no query has an allowed cell in this slice."""
+        """`(filter_n_q[f], n_cols)` mask for per-query filter `f`, or `None`
+        when it is known without a device read that no query has an allowed
+        cell in this slice."""
         got = self._masks.get(f, _UNCACHED)
         if got is _UNCACHED:
             got = self._build_mask(f, self._rows, self._true_rows)
@@ -6534,10 +6778,65 @@ def _process_shared_batch(
     """
     import torch
 
+   # Per-query mask paths (`NOVA_BF_PQ_MASK`):
+    #   nosync - boolean masks, inverted once per filter.
+    #   packed - packed bits read directly by the top-K kernel.
+    # Both avoid GPU-to-host synchronization to detect empty masks, while
+    # retaining skips that can be determined on the host.
+    #
+    # Processing fully excluded slices is safe because their -inf scores
+    # cannot displace valid results. This may trigger earlier threshold
+    # updates and change pruning behavior, but not the final results.
+    # Fully excluded members are omitted from the two-pass probe to avoid
+    # changing rescoring decisions. Diagnostic counters still include them.
+    pq = pq_mask.mode(device)
+    cur = [pq]      # this slice's path, set in `slice_filters`
+
     def build_mask(f, rows, true_rows):
         """This slice's `(filter_n_q[f], n_cols)` mask for per-query filter `f`,
-        or `None` when no query has an allowed cell here."""
-        # legacy routing (switch off) keeps no entry for GPU-eligible filters
+        or `None` when a host-side check shows no allowed cell here."""
+        if cur[0] == "packed":
+            return _build_mask_bits(f, rows, true_rows)
+        got = _build_mask_bool(f, rows, true_rows)
+        # Every builder returns a fresh tensor (or a view of one), so it is
+        # inverted in place.
+        return None if got is None else _Excluded(got.logical_not_())
+
+    def _build_mask_bits(f, rows, true_rows):
+        pm = keeps.get(f)
+        if isinstance(pm, FilterPlan):
+            if pm.n_queries != filter_n_q[f]:
+                raise RuntimeError(
+                    f"per-query filter mask is {pm.n_queries} queries "
+                    f"tall, expected {filter_n_q[f]}"
+                )
+            return _plan_bits_device(pm, rows, true_rows, leaf_gpu,
+                                     query_gpu_by_filter.get(f, {}), device)
+        if filter_is_gpu_eligible[f]:
+            return _gpu_evaluate_bits(f, leaf_gpu, rows, query_gpu_by_filter[f],
+                                      filter_n_q[f])
+        pm = keeps[f]
+        if pm.n_queries != filter_n_q[f]:
+            raise RuntimeError(
+                f"per-query filter mask is {pm.n_queries} queries "
+                f"tall, expected {filter_n_q[f]}"
+            )
+        if isinstance(true_rows, slice):
+            r0, r1 = true_rows.start, true_rows.stop
+            if not _packed_slice_any(pm.packed, r0, r1 - r0):
+                return None
+            sub = np.ascontiguousarray(pm.packed[:, r0 >> 3 : (r1 + 7) >> 3])
+            p = torch.from_numpy(sub).to(device, non_blocking=True)
+            return pq_mask.CellBits(pq_mask.shift_to_zero(p, r0 & 7, r1 - r0), r1 - r0)
+        bits = _gather_row_bits(pm, true_rows)
+        if bits is None:
+            return None
+        packed = np.packbits(bits != 0, axis=1)
+        return pq_mask.CellBits(
+            torch.from_numpy(packed).to(device, non_blocking=True), len(true_rows))
+
+    def _build_mask_bool(f, rows, true_rows):
+        # NOVA_BF_NO_GPU_COMBO routing keeps no entry for GPU-eligible filters
         pm = keeps.get(f)
         if isinstance(pm, FilterPlan):
             if pm.n_queries != filter_n_q[f]:
@@ -6548,13 +6847,12 @@ def _process_shared_batch(
             return _plan_mask_device(pm, rows, true_rows, leaf_gpu,
                                      query_gpu_by_filter.get(f, {}), device)
         if filter_is_gpu_eligible[f]:
-            cell_mask = _gpu_evaluate(
+            return _gpu_evaluate(
                 f, leaf_gpu, rows,
                 # this filter's own query rows, so the mask is filter_n_q[f]
                 # tall (see `_narrow_gpu_leaf_state`)
                 query_gpu_by_filter[f], device,
             )
-            return cell_mask if cell_mask.any() else None
         # CPU per-query mask. Preserve row packing for contiguous slices; compacted
         # batches gather the selected row bits before transfer.
         pm = keeps[f]
@@ -6570,11 +6868,18 @@ def _process_shared_batch(
                 return None
             sub = pm.packed[:, r0 >> 3 : (r1 + 7) >> 3]
             return _unpack_row_axis_device(sub, r1 - r0, device, bit_offset=r0 & 7)
-        sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
-        bits = pm.packed[:, true_rows >> 3] & sel
-        if not bits.any():
+        bits = _gather_row_bits(pm, true_rows)
+        if bits is None:
             return None
         return torch.from_numpy(np.ascontiguousarray(bits)).to(device, non_blocking=True) != 0
+
+    def _gather_row_bits(pm, true_rows):
+        """A host-side per-query mask's bits at scattered rows `true_rows`,
+        one uint8 per cell (nonzero = allowed), or None when no cell is
+        allowed."""
+        sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
+        bits = pm.packed[:, true_rows >> 3] & sel
+        return bits if bits.any() else None
 
     def uniform_idx(f, true_rows):
         local_np = np.nonzero(keeps[f][true_rows])[0]
@@ -6584,6 +6889,7 @@ def _process_shared_batch(
         return bool(filter_is_gpu_eligible[f] or filter_is_per_query[f])
 
     def slice_filters(rows, true_rows, n_cols):
+        cur[0] = pq_mask.effective(pq)
         return _SliceFilters(
             specs, member_idxs, rows, true_rows, n_cols, device,
             build_mask=build_mask, uniform_idx=uniform_idx,
@@ -6603,6 +6909,7 @@ def _process_shared_batch(
         spec_qsel=spec_qsel, spec_qrows=spec_qrows,
         spec_cos_scale=spec_cos_scale,
         spec_thr_ext=spec_thr_ext,
+        pq_mode=pq,
     )
 
 
@@ -7064,9 +7371,16 @@ def _qsel_start(q) -> int:
     return 0
 
 
+def _setup_phase_runs(device) -> bool:
+    """Whether a run on `device` has the precompile setup phase: Triton
+    kernels compile only for CUDA."""
+    return str(getattr(device, "type", device)).startswith("cuda")
+
+
 def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
                      cfg, device, mv_docs_per_slice, spec_q_norms, spec_qsel,
-                     spec_cos_scale, spec_thr):
+                     spec_cos_scale, spec_thr, spec_qrows=None, filter_n_q=None,
+                     gpu_query_by_filter=None):
     """What the setup phase (`nova_bf.precompile`) needs to know before the
     scan: the searches, their query shapes and dtypes, each vector type's
     slice size, and the scan's own gates, asked through the same functions
@@ -7074,7 +7388,13 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
     shared-Gram rule), block skipping (`_sparse_skip_refusal`), pruning
     (NOVA_BF_NO_PRUNE) and the packer's divides. Slice widths are left open
     (every width up to the slice size): they depend on each file's row count
-    and, with a filter, on how many rows survive it."""
+    and, with a filter, on how many rows survive it.
+
+    Per-query filters add the versions of their mask path
+    (`pq_mask.mode`, see `_pq_mask_plan`); `spec_qrows`, `filter_n_q` and
+    `gpu_query_by_filter` are the scan's own filter row maps, heights and
+    per-query leaf state, or None where the caller has none (`nova-bf
+    precompile` without a scan), which plans every case they would decide."""
     import torch
 
     from nova_bf import precompile as pc
@@ -7093,6 +7413,7 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
         plan.batch[vt] = batch
         plan.widths[vt] = None
     vts = list(dict.fromkeys(s.vector_type for s in specs))
+    tp_members: set = set()        # searches whose slices can score in two passes
     for vt in vts:
         members = [i for i, s in enumerate(specs) if s.vector_type == vt]
         groups = _score_groups(members, specs, spec_cos_scale)
@@ -7129,6 +7450,7 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
                         pack.add((sip, False, 0, True))
                         if len(mems) > 1:
                             pack.add((sip, False, None, True))
+                        tp_members.add(m)
                     facts[m].pack = sorted(pack, key=repr)
             plan.tp_groups = [{"metric": key[0], "sip": key[1],
                                "rows": int(g["Q"].shape[0])} for key, g in tp.items()]
@@ -7156,7 +7478,82 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
     plan.tiles = bool(plan.tp_groups) and twopass.tiles_mode()
     plan.block_skip_sub = sbs._SUB
     plan.block_skip_elide = sbs.elides()
+    _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
+                  filter_n_q, gpu_query_by_filter, tp_members)
     return plan
+
+
+def _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
+                  filter_n_q, gpu_query_by_filter, tp_members) -> None:
+    """Add kernel versions required by the per-query mask path to `plan`.
+
+    Both paths require aligned top-K kernels for masked score copies,
+    including when `packed` falls back to `nosync`. The packed path also
+    requires kernels for reading packed masks and building per-query
+    condition masks with the applicable combining operations.
+    """
+    pq = pq_mask.mode(device)
+    for m, s in enumerate(specs):
+        if not _is_per_query(s.filter):
+            continue
+        f = plan.searches[m]
+        f.pack = sorted(set(f.pack) | {(p[0], p[1], 0, p[3]) for p in f.pack
+                                       if p[2] != 0}, key=repr)
+        if pq != "packed":
+            continue
+        # The first row of the filter's bits this member reads: its block of
+        # the filter's rows when it has a selector (a view), else row 0 (the
+        # whole mask, or a gathered copy).
+        q = spec_qrows[m] if spec_qrows is not None else None
+        if spec_qrows is None and spec_rows[m] is not None:
+            r0 = None                               # not known without the scan
+        elif spec_qsel[m] is not None and isinstance(q, slice):
+            r0 = int(q.start or 0)
+        else:
+            r0 = 0
+        rows = {r0} | ({0} if m in tp_members else set())
+        f.bm_pack = sorted({(*p, r) for p in f.pack for r in rows}, key=repr)
+    if pq != "packed":
+        return
+    use_combo = filters_mod.combo_enabled()
+    if filter_n_q is None:
+        filter_n_q = {f: (n_q if r is None else len(r)) for f, r in _union_rows_by_key(
+            [s.filter for s in specs], spec_rows, n_q).items()}
+    leaves: dict = {}
+    for f in dict.fromkeys(s.filter for s in specs):
+        if not _is_per_query(f) or not (_gpu_eligible(f) or (use_combo and _is_mixed(f))):
+            continue
+        state = (gpu_query_by_filter or {}).get(f)
+        fvts = sorted({s.vector_type for s in specs if s.filter == f})
+        for group, op in ((f.must, "and"), (f.should, "or"), (f.must_not, "andnot")):
+            for cond in group:
+                if cond.match_from_query is None and cond.range_from_query is None:
+                    continue
+                if cond.range_from_query is not None:
+                    r = cond.range_from_query
+                    kinds = [("range", tuple(getattr(r, b) is not None
+                                             for b in ("gt", "gte", "lt", "lte")), ())]
+                elif state is not None and cond in state:
+                    kind, qstate = state[cond]
+                    if kind == "scalar":
+                        kinds = [("scalar", (False,) * 4, ())]
+                    elif int(qstate.shape[1]) == 0:
+                        kinds = []                  # no query has a value: no launch
+                    else:
+                        kinds = [("any", (False,) * 4, (int(qstate.stride(0)),))]
+                else:
+                    # Scalar or list query values, and the membership width,
+                    # are known only from the loaded queries: plan each class.
+                    kinds = [("scalar", (False,) * 4, ()), ("any", (False,) * 4, (1, 16, 17))]
+                for vt in fvts:
+                    for kind, has, strides in kinds:
+                        e = leaves.setdefault((vt, filter_n_q[f], kind, has), {
+                            "vt": vt, "n_q": int(filter_n_q[f]), "kind": kind, "has": has,
+                            "ops": set(), "memb_strides": set()})
+                        e["ops"] |= {"set", op}
+                        e["memb_strides"] |= set(strides)
+    plan.leaf_bits = [{**e, "memb_strides": tuple(sorted(e["memb_strides"]))}
+                      for e in leaves.values()]
 
 
 def run_compute(
@@ -7218,6 +7615,9 @@ def run_compute(
     from nova_bf import topk_triton as _tt
     _mt.reset_usage()
     _tt.reset_usage()
+    # Check NOVA_BF_PQ_MASK before any setup, and start its usage record.
+    pq_mask.configured()
+    pq_mask.reset_usage()
     from nova_bf import sparse_posting_triton as _sp
     _sp.reset()
     from nova_bf import precompile as _precompile
@@ -8121,7 +8521,7 @@ def run_compute(
     for vt, idxs in vt_spec_idxs.items():
         # Front B: a per-query filter no longer forces the whole file — see
         # keeps[f]'s row-level union for a per-query filter (built in the
-        # reader thread below) and _row_union_from_gpu_leaves's docstring.
+        # scan's build stage below) and _row_union_from_gpu_leaves's docstring.
         has_baseline[vt] = any(_is_unfiltered(specs[i].filter) for i in idxs)
         # Every search of this vector_type shares one batch grid regardless of
         # which branch below applies, so k_floor spans ALL of them, not just a
@@ -8411,13 +8811,15 @@ def run_compute(
     # before the scan (and its clock) starts; timed apart from the scan as
     # `setup_s` (see `nova_bf.precompile`).
     setup_t0 = time.perf_counter()
-    if str(getattr(device, "type", device)).startswith("cuda"):
+    if _setup_phase_runs(device):
         try:
             pc_plan = _precompile_plan(specs, spec_Q, spec_rows, n_q, vt_batch_size,
                                        cfg=cfg, device=device,
                                        mv_docs_per_slice=mv_docs_per_slice,
                                        spec_q_norms=spec_q_norms, spec_qsel=spec_qsel,
-                                       spec_cos_scale=spec_cos_scale, spec_thr=spec_thr)
+                                       spec_cos_scale=spec_cos_scale, spec_thr=spec_thr,
+                                       spec_qrows=spec_qrows, filter_n_q=filter_n_q,
+                                       gpu_query_by_filter=gpu_query_by_filter)
             pc_error = None
         except Exception as exc:  # noqa: BLE001 - the scan compiles as it would without it
             logger.warning("precompile: could not plan the run (%s: %s); kernels "
@@ -8452,10 +8854,214 @@ def run_compute(
 
         # `pending` is unbounded, so the queue size alone cannot bound memory while
         #  waiting for an earlier file. Hold a permit from read start through consume
-        #  to cap the entire in-flight pipeline at `2 * io_workers` files.
+        #  to cap the entire in-flight pipeline at `2 * io_workers` files, including
+        #  files waiting for or in the filter-build stage.
         window = Semaphore(io_workers * 2)
 
+        # Separate reading and filtering so downloads continue during filter
+        # evaluation and compaction. Without filters, the reader builds inline.
+        # `build_q` is unbounded because the window already limits pending files.
+        build_q: Queue | None = (
+            Queue() if any(f is not None for f in distinct_filters) else None)
+        # Readers acquire a permit before downloading and release it after compaction.
+        # Allow io_workers plus 50% extra permits to keep downloads running while
+        # bounding the memory held by uncompacted files. Build threads never wait
+        # for permits.
+        uncompacted: Semaphore | None = (
+            Semaphore(io_workers + (io_workers + 1) // 2)
+            if build_q is not None else None)
+
+        def _release_once(sem: Semaphore):
+            done = [False]
+
+            def release() -> None:
+                if not done[0]:
+                    done[0] = True
+                    sem.release()
+            return release
+
+        def _build_file(state: list, release_uncompacted=None) -> None:
+            # The filter-build stage for one read file: filters, leaf arrays,
+            # batches and compaction, then the hand-off to the consumer. `state`
+            # is emptied first so this frame holds the only references and can
+            # drop the table before compaction.
+            gidx, f, table, arrs, ids, n_rows_file, rsec = state
+            state.clear()
+            t1 = time.perf_counter()
+            # Evaluate each distinct filter once per file. With the lazy combine on,
+            # every per-query filter comes back as a `FilterPlan` for the GPU; legacy
+            # routing gives `PackedRowMask`s, and GPU-eligible filters there keep only
+            # a row-union mask here when compaction needs one.
+            n_rows = n_rows_file
+            if n_rows > MAX_ROWS_PER_FILE:
+                raise ValueError(
+                    f"{f.key} has {n_rows} rows, exceeding MAX_ROWS_PER_FILE="
+                    f"{MAX_ROWS_PER_FILE}; encoded row ids (gidx * MAX_ROWS_PER_FILE "
+                    f"+ row) would collide with the next file's rows"
+                )
+            keeps: dict[Filter | None, np.ndarray | None] = {}
+            leaf_arrays: dict[FilterCondition, np.ndarray] = {}
+
+            # CPU-fallback filters can run concurrently. Use a private outer pool so tasks
+            # waiting on the shared scan pool cannot deadlock that same pool.
+            # With the lazy combine on, EVERY filter goes through `evaluate`
+            # (per-query ones come back as a `FilterPlan` / `TextPart`
+            # for the GPU); off, GPU-eligible filters keep `_gpu_evaluate`.
+            cpu_fallback_filters = [
+                f for f in distinct_filters
+                if f is not None and (use_combo or not filter_is_gpu_eligible[f])
+            ]
+            # one mask per static condition per file, shared by all filters
+            static_cache: dict = {}
+            if len(cpu_fallback_filters) > 1:
+                with ThreadPoolExecutor(max_workers=len(cpu_fallback_filters)) as pool:
+                    masks = list(pool.map(
+                        lambda f: evaluate(f, table, filter_query_vals[f],
+                                           filter_pool, filter_text_prep.get(f),
+                                           combo=use_combo, static_cache=static_cache,
+                                           parts_budget=cfg.params.combo_parts_max_bytes),
+                        cpu_fallback_filters,
+                    ))
+            else:
+                masks = [evaluate(f, table, filter_query_vals[f], filter_pool,
+                                  filter_text_prep.get(f), combo=use_combo,
+                                  static_cache=static_cache,
+                                  parts_budget=cfg.params.combo_parts_max_bytes)
+                         for f in cpu_fallback_filters]
+            for f, mask in zip(cpu_fallback_filters, masks):
+                # Warm each plan's text-part row union here, on the build thread:
+                # the GPU thread then skips empty slices on the host
+                # without a sync.
+                if isinstance(mask, FilterPlan):
+                    for part in mask.masks():
+                        part.union_packed()
+                keeps[f] = mask
+
+            # GPU-eligible filters share/deduplicate corpus leaf arrays.
+            for f in distinct_filters:
+                if f is None:
+                    keeps[f] = None
+                elif isinstance(keeps.get(f), FilterPlan):
+                    # its per-query structured conditions run on the GPU
+                    plan = keeps[f]
+                    for cond in f.all_conditions():
+                        if _is_pq_struct(cond) and cond not in leaf_arrays:
+                            leaf_arrays[cond] = _corpus_leaf_array(
+                                cond, table, gpu_vocabs.get(cond),
+                                gpu_vocab_luts.get(cond),
+                            )
+                    if f in filters_needing_row_union:
+                        # superset of what the structured must side admits
+                        # (static rows are already in the plan)
+                        plan.struct_union = _row_union_from_gpu_leaves(
+                            f, leaf_arrays, query_filter_vals, n_rows, include_static=False)
+                elif filter_is_gpu_eligible[f]:
+                    for cond in f.all_conditions():
+                        if cond not in leaf_arrays:
+                            leaf_arrays[cond] = _corpus_leaf_array(
+                                cond, table, gpu_vocabs.get(cond),
+                                gpu_vocab_luts.get(cond),
+                            )
+                    if f in filters_needing_row_union:
+                        union = _row_union_from_gpu_leaves(f, leaf_arrays, query_filter_vals, n_rows)
+                        keeps[f] = union if union is not None else np.ones(n_rows, dtype=bool)
+
+            # Drop raw table references before compaction/next-file blocking.
+            table = masks = mask = None
+
+            # Build per-vector-type batches and compact filtered-only types in the build
+            # stage. `raw_stats` records pre-compaction work; `batch_orig_rows` maps
+            # compacted rows back to true file rows.
+            batches: dict[str, object] = {}
+            raw_stats: dict[str, tuple[int, int]] = {}
+            batch_orig_rows: dict[str, np.ndarray | None] = {}
+            if "dense" in vts_needed:
+                b = DenseCorpusBatch(arrs["dense"])
+                # Report float32-equivalent bytes because scoring always uses float32.
+                raw_stats["dense"] = (
+                    b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
+                )
+                if has_baseline["dense"]:
+                    batches["dense"], batch_orig_rows["dense"] = b, None
+                else:
+                    batches["dense"], batch_orig_rows["dense"] = b.compact(
+                        _union_keep(vt_union_filters["dense"], keeps, n_rows)
+                    )
+            if "multivector" in vts_needed:
+                mv_offsets, mv_flat = arrs["multivector"]
+                b = MultiVectorCorpusBatch(mv_offsets, mv_flat)
+                raw_stats["multivector"] = (b.n_rows, b.nbytes)
+                if has_baseline["multivector"]:
+                    batches["multivector"], batch_orig_rows["multivector"] = b, None
+                else:
+                    batches["multivector"], batch_orig_rows["multivector"] = b.compact(
+                        _union_keep(vt_union_filters["multivector"], keeps, n_rows)
+                    )
+            if "sparse" in vts_needed:
+                sp_offsets, sp_idx, sp_val, sp_norms, sp_gate = arrs["sparse"]
+                b = SparseCorpusBatch(
+                    sp_offsets, sp_idx, sp_val, sp_norms, query_vocab, need_sparse_norms,
+                    sp_gate, sparse_q_cache,
+                )
+                raw_stats["sparse"] = (b.n_rows, b.nbytes)
+                if has_baseline["sparse"]:
+                    batches["sparse"], batch_orig_rows["sparse"] = b, None
+                else:
+                    batches["sparse"], batch_orig_rows["sparse"] = b.compact(
+                        _union_keep(vt_union_filters["sparse"], keeps, n_rows)
+                    )
+            # This frame's raw table and uncompacted vectors are dropped now, so a
+            # reader may start another download. When an unfiltered search shares
+            # a vector type (`has_baseline`), its batch is the whole file and is
+            # not compacted; such files are then bounded by `window` alone.
+            arrs = b = mv_offsets = mv_flat = None
+            sp_offsets = sp_idx = sp_val = sp_norms = sp_gate = None
+            if release_uncompacted is not None:
+                release_uncompacted()
+            # `filter_secs` includes both filter evaluation and compaction, but not
+            # the time the file waited for a build thread.
+            t2 = time.perf_counter()
+
+            fq.put((gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays,
+                    n_rows, rsec, t2 - t1))
+            arrs = batches = batch_orig_rows = raw_stats = None
+            keeps = leaf_arrays = ids = b = union = None
+
+        readers_lock = Lock()
+        readers_left = [io_workers]
+
         def reader():
+            try:
+                _read_files()
+            finally:
+                # The LAST reader to finish, however it finished, queues one end
+                # marker per build thread. Markers then come after every file, so
+                # all build threads stay busy until the queue is drained, rather
+                # than idle ones leaving while the last files are still queued.
+                if build_q is not None:
+                    with readers_lock:
+                        readers_left[0] -= 1
+                        last = readers_left[0] == 0
+                    if last:
+                        for _ in range(io_workers):
+                            build_q.put(None)
+
+        def builder():
+            while True:
+                state = build_q.get()
+                if state is None:
+                    return
+                release = _release_once(uncompacted)
+                try:
+                    _build_file(state, release)
+                except Exception as exc:
+                    # As in `reader`: the failed file keeps its `window` permit.
+                    # Its `uncompacted` permit goes back so no reader hangs on it.
+                    release()
+                    fq.put(exc)
+                    return
+
+        def _read_files():
             while True:
                 window.acquire()
                 try:
@@ -8463,6 +9069,11 @@ def run_compute(
                 except Empty:
                     window.release()
                     return
+                # Taken after `window`, before the download (and its clock)
+                # starts; the build stage owns it from the hand-off on.
+                handed_off = False
+                if uncompacted is not None:
+                    uncompacted.acquire()
                 # Propagate reader failures through the queue so the consumer does not block
                 # forever waiting for a file whose reader thread exited.
                 try:
@@ -8633,147 +9244,36 @@ def run_compute(
                                 if k.startswith("decode_parquet_")
                             ) or "none",
                         )
-                    # Evaluate each distinct filter once per file. With the lazy combine on,
-                    # every per-query filter comes back as a `FilterPlan` for the GPU; legacy
-                    # routing gives `PackedRowMask`s, and GPU-eligible filters there keep only
-                    # a row-union mask here when compaction needs one.
-                    n_rows = n_rows_file
-                    if n_rows > MAX_ROWS_PER_FILE:
-                        raise ValueError(
-                            f"{f.key} has {n_rows} rows, exceeding MAX_ROWS_PER_FILE="
-                            f"{MAX_ROWS_PER_FILE}; encoded row ids (gidx * MAX_ROWS_PER_FILE "
-                            f"+ row) would collide with the next file's rows"
-                        )
-                    keeps: dict[Filter | None, np.ndarray | None] = {}
-                    leaf_arrays: dict[FilterCondition, np.ndarray] = {}
-
-                    # CPU-fallback filters can run concurrently. Use a private outer pool so tasks
-                    # waiting on the shared scan pool cannot deadlock that same pool.
-                    # With the lazy combine on, EVERY filter goes through `evaluate`
-                    # (per-query ones come back as a `FilterPlan` / `TextPart`
-                    # for the GPU); off, GPU-eligible filters keep `_gpu_evaluate`.
-                    cpu_fallback_filters = [
-                        f for f in distinct_filters
-                        if f is not None and (use_combo or not filter_is_gpu_eligible[f])
-                    ]
-                    # one mask per static condition per file, shared by all filters
-                    static_cache: dict = {}
-                    if len(cpu_fallback_filters) > 1:
-                        with ThreadPoolExecutor(max_workers=len(cpu_fallback_filters)) as pool:
-                            masks = list(pool.map(
-                                lambda f: evaluate(f, table, filter_query_vals[f],
-                                                   filter_pool, filter_text_prep.get(f),
-                                                   combo=use_combo, static_cache=static_cache,
-                                                   parts_budget=cfg.params.combo_parts_max_bytes),
-                                cpu_fallback_filters,
-                            ))
+                    # Hand the file to the filter-build stage. With filters it runs
+                    # on a build thread, so this reader can start its next download
+                    # now; this file keeps its `window` permit until consumed.
+                    state = [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
+                    table = arrs = ids = None
+                    sp_offsets = sp_idx = sp_val = sp_norms = sp_gate = None
+                    if build_q is None:
+                        _build_file(state)
                     else:
-                        masks = [evaluate(f, table, filter_query_vals[f], filter_pool,
-                                          filter_text_prep.get(f), combo=use_combo,
-                                          static_cache=static_cache,
-                                          parts_budget=cfg.params.combo_parts_max_bytes)
-                                 for f in cpu_fallback_filters]
-                    for f, mask in zip(cpu_fallback_filters, masks):
-                        # Warm each plan's text-part row union here, on the reader:
-                        # the GPU thread then skips empty slices on the host
-                        # without a sync.
-                        if isinstance(mask, FilterPlan):
-                            for part in mask.masks():
-                                part.union_packed()
-                        keeps[f] = mask
-
-                    # GPU-eligible filters share/deduplicate corpus leaf arrays.
-                    for f in distinct_filters:
-                        if f is None:
-                            keeps[f] = None
-                        elif isinstance(keeps.get(f), FilterPlan):
-                            # its per-query structured conditions run on the GPU
-                            plan = keeps[f]
-                            for cond in f.all_conditions():
-                                if _is_pq_struct(cond) and cond not in leaf_arrays:
-                                    leaf_arrays[cond] = _corpus_leaf_array(
-                                        cond, table, gpu_vocabs.get(cond),
-                                        gpu_vocab_luts.get(cond),
-                                    )
-                            if f in filters_needing_row_union:
-                                # superset of what the structured must side admits
-                                # (static rows are already in the plan)
-                                plan.struct_union = _row_union_from_gpu_leaves(
-                                    f, leaf_arrays, query_filter_vals, n_rows, include_static=False)
-                        elif filter_is_gpu_eligible[f]:
-                            for cond in f.all_conditions():
-                                if cond not in leaf_arrays:
-                                    leaf_arrays[cond] = _corpus_leaf_array(
-                                        cond, table, gpu_vocabs.get(cond),
-                                        gpu_vocab_luts.get(cond),
-                                    )
-                            if f in filters_needing_row_union:
-                                union = _row_union_from_gpu_leaves(f, leaf_arrays, query_filter_vals, n_rows)
-                                keeps[f] = union if union is not None else np.ones(n_rows, dtype=bool)
-
-                    # Drop raw table references before compaction/next-file blocking.
-                    table = masks = mask = None
-
-                    # Build per-vector-type batches and compact filtered-only types in reader
-                    # threads. `raw_stats` records pre-compaction work; `batch_orig_rows` maps
-                    # compacted rows back to true file rows.
-                    batches: dict[str, object] = {}
-                    raw_stats: dict[str, tuple[int, int]] = {}
-                    batch_orig_rows: dict[str, np.ndarray | None] = {}
-                    if "dense" in vts_needed:
-                        b = DenseCorpusBatch(arrs["dense"])
-                        # Report float32-equivalent bytes because scoring always uses float32.
-                        raw_stats["dense"] = (
-                            b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
-                        )
-                        if has_baseline["dense"]:
-                            batches["dense"], batch_orig_rows["dense"] = b, None
-                        else:
-                            batches["dense"], batch_orig_rows["dense"] = b.compact(
-                                _union_keep(vt_union_filters["dense"], keeps, n_rows)
-                            )
-                    if "multivector" in vts_needed:
-                        mv_offsets, mv_flat = arrs["multivector"]
-                        b = MultiVectorCorpusBatch(mv_offsets, mv_flat)
-                        raw_stats["multivector"] = (b.n_rows, b.nbytes)
-                        if has_baseline["multivector"]:
-                            batches["multivector"], batch_orig_rows["multivector"] = b, None
-                        else:
-                            batches["multivector"], batch_orig_rows["multivector"] = b.compact(
-                                _union_keep(vt_union_filters["multivector"], keeps, n_rows)
-                            )
-                    if "sparse" in vts_needed:
-                        sp_offsets, sp_idx, sp_val, sp_norms, sp_gate = arrs["sparse"]
-                        b = SparseCorpusBatch(
-                            sp_offsets, sp_idx, sp_val, sp_norms, query_vocab, need_sparse_norms,
-                            sp_gate, sparse_q_cache,
-                        )
-                        raw_stats["sparse"] = (b.n_rows, b.nbytes)
-                        if has_baseline["sparse"]:
-                            batches["sparse"], batch_orig_rows["sparse"] = b, None
-                        else:
-                            batches["sparse"], batch_orig_rows["sparse"] = b.compact(
-                                _union_keep(vt_union_filters["sparse"], keeps, n_rows)
-                            )
-                    # `filter_secs` includes both filter evaluation and reader-side compaction.
-                    t2 = time.perf_counter()
-                    
-                    fq.put((gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays,
-                            n_rows, t1 - t0, t2 - t1))
-                    arrs = batches = batch_orig_rows = raw_stats = None
-                    keeps = leaf_arrays = ids = b = union = None
+                        build_q.put(state)
+                        handed_off = True
+                    state = None
                 except Exception as exc:
-                    # Keep the permit held so surviving readers cannot race ahead after failure.
+                    # Keep the `window` permit held so surviving readers cannot race
+                    # ahead after failure; the `uncompacted` one is released.
+                    if uncompacted is not None and not handed_off:
+                        uncompacted.release()
                     fq.put(exc)
                     return
 
         for _ in range(io_workers):
-            Thread(target=reader, daemon=True).start()
+            Thread(target=reader, name="bf-read", daemon=True).start()
+            if build_q is not None:
+                Thread(target=builder, name="bf-build", daemon=True).start()
 
         # Run-wide timing diagnostics. `io_wait` is consumer time blocked waiting for
         # reader output; `gpu_secs` measures CPU enqueue time only, not CUDA execution.
         # `read_secs` sums per-file read latency across readers; `filter_secs` sums
-        # filter evaluation and reader-side compaction.
+        # filter evaluation and compaction across build threads (or the readers,
+        # when no search is filtered).
         any_filter = any(s.filter is not None for s in specs)
         io_wait = gpu_secs = read_secs = filter_secs = 0.0
         live_seen_prev: dict[int, tuple[int, int]] = {}
@@ -8790,7 +9290,8 @@ def run_compute(
                 # error (missing/list filter field, bad sparse row, non-finite
                 # vector) is the useful part, and a CLI may print only str().
                 raise RuntimeError(
-                    "a reader thread failed while reading/decoding/filtering a corpus file: "
+                    "a reader thread failed while reading/decoding a corpus file, or a "
+                    "build thread while filtering/compacting it: "
                     f"{type(it).__name__}: {it}"
                 ) from it
             return it
@@ -8923,7 +9424,7 @@ def run_compute(
                 bar.update(1)
                 profiling.start(bar.n)
 
-                # Reader threads already wrapped and, when needed, union-compacted each batch.
+                # The build stage already wrapped and, when needed, union-compacted each batch.
 
                 # Transfer GPU-eligible filter leaf arrays once per file; payload filters are
                 # independent of vector type.
@@ -9181,18 +9682,12 @@ def run_compute(
         f" | filter eval avg={filter_secs / max(1, len(mine)):.3f}s/file "
         f"(summed {filter_secs:.0f}s over {io_workers} threads)" if any_filter else "",
     )
-    # One machine-parseable line per run — for sweeping io_workers and plotting.
-    # `wall_mbps` is the effective aggregate download rate; compare it to the
-    # instance's *sustained* NIC baseline (g5.xlarge ≈ 310 MB/s) to tell whether
-    # you're NIC-bound (plateaus there) or still latency-bound (keeps rising).
-    # `filter_s` is 0.0 when unfiltered — always present so the line's schema
-    # stays stable for scripts parsing it across both filtered and plain runs.
-    # `read_secs`/`filter_secs` are summed across the `io_workers` reader threads
-    # that run concurrently, so divide by io_workers for a wall-clock-comparable
-    # figure. Readers do read -> filter -> compact SERIALLY per file, so the
-    # consumer's `io_wait` (starvation) is driven by BOTH — it is NOT "waiting on
-    # IO" alone. Splitting the reader wall into its read vs filter halves is what
-    # tells IO-bound from filter-bound.
+    # Emit one machine-parseable line per run with a stable schema.
+    # `wall_mbps` measures aggregate download throughput; compare it against
+    # sustained NIC bandwidth to identify saturation.
+    # Read and filter times are summed across threads; divide by io_workers
+    # to estimate wall time. Since the stages overlap, `io_wait` can reflect
+    # either a download or filtering bottleneck.
     read_wall = read_secs / max(1, io_workers)
     filter_wall = filter_secs / max(1, io_workers)
     logger.info(
@@ -9243,17 +9738,18 @@ def run_compute(
                 " ".join(f"{k}={v:.1f}s" for k, v in sorted(by_group.items())),
             )
     # Diagnose WHY the consumer starved (io_wait high), distinguishing the two
-    # reader-side costs — raising io_workers only helps when reads, not filtering,
-    # are the reader bottleneck. Comparing io_wait against gpu_secs alone (as this
-    # once did) mislabels a filter-bound run "IO-bound" and wrongly advises more
-    # readers.
+    # pipeline stages. `io_workers` sets both the reader and the build-thread
+    # count, but more readers only help when reads are the bottleneck. Comparing
+    # io_wait against gpu_secs alone would mislabel a filter-bound run "IO-bound"
+    # and wrongly advise more readers.
     if io_wait > 3 * max(gpu_secs, 1e-6):
         if filter_wall > read_wall:
             logger.info(
-                "FILTER-bound: readers spend more wall filtering (~%.0fs) than on IO "
-                "(~%.0fs); io_wait=%.0fs is filter-driven, not slow IO (aggregate read "
-                "%.0f MB/s). Raising params.io_workers (currently %d) won't help — reduce "
-                "filter cost or add ranks.",
+                "FILTER-bound: build threads spend more wall filtering (~%.0fs) than "
+                "readers spend on IO (~%.0fs); io_wait=%.0fs is filter-driven, not slow IO "
+                "(aggregate read %.0f MB/s). params.io_workers (currently %d) also sets the "
+                "build-thread count, but raising it adds downloads and RAM too — prefer "
+                "reducing filter cost or adding ranks.",
                 filter_wall, read_wall, io_wait, wall_mbps, io_workers,
             )
         else:

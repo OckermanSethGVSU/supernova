@@ -92,7 +92,9 @@ def _path_probe():
             p.note("plan_struct_should")
         if plan.struct_not:
             p.note("plan_struct_not")
-        if out is None:
+        # A slice no query may read: None when the text part already rules it
+        # out on the host, else an all-False mask (folded, never skipped).
+        if out is None or not bool(out.any()):
             p.note("plan_dead_slice")
 
     def union_hook(p, out, filters, keeps, n_rows):

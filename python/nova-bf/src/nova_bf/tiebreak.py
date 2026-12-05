@@ -201,27 +201,49 @@ PACK_TARGET_SLOTS = 1 << 28
 
 
 def pack_topk(scores, ordinal, k, scale=None, thr=None, encoded=None,
-              rank=None, cscale=None, lmask=None):
+              rank=None, cscale=None, lmask=None, bmask=None):
     """Top-k over packed (score, ordinal) keys.
 
-    encoded maps winning column indices to payload values.
-    rank optionally provides precomputed ordinal ranks for Triton.
-    lmask marks skipped cells, which Triton ignores and other paths
-    fill with -inf before reading.
+    `encoded` maps column indices to payload values; `rank` optionally
+    provides precomputed ordinal ranks for Triton.
+    `lmask` and `bmask` exclude cells by treating their scores as -inf.
 
-    The portable path chunks rows to limit memory usage. With thr,
-    live marks rows that may improve the running top-k. Dead Triton
-    rows have undefined outputs. Live rows may contain NEUTRAL_KEY
-    padding and are intended for merging, not standalone top-k results.
+    The portable path chunks rows to limit memory usage. With `thr`,
+    `live` identifies rows that may improve the running top-k. Dead rows
+    have undefined Triton outputs, and live rows may contain NEUTRAL_KEY
+    padding. These outputs are intended for merging.
     """
     import torch
 
     from nova_bf import topk_triton
 
+    if bmask is not None and lmask is not None:
+        raise ValueError("pack_topk takes a block-skip mask or a filter mask, not both")
     if topk_triton.available(scores, ordinal, k, scale, thr, encoded, cscale):
         # Use the optimized Triton path when available; fall back permanently if
         # compilation or launch fails.
         try:
+            if bmask is not None and topk_triton.bmask_enabled():
+                try:
+                    return topk_triton.topk(scores, ordinal, k, scale, thr, encoded,
+                                            rank=rank, cscale=cscale, bmask=bmask)
+                except Exception as exc:
+                    if _is_oom(exc):
+                        raise
+                    # The mask-reading variant failed: turn it off (not the
+                    # plain kernel). Outputs are fresh tensors, nothing reused.
+                    topk_triton.disable_bmask(
+                        f"filter-mask top-k failed: {type(exc).__name__}: {exc}")
+            if bmask is not None:
+                if cscale is not None:
+                    # Filling before the corpus divide is only the same for
+                    # finite corpus norms, which the packed path does not
+                    # check; the portable path below masks the keys instead.
+                    raise _BmaskFallback()
+                # No corpus divide: the -inf fill then the plain kernel is the
+                # computation the filled (`nosync`) path makes.
+                scores = scores.masked_fill(~bmask.unpack(), float("-inf"))
+                bmask = None
             if lmask is not None:
                 try:
                     return topk_triton.topk(scores, ordinal, k, scale, thr, encoded,
@@ -235,6 +257,8 @@ def pack_topk(scores, ordinal, k, scale=None, thr=None, encoded=None,
                     lmask.fail(f"masked top-k failed: {type(exc).__name__}: {exc}")
             return topk_triton.topk(scores, ordinal, k, scale, thr, encoded,
                                     rank=rank, cscale=cscale)
+        except _BmaskFallback:
+            pass
         except Exception as exc:
             if _is_oom(exc):
                 # OOM does not indicate an unsupported kernel configuration.
@@ -253,11 +277,16 @@ def pack_topk(scores, ordinal, k, scale=None, thr=None, encoded=None,
 
     if lmask is not None:
         lmask.materialize()      # the portable path reads every cell
+    if bmask is not None:
+        from nova_bf.pq_mask import mask_keys
     n_rows, n_cols = scores.shape
     chunk = max(1, min(n_rows, PACK_TARGET_SLOTS // max(1, n_cols)))
     if chunk >= n_rows:
-        keys, idx = torch.topk(pack(scores, ordinal, scale, cscale),
-                               k=k, dim=1, sorted=False)
+        block = pack(scores, ordinal, scale, cscale)
+        if bmask is not None:
+            block = mask_keys(block, bmask.unpack(), ordinal, scale)
+        keys, idx = torch.topk(block, k=k, dim=1, sorted=False)
+        del block
     else:
         key_parts, idx_parts = [], []
         for r0 in range(0, n_rows, chunk):
@@ -268,6 +297,9 @@ def pack_topk(scores, ordinal, k, scale=None, thr=None, encoded=None,
             block = pack(scores[r0 : r0 + chunk], ordinal,
                          None if scale is None else scale[r0 : r0 + chunk],
                          cscale)
+            if bmask is not None:
+                block = mask_keys(block, bmask.unpack(r0, r0 + chunk), ordinal,
+                                  None if scale is None else scale[r0 : r0 + chunk])
             kp, ip = torch.topk(block, k=k, dim=1, sorted=False)
             del block
             key_parts.append(kp)
@@ -289,6 +321,10 @@ def pack_topk(scores, ordinal, k, scale=None, thr=None, encoded=None,
             idx[dead] = (topk_triton.POISON_ID if encoded is not None
                          else 0x7FFFFFFF)
     return keys, idx, live
+
+
+class _BmaskFallback(Exception):
+    """Internal: the filter-mask kernel failed; take the portable path."""
 
 
 # --- id-order ordinals --------------------------------------------------------

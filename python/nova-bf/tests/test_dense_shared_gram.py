@@ -261,24 +261,6 @@ def test_no_member_corrupts_another(order):
             f"member {m} corrupted in order {order}")
 
 
-def test_masking_a_shared_gram_leaves_it_intact():
-    """`_process_batch_group` applies a per-query filter with `masked_fill`
-    (not `masked_fill_`) to whatever `score()` returned. Since `dot` gets the
-    Gram itself, an in-place variant there would poison every later metric —
-    assert the non-mutating contract holds on the returned tensor."""
-    rng = np.random.default_rng(606)
-    C = rng.standard_normal((64, DIM)).astype(np.float32)
-    Q = torch.tensor(rng.standard_normal((30, DIM)).astype(np.float32))
-    qn = Q.norm(dim=1).clamp_min(1e-12)
-    sl = _slice(C, True)
-    raw = sl.score(Q, "dot", qn)
-    before = raw.clone()
-    cell = torch.rand(raw.shape) > 0.5
-    masked = raw.masked_fill(~cell, float("-inf"))
-    assert torch.equal(raw, before), "masking mutated the shared Gram"
-    assert torch.isinf(masked[~cell]).all()
-
-
 # ------------------------------------------------------------------- edges
 def test_zero_corpus_row_and_zero_query_scores_zero_not_nan():
     """A zero vector must score 0 under cosine (matching F.normalize's eps
@@ -679,3 +661,50 @@ def test_filtered_only_multi_metric_matches_solo(ds):
         assert ct["hit_ids"] == st["hit_ids"], f"ranking diverged for {spec.name}"
         for a, b in zip(ct["hit_scores"], st["hit_scores"]):
             assert np.allclose(a, b, atol=1e-5), f"scores diverged for {spec.name}"
+
+
+@pytest.mark.parametrize("filtered_first", [True, False])
+def test_masking_a_shared_score_matrix_leaves_it_intact(ds, tmp_path, monkeypatch,
+                                                        filtered_first):
+    """`_process_batch_group` fills a per-query filter's excluded cells in
+    place only into a score matrix private to one search. Here the matrices
+    are shared: `dot` is handed the shared Gram itself, which `cosine`
+    derives from, and each metric's matrix is also cached for an unfiltered
+    sibling of the same metric. Filling any of them in place would poison
+    the searches read after it, so every search must still return the
+    float64 top-K (the `nosync` path is the one that fills scores)."""
+    from nova_bf.config import ParamsConfig
+
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "nosync")
+    nq = len(ds["Q"])
+    qlang = ["eng" if i % 2 else "fra" for i in range(nq)]
+    qpath = tmp_path / "q.parquet"
+    pq.write_table(pa.table({
+        "dense_embedding": pa.array(ds["Q"].tolist(), type=pa.list_(pa.float32())),
+        "qid": pa.array([f"q{i}" for i in range(nq)]),
+        "qlang": qlang,
+    }), str(qpath))
+    pq_lang = Filter(must=[FilterCondition(field="language", match_from_query="qlang")])
+    k = 5
+    filtered = [SearchSpec(name=f"{m}_f", vector_type="dense", metric=m, k=k, filter=pq_lang)
+                for m in ("dot", "cosine")]
+    plain = [SearchSpec(name=m, vector_type="dense", metric=m, k=k) for m in ("dot", "cosine")]
+    specs = filtered + plain if filtered_first else plain + filtered
+    cfg = BruteForceConfig(
+        corpus=CorpusConfig(path=ds["cdir"], id_column="id"),
+        queries=QueriesConfig(path=str(qpath), id_column="qid"),
+        output=OutputConfig(path=str(tmp_path / "out")),
+        params=ParamsConfig(io_workers=1, dense_batch_size=16),
+        searches=specs,
+    )
+    paths = run_compute(cfg)
+    langs = np.asarray(ds["langs"])
+    for s in specs:
+        S = _np_scores(ds["C"], ds["Q"], s.metric)
+        t = pq.read_table(paths[s.name]).to_pydict()
+        got = dict(zip(t["query_id"], t["hit_ids"]))
+        for qi in range(nq):
+            allowed = (np.arange(len(langs)) if s.filter is None
+                       else np.flatnonzero(langs == qlang[qi]))
+            order = allowed[np.argsort(-S[qi, allowed], kind="stable")][:k]
+            assert got[f"q{qi}"] == [ds["ids"][j] for j in order], (s.name, qi)

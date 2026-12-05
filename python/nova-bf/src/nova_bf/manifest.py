@@ -298,7 +298,15 @@ def kernel_usage(
         "twopass": tp,
         "fused_rowmax_kernel": twopass.fuse_usage(),
         "sparse_posting_kernel": _sparse_posting_usage(),
+        "per_query_mask": _pq_mask_usage(),
     }
+
+
+def _pq_mask_usage() -> dict:
+    """The per-query filter mask path (`NOVA_BF_PQ_MASK`) and its kernel."""
+    from nova_bf import pq_mask
+
+    return pq_mask.usage()
 
 
 def _sparse_posting_usage() -> dict:
