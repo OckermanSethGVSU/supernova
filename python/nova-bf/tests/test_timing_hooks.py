@@ -61,7 +61,7 @@ READ_METHODS = ("read_columns", "read_columns_fetched", "read_dense_versioned", 
                 "read_metadata",
                 "read_schema", "_ranged_download")
 # Reads allowed BEFORE corpus_start (run_compute's pre-scan setup; D-S3-02 / D-S3-12 in
-# clean_benchmarks/DECISIONS.md): footer / schema reads only. The multivector tile-size
+# benchmarks/DECISIONS.md): footer / schema reads only. The multivector tile-size
 # sample is NOT allowed: it is timed (corpus_start / pause around it).
 PRE_SCAN_OK = {("read_schema", None)}
 
