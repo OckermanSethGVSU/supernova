@@ -176,6 +176,8 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
               "filter_compact_floor_rows", "filter_compact_whole_files",
               "filter_compact_max_frac", "filter_mask_slots", "filter_mask_overflows",
               "cuvs_filter_small_k_calls"}
+    # the filtered readers' split only (tests/data/filters/test_reader_split.py)
+    blank |= {"reader_permit_wait_s"}
     # the CUDA libraries the engine ran on: blank for a CPU run, whatever this
     # test process mapped (import torch); checked in test_provenance_columns
     blank |= set(provenance.CUDA_LIB_FIELDS)
@@ -194,6 +196,8 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
     blank |= {"preload_rss_bytes"}  # no preload: no RSS after it
     assert all(rows[0][c] != "" for c in schema.CSV_FIELDS if c not in blank | maybe)
     assert all(rows[0][c] == "" for c in blank)
+    # unfiltered: no split, every reader downloads, prefetch files in flight
+    assert (rows[0]["downloads"], rows[0]["window"]) == (rows[0]["readers"], rows[0]["prefetch"])
     assert "OMP_NUM_THREADS=2" in rows[0]["thread_env"].split(";")   # conftest sets it
     assert [r["warmup"] for r in rows[:3]] == ["1", "0", "0"]
     # the run process's VmHWM never shrinks

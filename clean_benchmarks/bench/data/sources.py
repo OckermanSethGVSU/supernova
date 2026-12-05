@@ -1236,6 +1236,31 @@ def pool_split_str(counts):
     return "+".join(f"{groups[t]}x{t}" for t in sorted(groups, reverse=True))
 
 
+# How long a split reader waits on its download permit before it checks again whether the
+# parent is still alive (a reader blocked there never sees the task pipe's EOF)
+PERMIT_POLL_S = 1.0
+
+
+def reader_layout(prefetch, workers, n_files, split=False):
+    """Return (downloads, readers, window) for prefetch > 0.
+
+    Downloads are capped by prefetch, workers, and file count.
+    The window limits files in flight until consumed.
+
+    Without split, readers = downloads and window = prefetch.
+    With split, filtering overlaps downloads using
+    downloads + ceil(downloads / 2) reader processes and a window
+    of max(prefetch, 2 * downloads), matching nova-bf's pipeline.
+
+    Use the unsplit layout when too few files remain for extra readers.
+    """
+    n = min(prefetch, workers, n_files)
+    readers = min(n + (n + 1) // 2, n_files) if split else n
+    if readers <= n:
+        return n, n, prefetch
+    return n, readers, min(max(prefetch, 2 * n), MAX_PREFETCH)
+
+
 def _shm_path(name):
     """Path of shared-memory segment ``name`` under /dev/shm."""
     return os.path.join(SHM_DIR, name)
@@ -1525,20 +1550,20 @@ def _warm_up_fs(fs, path):
 
 
 def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, readers,
-                 prefix, n_slots, files, kw):
-    """Main loop of reader process ``index`` of ``readers``.
+                 prefix, n_slots, files, kw, permit=None):
+    """Reader process loop.
 
-    Start-up (untimed): size its Arrow pools, warm up reads and the filesystem, map the
-    ring, send ``ready``. Then per task from the shared pipe: send ``("start", tid)`` (so
-    the parent can name the file if this reader dies), read ``files[tid]`` straight into
-    the assigned slot (or copy it there after a host widen), and reply with shape /
-    dtype, stats, the per-file ``rec`` and the footer used. ``rec`` also gets the
-    process's user / sys CPU seconds for the task (``getrusage`` delta, all threads;
-    one task at a time, so it is this file's). Failures reply with the exception.
+    Initialize Arrow pools, warm up reads, and map the shared-memory ring.
+    For each task, notify the parent, decode the file into its assigned
+    slot, and return metadata, timing, CPU usage, or an exception.
 
-    SIGINT is ignored: the parent owns cleanup. If the parent is gone (EOF, broken
-    pipe, re-parented), it died without cleaning up, so the reader removes the ring's
-    segments itself and exits."""
+    For filtered reads, acquire a download permit before taking a task
+    and release it after decoding so downloads overlap filtering.
+    Record permit wait time separately from file processing.
+
+    The parent handles SIGINT and cleanup. If the parent dies, remove
+    the shared-memory segments and exit.
+    """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     ppid = os.getppid()
     if not io_threads:  # its share of Arrow's default IO pool, as this fresh process sees it
@@ -1563,6 +1588,15 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
     fd = tasks.fileno()
     global _TASK_SLOT
     while True:
+        held, waited = False, None
+        if permit is not None:
+            # timed, so a reader blocked here still notices that the parent is gone
+            t_wait = now()
+            while not permit.acquire(timeout=PERMIT_POLL_S):
+                if os.getppid() != ppid:
+                    _sweep_shm(prefix)
+                    return
+            held, waited = True, (t_wait, now())
         try:
             task = _recv_task(fd)
         except OSError:
@@ -1572,6 +1606,8 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
             return
         tid, slot = task
         if tid < 0:
+            if held:  # a stop record: the next reader waiting for the permit reads the next one
+                permit.release()
             return
         path, size, footer = files[tid]
         footer = foot_cache.get(path, footer)
@@ -1586,6 +1622,8 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                 slots[slot] = map_slot(f"{prefix}slot{slot}")
             _TASK_SLOT = slots[slot]  # the slot this task writes (tests / debugging)
             stats, rec = Stages(), {}
+            if waited is not None:
+                rec["permit_wait"] = waited
             footers = {path: footer} if footer is not None else {}
             extra = {} if flt is not None else None
             fkw = {"extra_columns": flt_fields, "extra": extra} if flt is not None else {}
@@ -1614,6 +1652,9 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                 publish_to_slot(x, out, path)
             rec["publish_end"] = now()
             rec["publish"] = rec["publish_end"] - t
+            if held:  # decoded and in its slot: the next download may start
+                permit.release()
+                held = False
             shape, dtype = x.shape, x.dtype.str
             n_rows = x.shape[0]
             del x
@@ -1662,6 +1703,8 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
             reply = ("ok", tid, shape, dtype, stats.as_dict(), rec, footers.get(path))
         except BaseException as e:  # noqa: BLE001 - shipped to the parent
             reply = ("err", tid, e, traceback.format_exc())
+        if held:  # the read failed before its file was decoded
+            permit.release()
         try:
             _send_reply(conn, reply)
         except (OSError, EOFError):
@@ -1750,29 +1793,29 @@ FD_MARGIN = 256  # fds for everything but the ring (pipes, sockets, files, libra
 
 
 class _ProcReaders:
-    """``n`` spawned reader processes, one task pipe they all pull from, one reply
-    pipe each, and the block ring.
+    """Manage reader processes, shared task pipe, reply pipes, and block ring.
 
-    ``submit`` writes a 16-byte ``(tid, slot)`` record straight into the shared pipe
-    (no feeder thread, so nothing in the parent must run later, e.g. while a
-    GIL-holding engine call blocks it); whichever reader is free takes it, so no file
-    waits behind a slow one while a reader idles. Records are below ``PIPE_BUF``, so
-    writes are atomic and readers need no lock. (A ``multiprocessing`` queue would not
-    do: an idle reader holds its lock, so terminating one wedges the others.)
+    Readers pull tasks from a shared pipe using atomic writes, avoiding
+    feeder threads, locks, and uneven work assignment.
 
-    The parent assigns ring slots with the task and frees a slot only after its reply
-    is consumed and the block dropped, or after ``abort`` killed every reader that
-    could still write it, so no two writers ever share a slot. ``abort`` kills all
-    readers if anything is in flight; only ``start`` (untimed) respawns them, and a
-    pass that finds a reader dead raises ``ReaderDied``."""
+    Ring slots are released only after consumption or after aborting
+    all potential writers. Dead readers raise ReaderDied and are only
+    respawned during start().
+
+    Readers share a download semaphore. If any reader needs restarting,
+    restart all readers with a fresh semaphore to recover lost permits.
+    """
 
     def __init__(self, n, fs, read_fn, cpu_threads, io_threads, slot_bytes, n_slots,
-                 files, kw, pin=None):
+                 files, kw, pin=None, downloads=None):
         self.n, self.fs, self.read_fn = n, fs, read_fn
+        self.downloads = downloads  # None: no split, each reader downloads and filters
+        self.permit = None          # the split's shared semaphore (start)
         self.pin = pin  # --h2d pinned: _BlockRing registers its slots with it
         self.cpu_threads, self.io_threads = cpu_threads, io_threads
         self.slot_bytes, self.n_slots = slot_bytes, n_slots
-        self.max_inflight = max(1, n_slots - 1)  # tasks in flight at most (prefetch)
+        # tasks in flight at most: the window, plus the consumer's overlap slots (a bound)
+        self.max_inflight = max(1, n_slots - 1)
         self.files, self.kw = files, kw  # tid -> (path, size, footer); read settings
         self.ctx = mp.get_context("spawn")
         self.procs = [None] * n   # (Process, Connection) per reader
@@ -1809,6 +1852,15 @@ class _ProcReaders:
             # every in-flight task fits in the pipe at once, so submit's
             # blocking os.write never waits on a reader (see MAX_PREFETCH)
             ensure_pipe_room(self.chan[1].fileno(), self.max_inflight * _TASK.size)
+        if self.downloads is not None and any(e is None or not e[0].is_alive()
+                                              for e in self.procs):
+            # a dead reader may have held a download permit: nothing would give it
+            # back, so every reader starts again on a fresh semaphore
+            self._stop_readers()
+            self.permit = self.ctx.Semaphore(self.downloads)
+        # what each process's Arrow IO split and pool sizes are worked out over: one
+        # share per concurrent download (the split's extra processes repeat them)
+        per = self.downloads or self.n
         new = []
         with _main_not_reimported():
             for i, slot in enumerate(self.procs):
@@ -1819,9 +1871,9 @@ class _ProcReaders:
                 parent, child = self.ctx.Pipe(duplex=True)
                 p = self.ctx.Process(target=_reader_main, name=f"pq-reader-{i}", daemon=True,
                                      args=(self.chan[0], child, self.fs, self.read_fn,
-                                           self.cpu_threads[i], self.io_threads[i], i,
-                                           self.n, self.prefix, len(self.ring), self.files,
-                                           self.kw))
+                                           self.cpu_threads[i], self.io_threads[i], i % per,
+                                           per, self.prefix, len(self.ring), self.files,
+                                           self.kw, self.permit))
                 p.start()
                 child.close()
                 self.procs[i] = (p, parent)
@@ -1930,6 +1982,15 @@ class _ProcReaders:
             return
         self.outstanding.clear()
         self.running[:] = [None] * self.n
+        self._stop_readers()
+        for i, c in enumerate(self.chan):
+            if c is not None:
+                c.close()
+                self.chan[i] = None
+        self._aborting = False
+
+    def _stop_readers(self):
+        """Terminate and reap every live reader (each is nulled only once reaped)."""
         live = [(r, e) for r, e in enumerate(self.procs) if e is not None]
         for _, (p, _) in live:
             p.terminate()
@@ -1940,11 +2001,6 @@ class _ProcReaders:
                 p.join(5)
             conn.close()
             self.procs[r] = None
-        for i, c in enumerate(self.chan):
-            if c is not None:
-                c.close()
-                self.chan[i] = None
-        self._aborting = False
 
     def close(self):
         """Abort, stop the readers and unlink the ring."""
@@ -1955,7 +2011,10 @@ class _ProcReaders:
 
     @staticmethod
     def _shutdown(procs, chan, prefix):
-        """Finalizer: send each reader a stop record, reap them, close the pipe, remove the ring."""
+        """Finalizer: send each reader a stop record, reap them, close the pipe, remove the ring.
+
+        With the split, a reader reads its stop record only once it holds a download permit,
+        and gives the permit back as it exits, so every reader still gets one."""
         live = [e for e in procs if e is not None]
         if chan[1] is not None:
             for _ in live:  # one stop record per reader
@@ -1990,19 +2049,17 @@ def _block_itemsize(footer, dtype):
 
 
 class ParquetSource:
-    """Stream Parquet files in order using parallel reader processes.
+    """Stream Parquet files in order using persistent reader processes.
 
-    Up to ``prefetch`` reads run concurrently across ``workers`` processes.
-    Readers start once and persist across passes, decoding directly into
-    reusable shared-memory buffers. Blocks are returned in file order without
-    copying, and buffers are reused only after the consumer releases them.
+    Readers decode into reusable shared-memory buffers without copying.
+    Buffers are reused only after the consumer releases them.
 
-    ``prefetch=0`` reads files inline. Each pass resets read statistics.
-    Reader failures stop the pipeline, and early termination requires closing
-    the iterator.
+    `prefetch=0` reads inline. Statistics reset each pass, reader failures
+    stop the pipeline, and early termination requires closing the iterator.
 
-    Optional filtering evaluates predicates during reading and can compact
-    matching rows while preserving their original file offsets.
+    Optional filtering compacts matching rows while preserving file offsets.
+    `reader_split` overlaps filtering with downloads by default, with
+    concurrency and buffering determined by `reader_layout`.
     """
 
     def __init__(self, uri, column="embedding", prefetch=2, workers=None,
@@ -2011,7 +2068,7 @@ class ParquetSource:
                  range_bytes=NATIVE_PART_BYTES, pa_cpu_threads=0,
                  pa_io_threads=0, read_fn=None, reader_pool="split",
                  codec=None, pin=None, extra_slots=0,
-                 filter_job=None, filter_compact=None):
+                 filter_job=None, filter_compact=None, reader_split=True):
         if not 0 <= prefetch <= MAX_PREFETCH:
             raise ValueError(f"prefetch must be in [0, {MAX_PREFETCH}] (MAX_PREFETCH: "
                              "the reader task pipe and the block ring are sized for it)")
@@ -2029,9 +2086,16 @@ class ParquetSource:
         self.read_mode_effective, self.column_share = resolve_read_mode(
             fs, files[0], column, read_mode)
         self.range_bytes = range_bytes
-        # no more readers (and ring slots, see start) than files to read
-        self.readers = min(prefetch, self.workers, len(files)) if prefetch else 1
-        self.range_concurrency = range_concurrency_for(self.readers, range_concurrency,
+        # no more readers (and ring slots, see start) than files to read. Filtered reads
+        # split each file's download from its filter (reader_layout); the read settings
+        # (Arrow pools, GET budget, DuckDB threads) are per concurrent download either way
+        if prefetch:
+            self.downloads, self.readers, self.window = reader_layout(
+                prefetch, self.workers, len(files),
+                split=bool(reader_split) and filter_job is not None)
+        else:
+            self.downloads, self.readers, self.window = 1, 1, 0
+        self.range_concurrency = range_concurrency_for(self.downloads, range_concurrency,
                                                        range_scope)
         # what actually reads: reader processes, or inline (prefetch 0)
         self.reader = "process" if prefetch else "inline"
@@ -2043,15 +2107,18 @@ class ParquetSource:
         if codec is not None and read_fn is None:
             read_fn = functools.partial(read_file, codec=codec)
         self.read_fn = read_fn
-        # n/a for the inline reader; with one reader full == split, so record it as split
-        self.reader_pool = ("split" if self.readers == 1 else reader_pool) \
+        # n/a for the inline reader; with one download full == split, so record it as split
+        self.reader_pool = ("split" if self.downloads == 1 else reader_pool) \
             if self.reader == "process" else "n/a"
-        self.reader_pa_threads = reader_pool_threads(pa_cpu_threads, pa_io_threads,
-                                                     self.readers, reader_pool)
+        cpu, io = reader_pool_threads(pa_cpu_threads, pa_io_threads, self.downloads,
+                                      reader_pool)
+        # one entry per process: the split's extra processes repeat the per-download sizes
+        self.reader_pa_threads = ([cpu[i % len(cpu)] for i in range(self.readers)],
+                                  [io[i % len(io)] for i in range(self.readers)])
         if self.reader == "process" and reader_pool == "split" \
-                and 0 < pa_cpu_threads < self.readers:
-            warnings.warn(f"--cpu-thread-count {pa_cpu_threads} < {self.readers} reader "
-                          f"processes: each gets 1 decode thread, {self.readers} in total",
+                and 0 < pa_cpu_threads < self.downloads:
+            warnings.warn(f"--cpu-thread-count {pa_cpu_threads} < {self.downloads} reader "
+                          f"processes: each gets 1 decode thread, {self.downloads} in total",
                           stacklevel=2)
         # --h2d pinned page-locks the ring slots once; the inline reader has no ring
         if pin is not None and self.reader != "process":
@@ -2119,7 +2186,7 @@ class ParquetSource:
                                self.range_bytes)
             return self
         if self._procs is None:
-            _check_fd_room(min(self.prefetch, len(self.files)) + 1 + self.extra_slots)
+            _check_fd_room(min(self.window, len(self.files)) + 1 + self.extra_slots)
             kw = dict(column=self.column, dtype=self.dtype, mode=self.read_mode_effective,
                       range_concurrency=self.range_concurrency, range_bytes=self.range_bytes)
             slot_bytes = self.max_block_bytes()
@@ -2140,7 +2207,9 @@ class ParquetSource:
                     slot_bytes = k_off + k_cap
                     kw.update(filter_compact=self.filter_compact, keep_offset=k_off,
                               keep_capacity=k_cap)
-            n_slots = min(self.prefetch, len(self.files)) + 1 + self.extra_slots
+            # one slot per file in flight, one for the block the consumer holds, plus the
+            # consumer's overlap slots
+            n_slots = min(self.window, len(self.files)) + 1 + self.extra_slots
             if self.filter_job is not None:
                 # slots have room for every possible mask: refuse a ring that
                 # would not fit in memory, rather than swap or fail mid-run
@@ -2156,7 +2225,7 @@ class ParquetSource:
                 slot_bytes=slot_bytes,
                 n_slots=n_slots,
                 files=[(r.path, r.size, self.footers.get(r.path)) for r in self.files], kw=kw,
-                pin=self.pin)
+                pin=self.pin, downloads=self.downloads if self.reader_split else None)
         self._procs.start()
         return self
 
@@ -2212,6 +2281,11 @@ class ParquetSource:
             return None, None
         cpu, io = zip(*self._procs.pa_threads)
         return list(cpu), list(io)
+
+    @property
+    def reader_split(self):
+        """True when process readers overlap filtering with downloads (``reader_layout``)."""
+        return self.reader == "process" and self.readers > self.downloads
 
     @property
     def shm_prefix(self):
@@ -2305,9 +2379,10 @@ class ParquetSource:
         # not respawned here inside the timed pass (ReaderDied); start()
         # respawns them, untimed
         procs.check_ready()
+        t_pass = now()
         offset = 0
         todo = enumerate(files)  # a prefix of self.files: tid = index in both
-        inflight = deque()   # (tid, ref, slot) in file order, at most `prefetch`
+        inflight = deque()   # (tid, ref, slot) in file order, at most `window`
         results = {}
 
         def add(item):
@@ -2320,7 +2395,7 @@ class ParquetSource:
         try:
             for item in todo:
                 add(item)
-                if len(inflight) == self.prefetch:
+                if len(inflight) == self.window:
                     break
             while inflight:
                 tid, ref, slot = inflight[0]
@@ -2341,6 +2416,12 @@ class ParquetSource:
                     ring.put(slot)
                     raise msg[2] from _RemoteTraceback(msg[3])
                 _, _, shape, dtype, wstats, rec, footer = msg
+                waited = rec.pop("permit_wait", None)
+                if waited is not None:
+                    # the split: the reader's wait for its download permit, the part
+                    # inside this pass (a wait that began earlier was idle time)
+                    self.stats.add("reader_permit_wait",
+                                   max(0.0, waited[1] - max(waited[0], t_pass)))
                 t0 = now()
                 # the slot is the array's now, free again once it is dropped
                 fblock = comp = None
@@ -2373,7 +2454,7 @@ class ParquetSource:
                     self.stats.add(col, rec[key])
                 if footer is not None:
                     self.footers[ref.path] = footer
-                # submit only now that the head is read: `prefetch` reads in
+                # submit only now that the head is read: `window` files in
                 # flight at most, the head included
                 nxt = next(todo, None)
                 if nxt is not None:

@@ -522,6 +522,10 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         # in the consumer (inside source_stall); empty for the inline reader
         "publish_s": st.get("publish", 0.0) if procs else "",
         "handoff_s": st.get("handoff", 0.0) if procs else "",
+        # filtered reads' split: the readers' wait for a download permit within the
+        # pass, summed (information only: no file is named yet while a reader waits);
+        # blank without the split
+        "reader_permit_wait_s": st["reader_permit_wait"] if "reader_permit_wait" in st else "",
         "bytes": int(st.get("bytes", 0)),
         "net_rx_bytes": "" if net is None else net,
         "net_rx_MBps": "" if net is None else (net / total / 1e6 if total else 0.0),

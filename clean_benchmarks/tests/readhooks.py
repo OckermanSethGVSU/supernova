@@ -242,3 +242,39 @@ class WarmUpPoolProbe:
     def __call__(self, fs, path, *a, **kw):
         return sources.read_file(fs, path, *a, **kw)
 
+
+
+_SPLIT_FILE = [None]   # in a reader process: the basename of the file it last read (split_read)
+
+
+def _split_evaluate(real, filter_delay, default_filter, filter_fail, filter_crash):
+    """``filters.reader.evaluate`` slowed / failing / crashing per file (split_read)."""
+    def evaluate(*a, **kw):
+        name = _SPLIT_FILE[0]
+        if name == filter_crash:
+            os._exit(3)
+        time.sleep((filter_delay or {}).get(name, default_filter))
+        if name == filter_fail:
+            raise ValueError(f"filter failed on {name}")
+        return real(*a, **kw)
+    evaluate.split_hook = True
+    return evaluate
+
+
+def split_read(fs, path, *a, delays=None, default=0.0, filter_delays=None, filter_default=0.0,
+               crash=None, filter_fail=None, filter_crash=None, **kw):
+    """``slow_read`` (the download sleeps ``delays[basename]`` / ``default``) whose filter
+    evaluation, which runs in the same reader after this returns, also sleeps
+    (``filter_delays`` / ``filter_default``), raises on ``filter_fail`` or kills the reader
+    on ``filter_crash``; ``crash`` kills the reader during the download of that file (it
+    holds its download permit then). For the reader split's overlap, accounting and
+    failure tests."""
+    from bench.data.filters import reader as filtered
+    name = os.path.basename(path)
+    if name == crash:
+        os._exit(3)
+    if not getattr(filtered.evaluate, "split_hook", False):
+        filtered.evaluate = _split_evaluate(filtered.evaluate, filter_delays, filter_default,
+                                            filter_fail, filter_crash)
+    _SPLIT_FILE[0] = name
+    return slow_read(fs, path, *a, delays=delays, default=default, **kw)

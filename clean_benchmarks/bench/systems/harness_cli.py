@@ -425,7 +425,16 @@ def parse_args(argv=None):
                          "the whole block")
     fl.add_argument("--filter-threads", type=int, default=None,
                     help="DuckDB threads per reader (default: the usable CPUs, split "
-                         "across the readers)")
+                         "across the concurrent downloads)")
+    fl.add_argument("--no-reader-split", action="store_true",
+                    help="diagnosis / A-B only: process readers filter a file before giving "
+                         "up their download place. By default (--prefetch > 0) a reader "
+                         "frees it once the file is decoded and filters while the next "
+                         "download runs: N = min(--prefetch, --workers, files) concurrent "
+                         "downloads, N + ceil(N/2) reader processes (at most one per "
+                         "file), max(--prefetch, 2N) files in flight; with files <= N "
+                         "there is nothing to overlap and the layout is the unsplit one "
+                         "(recorded as downloads / readers / window)")
     args = ap.parse_args(argv)
     if args.k < 1:
         ap.error("--k must be >= 1")
@@ -820,8 +829,9 @@ def setup_filter(args, dtype, xq, n_files):
                   file=sys.stderr)
             xq, qt = xq[:args.nq], qt.slice(0, args.nq)
         qtable = qt.select(qcols) if qcols else None
-    readers = min(args.prefetch, args.workers, n_files) if args.prefetch else 1
-    threads = args.filter_threads or max(1, usable_cpu_count() // max(1, readers))
+    # one share per concurrent download (the readers' split adds processes, not downloads)
+    downloads = min(args.prefetch, args.workers, n_files) if args.prefetch else 1
+    threads = args.filter_threads or max(1, usable_cpu_count() // max(1, downloads))
     job = FilterJob(fdict, qtable if spec.per_query else None, cdates, qdates, threads,
                     engine_kw={"prefilter_max_phrases": FILTER_PREFILTER_MAX_PHRASES,
                                "text_impl": "bitmap"})
@@ -1024,7 +1034,8 @@ def _main(argv=None):
                            extra_slots=guards.overlap_extra_slots(args),
                            filter_job=fjob,
                            # gather / union: compacted by the readers
-                           filter_compact=filter_compact_spec(args) if fjob else None)
+                           filter_compact=filter_compact_spec(args) if fjob else None,
+                           reader_split=not args.no_reader_split)
     range_conc = source.range_concurrency
     corpus_info = {}
     if footers:
@@ -1067,9 +1078,13 @@ def _main(argv=None):
             "max_files": args.max_files,
             "prefetch": args.prefetch,
             "workers": args.workers if args.prefetch else 0,
-            # reader count actually used: min(prefetch, workers, files); 0 when
-            # nothing reads ahead (prefetch 0)
+            # reader processes actually used (0 when nothing reads ahead: prefetch 0):
+            # min(prefetch, workers, files), or more for a filtered run's split
             "readers": source.readers if args.prefetch else 0,
+            # concurrent downloads and files in flight (the head included); without
+            # the split: readers and prefetch
+            "downloads": source.downloads if args.prefetch else 0,
+            "window": source.window if args.prefetch else 0,
             # process (prefetch > 0) or inline (prefetch 0)
             "reader": source.reader,
             # split for reader processes; n/a for the inline reader

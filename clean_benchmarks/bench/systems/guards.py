@@ -9,7 +9,7 @@ import numpy as np
 
 from bench.record import schema
 from bench.data.sources import (NATIVE_CHUNKS_IN_FLIGHT, PRELOAD_BUFFER_BYTES, preload_batch_rows,
-                          preload_workers, reader_pool_threads, usable_cpu_count)
+                          preload_workers, reader_layout, usable_cpu_count)
 from bench.systems import cuvs_engine, pylate_engine, spare_engine
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
@@ -172,19 +172,25 @@ def verify_memory_guard(args, files, footers, d, nq, host_dtype):
         transient = native_read_bytes(files, footers, d, stored) + (
             values * held if held != stored else 0)
     else:
-        readers = min(args.prefetch, args.workers, len(files))
+        # filtered reads split each file's download from its filter: more files in
+        # flight (ParquetSource's window) and more reader processes, the same reads
+        # at once (downloads)
+        _, processes, window = reader_layout(
+            args.prefetch, args.workers, len(files),
+            split=bool(getattr(args, "filter_config", None))
+            and not getattr(args, "no_reader_split", False))
         widened = values * held if held != stored else 0
         # --h2d-overlap / --d2h-overlap: one more slot each (the consumer
         # also holds the block uploading ahead / whose copy back is in
         # flight: ParquetSource's extra_slots)
-        ring = (min(args.prefetch, len(files)) + 1 + overlap_extra_slots(args)) \
+        ring = (min(window, len(files)) + 1 + overlap_extra_slots(args)) \
             * values * held
-        # one read in flight per reader, straight into its slot unless a host
-        # widen comes first (then its widened copy too); own pools, kept until
-        # the readers are closed
-        cpu, _ = reader_pool_threads(0, 0, readers, "split")
-        reader_bytes = sum(native_read_bytes(files, footers, d, stored, slot=not widened)
-                           + widened for _ in cpu)
+        # each reader process reads one file at a time, straight into its slot
+        # unless a host widen comes first (then its widened copy too), and keeps
+        # that read's buffers in its own pools until the readers are closed: so
+        # every process counts, not only the ones downloading at once
+        reader_bytes = processes * (native_read_bytes(files, footers, d, stored,
+                                                      slot=not widened) + widened)
     context = CUDA_HOST_ALLOWANCE if args.backend in ("gpu", "cuvs") else 0
     cosine = getattr(args, "metric", "ip") == "cosine"
     # the backend's host cosine scratch (NormScratch): an fp32 buffer of the

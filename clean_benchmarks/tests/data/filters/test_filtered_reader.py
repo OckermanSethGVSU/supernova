@@ -121,12 +121,16 @@ def test_native_filter_columns_come_from_rust_fetch(fcorpus):
             assert b.info.get("native_etag")
 
 
-def test_masks_keep_their_slot_alive(fcorpus):
+@pytest.mark.parametrize("split", [False, True], ids=["no-split", "split"])
+def test_masks_keep_their_slot_alive(fcorpus, split):
     """A FilterBlock held after its vectors are dropped must not be overwritten
     by later files (masks and vectors share one slot base)."""
     path, payloads, vecs = fcorpus
-    with ParquetSource(path, column="embedding", prefetch=2, workers=2,
-                       filter_job=job("per_query")).start() as src:
+    # split: one download, two processes and a window of two, so the ring has fewer
+    # slots than there are files and must grow around the held block
+    n = 1 if split else 2
+    with ParquetSource(path, column="embedding", prefetch=n, workers=n,
+                       filter_job=job("per_query"), reader_split=split).start() as src:
         it = iter(src)
         b0 = next(it)
         f0 = b0.filter
@@ -136,6 +140,7 @@ def test_masks_keep_their_slot_alive(fcorpus):
         for b in it:
             del b
         assert np.array_equal(f0.masks, snapshot)
+        assert src.reader_split == split
         assert src.ring.grown >= 1  # the held slot was not reused: the ring grew
         del f0
         gc.collect()
