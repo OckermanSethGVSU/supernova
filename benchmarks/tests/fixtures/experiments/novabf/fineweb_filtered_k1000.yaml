@@ -59,6 +59,6 @@ searches:
       must:
         - {field: text, match_text: health}
 params:
-  io_workers: ${NOVABF_IO_WORKERS:-16}
-  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC:-128}
-  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB:-16}
+  io_workers: ${NOVABF_IO_WORKERS}
+  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}
+  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB}

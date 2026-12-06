@@ -33,7 +33,8 @@ systems:             # round-1 order
     # stock nova-bf: no NOVABF_RANGED_CONC override
     config: ../novabf/coyo_ve_k1000.yaml
   faiss: {system: faiss, preset: stock}     # stock faiss.knn_gpu
-  cuvs: {system: cuvs, preset: stock}       # stock cuVS brute force, cuVS's own recipe
+  # stock cuVS brute force, each file's results merged on the host (its merge sweep's winner)
+  cuvs: {system: cuvs, preset: stock, cuvs_merge: host}
 # legs write <this>/<run id>/<tag>
 novabf_output: ${WRITE}
 # e2e: the cold first nova-bf process (Triton + CUDA JIT caches cleared, no
