@@ -57,17 +57,28 @@ def test_the_experiments_exist():
                      "dense_pubmed", "filtered_structured", "filtered_text"}
 
 
-def test_fineweb_filtered_io_defaults_are_novabf_own():
-    """with the env unset, the params block expands to nova-bf's own config defaults."""
-    import yaml
-    pytest.importorskip("nova_bf")
-    from nova_bf.config import ParamsConfig   # the defaults' home
-    from bench.data.filters.search import _expand_env
-    c = yaml.safe_load(_expand_env(open(os.path.join(EXP, "novabf", "fineweb_filtered_k1000.yaml")).read()))
-    fields = ParamsConfig.model_fields
-    for k in ("io_workers", "rust_fetch_concurrency", "rust_fetch_part_mib"):
-        assert int(c["params"][k]) == fields[k].default, k
-    assert "id_column" not in c["corpus"] and c["queries"]["id_column"] == "query_id"
+@pytest.mark.parametrize("path", sorted(glob.glob(os.path.join(EXP, "*", "*.yaml"))))
+def test_a_novabf_leg_sets_every_variable_its_config_needs(path, tmp_path):
+    """nova-bf's configs take their corpus, queries, output and io values from the leg, with no
+    fallback of their own: every runnable experiment's nova-bf leg must set each ${NOVABF_*}
+    its config references without a default."""
+    import re
+    from bench import leg
+    try:
+        e = E.load(path)
+    except E.ExperimentError:
+        pytest.skip("not a runnable experiment file")
+    if E.placeholders(e):
+        pytest.skip("io still TODO: refused before any leg runs")
+    names = [n for n, sy in e["systems"].items() if sy["kind"] == "novabf"]
+    if not names:
+        pytest.skip("no nova-bf system")
+    for name in names:
+        search = e["searches"][0]["name"]
+        spec = leg.plan(e, search, name, 1, str(tmp_path))
+        text = open(spec["outputs"]["config"]).read()
+        need = set(re.findall(r"\$\{(NOVABF_[A-Z_]+)\}", text))
+        assert need <= set(spec["env_add"]), (name, sorted(need - set(spec["env_add"])))
 
 
 @pytest.mark.parametrize("over,msg", [
