@@ -116,6 +116,18 @@ def test_faiss_temp_mem_is_a_sweepable_knob_and_unset_changes_nothing(tmp_path):
     assert a1[i + 1] == "536870912" and a1[:i] + a1[i + 2:] == a0
 
 
+def test_a_local_corpus_path_gets_no_region_and_an_s3_one_keeps_it(tmp_path):
+    """The region is an S3 query parameter: on a local path it would become part of the file
+    name the harness lists."""
+    e = _exp("dense_coyo")
+    a = L.harness_args(e, e["searches"][0], e["systems"]["faiss"], str(tmp_path), "t")
+    url = a[a.index("--corpus") + 1]
+    assert url.startswith("s3://") and url.endswith("?region=us-east-1")
+    e = _exp("dense_coyo", ["corpus.path=/opt/dlocal/coyo/"])
+    a = L.harness_args(e, e["searches"][0], e["systems"]["faiss"], str(tmp_path), "t")
+    assert a[a.index("--corpus") + 1] == "/opt/dlocal/coyo/"
+
+
 def test_the_novabf_leg_runs_the_adapter_by_path():
     """not `-m` (which puts the cwd, the stage root, first on sys.path)."""
     exp = json.loads(E.dumps(E.finish(E.load_raw(os.path.join(FIX, "dense.yaml")),
@@ -794,3 +806,40 @@ def test_a_filtered_novabf_leg_reads_the_experiments_s3_corpus_with_its_region(t
     assert L.novabf_corpus_url({"corpus": {"path": "data/real", "region": "us-east-1"}}) == "data/real"
     assert L.novabf_corpus_url({"corpus": {"path": "s3://b/p/?region=eu-west-1",
                                            "region": "us-east-1"}}) == "s3://b/p/?region=eu-west-1"
+
+
+def _harness_window_args(exp, name, tmp_path):
+    a = L.harness_args(exp, exp["searches"][0], exp["systems"][name], str(tmp_path), "t")
+    return int(a[a.index("--prefetch") + 1]), int(a[a.index("--workers") + 1])
+
+
+def test_window_per_reader_sizes_only_the_harness_ring(tmp_path):
+    """unset: one ring slot per reader (both flags files_in_flight); set: slots =
+    window_per_reader x readers for the harness systems, and nova-bf's io_workers stays
+    files_in_flight (its own window is 2 x io_workers)"""
+    exp = _exp("dense_coyo")
+    assert exp["io"]["window_per_reader"] == 1
+    for name in ("faiss", "cuvs"):
+        assert _harness_window_args(exp, name, tmp_path) == (64, 64)
+    exp = _exp("dense_coyo", ["io.files_in_flight=32", "io.window_per_reader=2"])
+    for name in ("faiss", "cuvs"):
+        assert _harness_window_args(exp, name, tmp_path) == (64, 32)
+    nb = exp["systems"]["novabf"]
+    assert L.NOVABF_CONFIG_ENV["NOVABF_IO_WORKERS"](exp, nb["knobs"], L.leg_io(exp, nb)) == 32
+    spec = L.plan(exp, exp["searches"][0]["name"], "novabf", 1, str(tmp_path / "run"), dev=True)
+    assert spec["env_add"]["NOVABF_IO_WORKERS"] == "32"
+    assert not any("WINDOW" in k for k in spec["env_add"])
+    # a system's own prefetch knob still wins outright
+    exp["systems"]["faiss"]["knobs"]["prefetch"] = 5
+    assert _harness_window_args(exp, "faiss", tmp_path) == (5, 32)
+
+
+def test_window_per_reader_is_validated(tmp_path):
+    for bad in ("0", "1.5", "true"):
+        with pytest.raises(E.ExperimentError, match="io.window_per_reader"):
+            _exp("dense_coyo", [f"io.window_per_reader={bad}"])
+    # nova-bf ignores it, so a nova-bf system's own io may not set it
+    with pytest.raises(SB.SystemError_, match="harness systems only"):
+        SB.resolve("nb", {"system": "novabf", "config": "x.yaml", "io": {"window_per_reader": 2}})
+    r = SB.resolve("f", {"system": "faiss", "io": {"window_per_reader": 2}})
+    assert r["io"] == {"window_per_reader": 2}

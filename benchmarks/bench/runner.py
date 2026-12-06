@@ -532,11 +532,11 @@ def _common_args(ap):
 
 
 def launch_id_arg(v: str) -> str:
-    """`--launch-id`, the id `bench launch` gives a launch (<UTC>_<sha>[-N])."""
+    """`--launch-id`, the id `bench launch` gives a launch (<UTC>_<sha>-<6 hex>)."""
     import argparse
     from bench.launch import LAUNCH_ID_RE
     if not LAUNCH_ID_RE.fullmatch(v):
-        raise argparse.ArgumentTypeError(f"{v!r}: a launch id <UTC>_<sha>[-N] (bench launch's)")
+        raise argparse.ArgumentTypeError(f"{v!r}: a launch id <UTC>_<sha>-<6 hex> (bench launch's)")
     return v
 
 
@@ -567,8 +567,10 @@ def io_hint(exp: dict, ph: list[str]) -> str:
     """The pointer to the io sweep, for a refusal that lists io placeholders."""
     if not any(p.startswith("io.") for p in ph):
         return ""
+    tune = ("; or, dense, with the read-only I/O tune: `bench tune EXPERIMENT` prints the "
+            "YAML change" if exp.get("modality") == "dense" else "")
     return ("; pick the io values with an io sweep over io.* (a sweep file): "
-            "`bench sweep FILE`, then `bench sweep RUN_DIR --pick` prints the YAML change")
+            "`bench sweep FILE`, then `bench sweep RUN_DIR --pick` prints the YAML change" + tune)
 
 
 def _checks_before_run(exp, a) -> int:
@@ -679,8 +681,12 @@ def variant_checks(run_dir: str, names: list[str]) -> dict:
         # the run problems that name it, without the verdict lines already in bad
         # (run() lists each failed verdict as "<search> <system>: <fails>")
         own = tuple(f"{s} {n}: " for s in (c.get("searches") or {}))
+        # a skipped leg ("leg <tag> not checked: <its failures>") names only the variant in its
+        # tag: its failure text may name other systems (e.g. faiss::gpu in a cuVS error)
+        leg = lambda p: re.match(r"leg (\S+) not checked: ", p)   # noqa: E731
         why = list(bad.get(n, [])) + [p for p in c.get("problems") or []
-                                      if pat.search(p) and not p.startswith(own)]
+                                      if pat.search(leg(p).group(1) if leg(p) else p)
+                                      and not p.startswith(own)]
         if not seen.get(n):   # never given a verdict in any search
             why.append("never checked (every leg failed or was skipped)")
         out[n] = (not why, "; ".join(why)) if why or n not in warn else (True, "; ".join(warn[n]))
@@ -932,7 +938,8 @@ def pick(target: str, results: str = RESULTS) -> int:
             note = "  WITHIN NOISE: re-run the finalists at 3 rounds before picking" if d <= NOISE_FRAC else ""
             print(f"  {r['variant']}: {float(r['median_s']):.4f} s (+{100 * d:.1f} %){note}{inx(r)}")
         entry = dict(exp["systems"][win["variant"]])
-        knobs = {k: v for k, v in entry["knobs"].items()}
+        # gpu_memory_guard is a memory-sweep setting, never part of a system's chosen setup
+        knobs = {k: v for k, v in entry["knobs"].items() if k != "gpu_memory_guard"}
         y = {"system": entry["system"], "preset": entry["preset"], **{
             k: v for k, v in knobs.items()
             if k not in systems_base.SYSTEMS[entry["system"]].presets[entry["preset"]]

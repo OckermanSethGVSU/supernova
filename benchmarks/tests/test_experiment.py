@@ -454,3 +454,14 @@ def test_the_checks_list_the_corpus_as_the_harness_legs_do():
     assert load.search_args(e, e["searches"][0]).recursive is False
     e = _exp("dense_coyo")
     assert load.search_args(e, e["searches"][0]).recursive is True
+
+
+def test_a_window_per_reader_sweep_reaches_harness_systems_only(tmp_path):
+    """io.window_per_reader is a sweepable io key; the prefetch knob shadows it, and nova-bf
+    never takes it"""
+    _, v, _ = E.load_sweep(_sweep(tmp_path, "{system: cuvs, preset: stock}",
+                                  "{io.window_per_reader: [1, 2]}"))
+    assert [x["setting"] for x in v] == [{"io.window_per_reader": 1}, {"io.window_per_reader": 2}]
+    with pytest.raises(E.ExperimentError, match="shadowed by .*knob prefetch=2"):
+        E.load_sweep(_sweep(tmp_path, "{system: cuvs, preset: stock, prefetch: 2}",
+                            "{io.window_per_reader: [1, 2]}"))

@@ -140,7 +140,14 @@ def usable(run_dir, recs, tag, search, skipped):
         skipped.append({"leg": tag, "why": "no readable leg record"})
         return None
     if not rec.get("ok"):
-        skipped.append({"leg": tag, "why": "leg failed (summary lists it)"})
+        # the leg's own failure lines, so a sweep table names why a variant failed (e.g. out
+        # of GPU memory), not only that it did
+        why = "; ".join(str(f) for f in rec.get("failures") or []) or "no reason recorded"
+        # it reaches checks.json and the sweep table (records that may be shared): private paths in placeholder
+        # form, this machine's home as ~
+        from bench import paths
+        why = paths.home_masked(paths.mask(why))
+        skipped.append({"leg": tag, "why": f"leg failed (summary lists it): {why}"})
         return None
     rec = dict(rec)
     if rec.get("kind") == "novabf":

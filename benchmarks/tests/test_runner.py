@@ -249,6 +249,8 @@ def test_an_io_placeholder_points_at_the_io_sweeps(name):
     e = E.load(E.path_of(name))
     hint = runner.io_hint(e, ["io.files_in_flight = 'TODO'"])
     assert "an io sweep over io.*" in hint and "--pick" in hint
+    # the read-only I/O tune is offered for dense only (it refuses the other modalities)
+    assert ("`bench tune EXPERIMENT`" in hint) is (e["modality"] == "dense")
     assert runner.io_hint(e, ["queries.nq = 'TODO'"]) == ""
 
 
@@ -367,7 +369,7 @@ def test_an_s3_listing_is_never_sent_with_placeholder_or_absent_credentials(monk
     assert "skipped" in d["corpus"]["error"] and "skipped" in d["queries"]["error"]
 
 
-LID = "20261120T100000Z_bbbbbbb"
+LID = "20261120T100000Z_bbbbbbb-0a1b2c"
 
 
 def test_bench_run_and_sweep_record_the_launch_id(tmp_path, monkeypatch):

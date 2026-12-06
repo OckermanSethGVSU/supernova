@@ -90,6 +90,16 @@ def warm_probe(fs, path, *a, **kw):
     return x
 
 
+def client_threads_probe(fs, path, *a, **kw):
+    """``read_file``, plus the runtime threads this (reader) process makes its
+    rust_fetch Clients with, in ``rec["client_threads"]``."""
+    x = sources.read_file(fs, path, *a, **kw)
+    rec = kw.get("rec")
+    if rec is not None:
+        rec["client_threads"] = sources._CLIENT_THREADS
+    return x
+
+
 def combine_spy(fs, path, *a, **kw):
     """``read_file``, plus how many times it called
     ``sources._combine_chunks`` (``rec["combines"]``) and whether the block it

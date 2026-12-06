@@ -329,6 +329,13 @@ def parse_args(argv=None):
                          "d2h_s / engine_gap_s / sync_wait_s / sync_waits are "
                          "left empty. Do not mix with events-on rows in one "
                          "comparison, nor engines measured in different modes")
+    ap.add_argument("--no-gpu-memory-guard", action="store_true",
+                    help="GPU backends, for memory sweeps: do not refuse a run whose "
+                         "device-memory estimate (the --h2d-overlap and cuVS device-merge "
+                         "guards) exceeds the GPU's free memory; run it and let the library "
+                         "decide (a real out-of-memory fails the run). The estimate is still "
+                         "made and printed (a gpu_memory_guard: line, only in this mode). "
+                         "Host-RAM guards stay on")
     ap.add_argument("--omp-threads", type=int, default=None,
                     help="faiss.omp_set_num_threads (default or 0: faiss's current); "
                          "does NOT size Arrow's pool")
@@ -1057,14 +1064,24 @@ def _main(argv=None):
     try:
         # start the readers before any pass; inside the try so a failed start is cleaned up
         source.start()
+        gpu_guards = []
         if args.h2d_overlap:
-            guards.overlap_gpu_memory_guard(args, backend, source, nq, dtype)
+            gpu_guards.append(guards.overlap_gpu_memory_guard(args, backend, source, nq, dtype))
         if cuvs_device:
             # the id dtype of cuVS's recipe (utils.neighbor_index_accumulator_dtype): from the
             # corpus rows, read from the footers before any pass
             foot_all = source.read_footers()
             backend.n_base = sum(foot_all[r.path].num_rows for r in source.files)
-            guards.cuvs_device_merge_guard(args, backend, source, nq, dtype)
+            gpu_guards.append(guards.cuvs_device_merge_guard(args, backend, source, nq, dtype))
+        gpu_guards = [g for g in gpu_guards if g]
+        if gpu_guards and args.no_gpu_memory_guard:
+            # guard off (a memory sweep): the estimates, before any pass, for the leg record
+            # (also for a run that later fails), to compare with what the library actually
+            # did. With the guard on nothing is printed: the default run is unchanged
+            import json
+            print("gpu_memory_guard: " + json.dumps({"mode": "off", "guards": gpu_guards},
+                                                    sort_keys=True), flush=True)
+        if cuvs_device:
             # compile CuPy's merge kernels untimed, before the first pass
             setup_s += backend.warm_merge()
         reader_pools = getattr(source, "reader_pa_threads_effective", (None, None))

@@ -87,3 +87,17 @@ def test_pubmed_prep_writes_the_queries_and_a_gt_keyed_by_snippet_id(tmp_path):
     lines = "\n".join(PS.node_prep(e))
     assert "prep_queries_pubmed.py" in lines and lines.rstrip().endswith("progress.log")
     assert "gt" not in e["checks"]   # written by prep for the dataset, not read by the checks
+
+
+@pytest.mark.parametrize("name", ["dense_pes2o", "sparse_fineweb"])
+def test_a_prep_arg_naming_a_staged_file_is_written_under_the_launchs_stage(name):
+    """an arg that names a prep.stage `path:` reaches the script as $W/<path>, this launch's
+    staged copy, so it does not depend on the job's current directory"""
+    e = _exp(name, ["corpus.path=s3://DUMMY/corpus/", "queries.nq=1000"] if name == "sparse_fineweb" else [])
+    staged = {d["path"] for d in e["prep"]["stage"]}
+    named = [x for x in e["prep"]["queries"]["args"] if x in staged]
+    assert named, e["prep"]
+    line = PS.node_prep(e)[1]
+    words = line.split()
+    for p in named:
+        assert f"$W/{p}" in words and p not in words, line

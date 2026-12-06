@@ -104,7 +104,7 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
     for f in ("task.yaml", "staged_files.txt", "STAGED", "launch.json", "sky_command.txt"):
         assert os.path.isfile(os.path.join(d, f)), f
     assert calls(log) == []                                    # nothing reached sky / rsync / aws
-    # SkyPilot uploads the workdir minus its .gitignore patterns; the stage's .skyignore (no
+    # SkyPilot uploads a directory minus its .gitignore patterns; the stage's .skyignore (no
     # patterns) replaces them, so the gitignored paths file reaches the node
     st = os.path.join(d, "stage")
     assert os.path.isfile(os.path.join(st, "experiments", "local_paths.env"))
@@ -121,11 +121,16 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
     assert [d["path"] for d in rec["data"]] == [d["path"] for d in rec["prep"]["stage"]]
     cmd = rec["sky_command"]
     assert cmd[:6] == ["sky", "launch", "-d", "-y", "-c", L.cluster_name({"name": name})]
-    assert "--use-spot" not in cmd and "-i" not in cmd and "--workdir" in cmd
+    assert "--use-spot" not in cmd and "-i" not in cmd and "--workdir" not in cmd
+    # the stage goes to this launch's own directory on the node, and the job runs from there
+    own = f"~/stages/{rec['launch_id']}"
+    assert rec["remote_stage"] == own and t["file_mounts"] == {own: st}
+    assert "sky_workdir" not in open(os.path.join(d, "task.yaml")).read()
     run = t["run"]
+    assert run.splitlines()[1].startswith(f"W={own}; ")
     line = L.extract_run_line(open(os.path.join(d, "task.yaml")).read())
     assert line == rec["run_line"]
-    assert line.startswith("cd ~/sky_workdir && bash env/paper_run.sh --run-dir ~/res/paper_run_$(date")
+    assert line.startswith(f"cd {own} && bash env/paper_run.sh --run-dir ~/res/paper_run_$(date")
     rel = os.path.relpath(E.path_of(name), CB)   # the launcher names the file relative to benchmarks
     assert f" python -m bench run {rel} --launch-id {rec['launch_id']} --results ~/res" in line
     assert run.index("pip install") < run.index(L.RUN_BEGIN)   # build before the launcher
@@ -171,6 +176,73 @@ def test_placeholders_refused_and_a_sweep_launches_with_job_sweep(tmp_path):
             "--results ~/res") in rec["run_line"]
 
 
+def test_a_tune_launches_with_job_tune_and_io_todos_allowed(tmp_path):
+    """--job tune: io TODOs are what it measures (allowed), the run line is `bench tune`, the
+    results go under tune/<exp>; what bench tune refuses is refused before any node"""
+    p = bench("launch", E.path_of("dense_pubmed"), "--job", "tune", "--dry-run", "--allow-dirty",
+              "--results", str(tmp_path))
+    assert p.returncode == 0, p.stderr
+    ld, = glob.glob(str(tmp_path / "tune" / "dense_pubmed" / "launch" / "*"))
+    rec = json.load(open(os.path.join(ld, "launch.json")))
+    assert rec["job"] == "tune" and rec["results_dir"] == "tune/dense_pubmed"
+    rel = os.path.relpath(E.path_of("dense_pubmed"), CB)
+    assert (f" python -m bench tune {rel} --launch-id {rec['launch_id']} --results ~/res"
+            in rec["run_line"])
+    for args, want in (([E.path_of("sparse_pubmed")], "not tuned here"),
+                       ([E.path_of("dense_coyo"), "--set", "queries.nq=TODO"], "queries.nq"),
+                       ([os.path.join(EXP, "sweeps", "filtered_structured_io.yaml")], "--job sweep")):
+        p = bench("launch", *args, "--job", "tune", "--dry-run", "--allow-dirty",
+                  "--results", str(tmp_path / "x"))
+        assert p.returncode == 2 and want in p.stderr, (args, p.stderr)
+    assert not os.path.exists(tmp_path / "x")
+
+
+def test_a_tune_launch_carries_its_flags_and_skips_the_query_prep(tmp_path):
+    """--tune-args reaches the node's `bench tune` line (checked by its parser first), and a
+    tune neither stages data nor prepares queries; run launches keep both"""
+    path = E.path_of("dense_pes2o")
+    args = "--within 0.05 --max-files 64 --seed 3 -- --prefetch 8 16"
+    p = bench("launch", path, "--job", "tune", "--dry-run", "--allow-dirty", "--results",
+              str(tmp_path / "t"), "--set", "protocol.rounds=5", "--tune-args", args)
+    assert p.returncode == 0, p.stderr
+    ld, = glob.glob(str(tmp_path / "t" / "tune" / "dense_pes2o" / "launch" / "*"))
+    rec = json.load(open(os.path.join(ld, "launch.json")))
+    assert rec["job_args"] == args.split() and rec["data"] == []
+    assert rec["run_line"].endswith(f"--set protocol.rounds=5 {args} 2>&1 | "
+                                    f"tee ~/stages/{rec['launch_id']}/run.log")
+    task = open(os.path.join(ld, "task.yaml")).read()
+    assert "STEP queries" not in task and L.extract_run_line(task) == rec["run_line"]
+    # the same line, run locally, is the tune it asks for (5 passes from protocol.rounds)
+    rel = os.path.relpath(path, CB)
+    q = bench("tune", rel, "--set", "protocol.rounds=5", *args.split()[:6], "--dry-run", "--",
+              "--prefetch", "8", "16")
+    assert q.returncode == 0, q.stderr
+    for want in ("--passes 5", "--within 0.05", "--max-files 64", "--seed 3", "--prefetch 8 16"):
+        assert want in q.stdout, want
+    # a run launch of the same experiment still prepares its queries
+    p = bench("launch", path, "--dry-run", "--allow-dirty", "--results", str(tmp_path / "r"))
+    assert p.returncode == 0, p.stderr
+    ld, = glob.glob(str(tmp_path / "r" / "dense_pes2o" / "launch" / "*"))
+    assert "STEP queries" in open(os.path.join(ld, "task.yaml")).read()
+    # bad tune flags, or tune flags on another job, are refused before any node
+    for extra, want in ((["--job", "tune", "--tune-args=--no-such-flag"], "not valid flags"),
+                        (["--job", "tune", "--tune-args=--within 2"], "not valid flags"),
+                        (["--job", "tune", "--tune-args=-- --prefetch x"], "not valid flags"),
+                        (["--job", "tune", "--tune-args=-- --no-such-io-flag"], "not valid flags"),
+                        (["--job", "tune", "--tune-args=--results /tmp/x"], "--results is not allowed"),
+                        (["--job", "tune", "--tune-args=--res /tmp/x"], "--results is not allowed"),
+                        (["--job", "tune", "--tune-args=--out /tmp/x"], "--out is not allowed"),
+                        (["--job", "tune", "--tune-args=--set queries.nq=5"], "bench launch's own --set"),
+                        (["--job", "tune", "--tune-args=--dry-run"], "--dry-run is not allowed"),
+                        (["--job", "tune", f"--tune-args=--launch-id {LID}"], "--launch-id is not allowed"),
+                        (["--job", "tune", "--tune-args=-- --out /tmp/y"], "io_tune flag --out"),
+                        (["--tune-args=--within 0.05"], "--job tune")):
+        p = bench("launch", path, "--dry-run", "--allow-dirty", "--results", str(tmp_path / "x"),
+                  *extra)
+        assert p.returncode == 2 and want in p.stderr, (extra, p.stderr)
+    assert not os.path.exists(tmp_path / "x")
+
+
 def test_s3_writes_outside_the_out_prefix_are_refused(tmp_path):
     p = bench("launch", E.path_of("dense_coyo"), "--dry-run", "--allow-dirty",
               "--set", "novabf_output=${READ}/coyo", "--results", str(tmp_path))
@@ -202,8 +274,9 @@ def test_spot_is_refused(tmp_path, monkeypatch):
 
 
 def test_a_launch_calls_sky_follows_the_job_and_syncs_back(tmp_path, fake_cloud):
-    """The real (non dry-run) path, with sky / rsync faked: the old `sky launch -d -y -c ...
-    --workdir STAGE --secret ...` command, `sky logs`, then the three rsyncs."""
+    """The real (non dry-run) path, with sky / rsync faked: `sky launch -d -y -c ... TASK
+    --secret ...` (the stage is the task's file mount, no --workdir), `sky logs`, then the
+    three rsyncs."""
     env, log = fake_cloud
     res = tmp_path / "res"
     p = bench("launch", E.path_of("dense_coyo"), "--allow-dirty", "--results", str(res),
@@ -212,7 +285,7 @@ def test_a_launch_calls_sky_follows_the_job_and_syncs_back(tmp_path, fake_cloud)
     c = calls(log)
     d = glob.glob(str(res / "dense_coyo" / "launch" / "*"))[0]
     assert c[0][:7] == ["sky", "launch", "-d", "-y", "-c", "bench-dense-coyo", os.path.join(d, "task.yaml")]
-    assert c[0][7:] == ["--workdir", os.path.join(d, "stage"), "--secret", "AWS_ACCESS_KEY_ID",
+    assert c[0][7:] == ["--secret", "AWS_ACCESS_KEY_ID",
                         "--secret", "AWS_SECRET_ACCESS_KEY", "--secret", "AWS_SESSION_TOKEN"]
     assert c[1] == ["sky", "logs", "bench-dense-coyo"]
     assert [x[0] for x in c[2:]] == ["rsync"] * 3
@@ -266,6 +339,35 @@ def test_a_clean_commit_is_staged_by_git_archive(scratch_repo, tmp_path):
     st = L.stage_code({"name": "dense_coyo"}, str(tmp_path / "s3"), "HEAD", allow_dirty=True)
     assert st["dirty"] and any("sources.py" in x for x in st["dirty_paths"])
     assert (tmp_path / "s3" / "bench" / "data" / "sources.py").read_text() == "X = 2\n"
+
+
+def test_a_git_ignored_sweep_file_is_staged(scratch_repo, tmp_path):
+    """Sweep files are local-only (git-ignored); a sweep launch runs one by its path, so the
+    stage must carry experiments/sweeps/ from the working tree, with its hash recorded."""
+    cb = scratch_repo / "benchmarks"
+    (scratch_repo / ".gitignore").write_text("/benchmarks/experiments/sweeps/\n")
+    g = ["git", "-C", str(scratch_repo)]
+    subprocess.run(g + ["add", ".gitignore"], check=True)
+    subprocess.run(g + ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
+    (cb / "experiments" / "sweeps").mkdir()
+    (cb / "experiments" / "sweeps" / "sw.yaml").write_text("sweep: x\n")
+    st = L.stage_code({"name": "dense_coyo"}, str(tmp_path / "s"), "HEAD", allow_dirty=False)
+    assert st["dirty"] is False
+    assert (tmp_path / "s" / "experiments" / "sweeps" / "sw.yaml").read_text() == "sweep: x\n"
+    assert "experiments/sweeps/sw.yaml" in st["local_dirs"]["experiments/sweeps"]["files"]
+
+
+def test_the_retired_s8_dir_is_not_staged(scratch_repo, tmp_path):
+    """s8/ (git-ignored, local-only) stays on this machine: a stage never ships it"""
+    cb = scratch_repo / "benchmarks"
+    (scratch_repo / ".gitignore").write_text("/benchmarks/s8/\n")
+    g = ["git", "-C", str(scratch_repo)]
+    subprocess.run(g + ["add", ".gitignore"], check=True)
+    subprocess.run(g + ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
+    (cb / "s8").mkdir()
+    (cb / "s8" / "x.yaml").write_text("name: x\n")
+    st = L.stage_code({"name": "dense_coyo"}, str(tmp_path / "s"), "HEAD", allow_dirty=False)
+    assert not (tmp_path / "s" / "s8").exists() and "s8" not in st["local_dirs"]
 
 
 def test_a_staged_patch_with_the_wrong_hash_is_refused(scratch_repo, tmp_path):
@@ -352,7 +454,7 @@ def test_manifest_fields_on_a_cpu_run(tmp_path_factory):
 # ---------------------------------------------------------------------------------------------
 # sync links only this launch's runs; a failed run fails the launch
 # ---------------------------------------------------------------------------------------------
-LAUNCH_ID = "20991119T000000Z_bbbbbbb"
+LAUNCH_ID = "20991119T000000Z_bbbbbbb-abc123"
 
 
 def _launch_dir(root, code_sha="c0de"):
@@ -411,7 +513,7 @@ def test_sync_fails_when_the_synced_run_failed_or_none_arrived(tmp_path, capsys)
     ld2 = os.path.join(root, "dense_coyo", "launch", "20991119T000000Z_ccccccc")
     shutil.copytree(ld, ld2)
     rec = json.load(open(os.path.join(ld2, "launch.json")))
-    json.dump({**rec, "launch_id": "20991119T000000Z_ccccccc"}, open(os.path.join(ld2, "launch.json"), "w"))
+    json.dump({**rec, "launch_id": "20991119T000000Z_ccccccc-abc123"}, open(os.path.join(ld2, "launch.json"), "w"))
     assert L.sync(ld2, runner=lambda c: 0) == 1                 # no run of THIS launch arrived
     assert "no run of this launch" in capsys.readouterr().err
 
@@ -436,7 +538,7 @@ def test_allow_dirty_refuses_another_rev(tmp_path):
     assert not os.listdir(tmp_path)
 
 
-LID = "20261120T100000Z_bbbbbbb"
+LID = "20261120T100000Z_bbbbbbb-0a1b2c"
 
 
 def test_the_run_line_passes_the_launch_id_as_an_argument():
@@ -476,52 +578,84 @@ def test_warnings_alone_are_not_a_failed_run(tmp_path):
     assert launch.run_verdict(str(tmp_path)) == []
 
 
-def test_stray_code_files_in_the_workdir_are_moved_not_deleted(tmp_path):
-    """the node's workdir keeps files from before the upload: every code file the stage does not
-    list moves to DEST (relative path kept); staged files, data and build trees stay."""
-    import subprocess
-    w = tmp_path / "w"
-    for rel in ("bench/a.py", "python/nova-bf/src/x.py", "benchmarks/run.sh", "data/q.parquet",
-                "nova-bf/rust_io/target/t.rs", "notes.txt"):
-        p = w / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("x\n")
-    (w / "STAGED_files.txt").write_text("bench/a.py\nSTAGED_files.txt\n")
-    dest = tmp_path / "stray"
-    r = subprocess.run([sys.executable, os.path.join(CB, "env", "stray_files.py"), str(w),
-                        str(w / "STAGED_files.txt"), str(dest)], capture_output=True, text=True)
-    assert r.returncode == 0 and "2 not in the stage" in r.stdout, r.stdout + r.stderr
-    assert sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()) == \
-        ["benchmarks/run.sh", "python/nova-bf/src/x.py"]
-    for kept in ("bench/a.py", "data/q.parquet", "nova-bf/rust_io/target/t.rs", "notes.txt"):
-        assert (w / kept).is_file(), kept
-    r = subprocess.run([sys.executable, os.path.join(CB, "env", "stray_files.py"), str(w),
-                        str(w / "STAGED_files.txt"), str(dest)], capture_output=True, text=True)
-    assert "stray code files: none" in r.stdout
+def _sky_node(home, task_paths):
+    """What SkyPilot does with these tasks on one cluster: at each submit, in order, copy every
+    local file mount source to its node path (adding and overwriting, never deleting, like its
+    rsync); a queued job reads the node only later, when it starts."""
+    for tp in task_paths:
+        for dst, src in yaml.safe_load(open(tp))["file_mounts"].items():
+            assert dst.startswith("~/")
+            shutil.copytree(src, os.path.join(home, dst[2:]), dirs_exist_ok=True)
 
 
-def test_the_stage_lists_its_own_files_and_move_strays_is_opt_in(tmp_path, fake_cloud):
-    """the stage always carries STAGED_files.txt; the job moves strays only with --move-strays,
-    right after reading the paths file and before the build."""
-    env, _ = fake_cloud
-    d = dry("dense_coyo", tmp_path / "res", env=env)
-    st = os.path.join(d, "stage")
-    listed = open(os.path.join(st, "STAGED_files.txt")).read().split()
-    assert "STAGED_files.txt" in listed and "bench/launch.py" in listed and "env/stray_files.py" in listed
-    run = yaml.safe_load(open(os.path.join(d, "task.yaml")))["run"].splitlines()
-    assert L.STRAY_LINE not in run
-    assert json.load(open(os.path.join(d, "launch.json")))["move_strays"] is False
-    e = E.load(E.path_of("dense_coyo"))
-    run = L.run_block(e, "experiments/dense/coyo.yaml", "run", [], move_strays=True).splitlines()
-    i = run.index(L.STRAY_LINE)
-    assert run[i - 1] == L.PATHS_LINE and "STEP build" in " ".join(run[i + 1:i + 3])
+def test_launches_queued_on_one_cluster_each_run_their_own_stage(tmp_path, fake_cloud):
+    """Two --no-wait launches onto one cluster, with different private paths and different
+    code, both submitted before either job starts: each job's run block and run line resolve
+    to a node directory holding that launch's own paths file, code and STAGED."""
+    env, log = fake_cloud
+    res = tmp_path / "res"
+    lds, tasks = [], []
+    for tag in ("a", "b"):
+        p = bench("launch", E.path_of("dense_coyo"), "--allow-dirty", "--no-wait", "--cluster",
+                  "bench-shared", "--results", str(res),
+                  env={**env, "BENCH_READ": f"s3://example-{tag}/datasets"})
+        assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
+        ld, = set(glob.glob(str(res / "dense_coyo" / "launch" / "*"))) - set(lds)
+        lds.append(ld)
+        # the second launch's code differs from the first's
+        open(os.path.join(ld, "stage", "bench", "which_launch.txt"), "w").write(tag + "\n")
+        tasks.append(os.path.join(ld, "task.yaml"))
+    sky = [c for c in calls(log) if c[0] == "sky"]
+    assert [c[1] for c in sky] == ["launch", "launch"] and all("--workdir" not in c for c in sky)
+    assert [c[6] for c in sky] == tasks
+    home = tmp_path / "node_home"
+    _sky_node(str(home), tasks)            # both submitted; neither job has started
+    for tag, ld, tp in zip(("a", "b"), lds, tasks):
+        rec = json.load(open(os.path.join(ld, "launch.json")))
+        t = yaml.safe_load(open(tp))
+        w = t["run"].splitlines()[1].split(";")[0]
+        assert w.startswith("W=~/")
+        cd = L.extract_run_line(open(tp).read()).split(" && ")[0]
+        assert cd == "cd " + w[2:]                      # the run line runs from the same stage
+        # and logs into it: a queued job never writes another launch's log
+        assert L.extract_run_line(open(tp).read()).endswith(f"| tee {w[2:]}/run.log")
+        node = os.path.join(str(home), w[len("W=~/"):])
+        paths = open(os.path.join(node, "experiments", "local_paths.env")).read()
+        assert f"s3://example-{tag}/datasets" in paths, paths
+        assert open(os.path.join(node, "bench", "which_launch.txt")).read() == tag + "\n"
+        assert open(os.path.join(node, "STAGED")).read() == open(os.path.join(ld, "STAGED")).read()
+        assert f"code sha256: {rec['code_sha']}" in open(os.path.join(node, "STAGED")).read()
+    assert len({yaml.safe_load(open(tp))["run"].splitlines()[1] for tp in tasks}) == 2
+
+
+def test_a_remote_stage_is_only_ever_a_launch_id_dir():
+    assert L.remote_stage(LID) == f"~/stages/{LID}"
+    for bad in ("x; rm -rf ~", LID.rsplit("-", 1)[0], LID + "0"):
+        with pytest.raises(L.LaunchError):
+            L.remote_stage(bad)
+
+
+def test_launches_in_the_same_second_get_distinct_ids(tmp_path, monkeypatch):
+    """different experiments and results roots launched in the same UTC second: distinct ids,
+    hence distinct stage directories on a shared node"""
+    monkeypatch.setattr(L, "_utc", lambda: "20261206T120000Z")
+    ids = []
+    for name, root in (("dense_coyo", "r1"), ("dense_pes2o", "r2")):
+        assert L.main([E.path_of(name), "--dry-run", "--allow-dirty", "--results",
+                       str(tmp_path / root)]) == 0
+        ld, = glob.glob(str(tmp_path / root / "*" / "launch" / "*"))
+        rec = json.load(open(os.path.join(ld, "launch.json")))
+        assert rec["launch_id"] == os.path.basename(ld) and L.LAUNCH_ID_RE.fullmatch(rec["launch_id"])
+        assert rec["launch_id"].startswith("20261206T120000Z_")
+        ids.append(rec["launch_id"])
+    assert ids[0] != ids[1] and L.remote_stage(ids[0]) != L.remote_stage(ids[1])
 
 
 def test_the_prewarm_step_runs_after_the_build_and_before_any_leg():
     """the job reads the env's shared libraries once after installing into it, before node prep
     and the bench command, so no leg pays the volume's first reads"""
     e = E.load(E.path_of("dense_coyo"))
-    run = L.run_block(e, "experiments/dense/coyo.yaml", "run", []).splitlines()
+    run = L.run_block(e, "experiments/dense/coyo.yaml", "run", [], LID).splitlines()
     pw = next(i for i, x in enumerate(run) if "STEP prewarm" in x)
     built = next(i for i, x in enumerate(run) if x.startswith('log "build $('))
     assert built < pw < run.index(L.RUN_BEGIN)

@@ -10,15 +10,17 @@ def test_help_lists_every_subcommand(capsys):
         cli.main(["--help"])
     assert e.value.code == 0
     out = capsys.readouterr().out
-    for name in ("run", "leg", "summarize", "sweep", "launch", "check", "plot", "verify"):
+    for name in ("run", "leg", "summarize", "sweep", "launch", "check", "plot", "verify", "tune"):
         assert name in out
-    assert "tune" not in out and "check-copies" not in out and "check-verify" not in out
+    assert "check-copies" not in out and "check-verify" not in out
 
 
-def test_tune_is_not_a_command(capsys):
-    with pytest.raises(SystemExit) as e:
-        cli.main(["tune", "x.yaml"])
-    assert e.value.code == 2 and "invalid choice: 'tune'" in capsys.readouterr().err
+def test_tune_dispatches_to_bench_tune(monkeypatch):
+    from bench import tune
+    seen = {}
+    monkeypatch.setattr(tune, "main", lambda argv: seen.setdefault("argv", argv) and 0)
+    assert cli.main(["tune", "x.yaml", "--dry-run"]) == 0
+    assert seen["argv"] == ["x.yaml", "--dry-run"]
 
 
 def test_check_passes_versions_and_args_through(monkeypatch):

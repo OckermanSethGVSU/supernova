@@ -23,7 +23,6 @@ from bench import paths
 
 CB = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REPO = os.path.dirname(CB)
-WORKDIR = "~/sky_workdir"   # SkyPilot's workdir on the node
 RES = "~/res"
 
 
@@ -49,13 +48,17 @@ def prep_source(p: str) -> str:
 # ---------------------------------------------------------------------------------------------
 def node_prep(exp: dict) -> list[str]:
     """The experiment's node-side data step as bash lines, from its `prep:` section. Runs before
-    the launcher, with the paper env activated."""
+    the launcher, with the paper env activated, in the task's run block ($W: this launch's own
+    stage on the node). An arg naming a prep.stage `path:` is written as $W/<path>, the file
+    this launch's stage ships, whatever the current directory is."""
     pr = exp.get("prep") or {}
-    act = f'( . {WORKDIR}/env/activate.sh && '
+    act = '( . $W/env/activate.sh && '
     if pr.get("queries"):   # dense: a bench/prep script splits queries and ground truth
         q = pr["queries"]
+        staged = {d["path"] for d in pr.get("stage") or []}
+        args = " ".join(f"$W/{x}" if x in staged else _word(x) for x in q["args"])
         return [f'log "STEP queries"',
-                f'{act}python {WORKDIR}/{q["script"]} {" ".join(_word(x) for x in q["args"])} ) '
+                f'{act}python $W/{q["script"]} {args} ) '
                 f'2>&1 | tee -a {RES}/progress.log']
     if exp["modality"] in ("sparse", "multivector") or pr.get("queries_src"):   # copy prep.queries_src to queries.path
         q = exp["queries"]["path"]

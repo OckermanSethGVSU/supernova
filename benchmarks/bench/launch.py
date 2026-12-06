@@ -1,4 +1,4 @@
-"""Launch experiments or sweeps on a SkyPilot node.
+"""Launch experiments, sweeps or I/O tunes on a SkyPilot node.
 
 Stages code from a git commit, prepares the node, runs the benchmark, and
 syncs results locally. Uncommitted changes require --allow-dirty.
@@ -12,6 +12,9 @@ Results are matched to their launch ID to avoid collecting stale runs.
 
 --dry-run stages code and generates launch files without starting a node.
 --no-wait launches without waiting; --sync retrieves results later.
+
+Several launches may share one cluster (--cluster C): SkyPilot queues their jobs, and each job
+runs its own stage (code and private path values), copied to ~/stages/<launch ID> on the node.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import hashlib
 import json
 import re
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -32,7 +36,7 @@ import io as _io
 from bench import experiment as experiment_mod
 from bench import paths as private_paths
 from bench.prep import steps as prep
-from bench.prep.steps import RES, WORKDIR
+from bench.prep.steps import RES
 
 CB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(CB)
@@ -46,19 +50,20 @@ STAGE_EXCLUDE_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
 STAGE_EXCLUDE_SUFFIX = (".so", ".pyc")
 STAGE_EXCLUDE_GLOB_DIRS = (".egg-info",)
 # local-only dirs (git-ignored) a stage ships when the working tree has them
-LOCAL_DIRS = ("s8",)
+LOCAL_DIRS = ("experiments/sweeps",)
 # the stage's .skyignore (see stage_code): no patterns, so SkyPilot uploads every staged file
 SKYIGNORE = "# written by bench launch: upload the whole stage (SkyPilot reads this, not .gitignore)\n"
 # code dirs named data/ (code_sha.py skips that name) and the test fixtures, each hashed as
 # its own root (must match env/paper_run.sh DATA_CODE_DIRS)
 DATA_CODE_DIRS = ("bench/data", "tests/data", "tests/fixtures")
+# Each launch's stage goes to its own directory on the node, STAGES/<launch id>, as a task
+# file mount (never SkyPilot's shared workdir). SkyPilot copies a task's files when the task is
+# submitted, but a job queued behind another only reads them when it starts: in one shared
+# directory a queued job would run the code and private paths of whichever launch was
+# submitted last.
+STAGES = "~/stages"
 # reads the private path values bench launch ships beside the code (unexported: the legs
 # never see them; the prep lines' ${READ} / ${WRITE} are filled in by this shell)
-# --move-strays (off by default): the upload never deletes, so a node's ~/sky_workdir can hold
-# code files from before it; with the flag they are moved aside first (env/stray_files.py), so
-# the node runs and hashes only the stage
-STRAY_LINE = ('( . $W/env/activate.sh && python $W/env/stray_files.py $W $W/STAGED_files.txt '
-              '~/sky_workdir_stray_$(date -u +%Y%m%dT%H%M%SZ) ) 2>&1 | tee -a ~/res/progress.log')
 PATHS_LINE = '. $W/experiments/local_paths.env || { log "FAIL no $W/experiments/local_paths.env (bench launch ships it)"; exit 1; }'
 RUN_BEGIN = "# --- run: env/paper_run.sh around bench (begin) ---"
 RUN_END = "# --- run (end) ---"
@@ -147,39 +152,59 @@ def prewarm_lines() -> list[str]:
             'log "prewarm $(( $(date +%s) - t0 ))s"']
 
 
-LAUNCH_ID_RE = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{7,40}|nogit)(?:-\d+)?")   # launch()'s ids
+LAUNCH_ID_RE = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{7,40}|nogit)-[0-9a-f]{6}")   # new_launch_id()'s
 
 
-def run_line(exp_rel: str, job: str, sets: list[str], launch_id: str | None = None) -> str:
-    """The job command: the stage's paper_run.sh around `python -m bench`.
-    `--launch-id ID` (launch() always passes one) is an argument of bench run / bench sweep,
-    never an environment variable: the run's manifest records it, sync matches it, and nothing
-    reaches the environment of paper_run.sh or the legs."""
+def new_launch_id(sha: str) -> str:
+    """<UTC>_<sha>-<6 random hex>. The random part keeps ids unique when launches of different
+    experiments, jobs or results roots start in the same second: the id names the launch's
+    directory on a shared node (remote_stage) and the runs sync matches to it."""
+    return f"{_utc()}_{sha}-{secrets.token_hex(3)}"
+
+
+def remote_stage(launch_id: str) -> str:
+    """This launch's own stage directory on the node."""
+    if not LAUNCH_ID_RE.fullmatch(launch_id):
+        raise LaunchError(f"launch id {launch_id!r}: not <UTC>_<sha>-<6 hex>")
+    return f"{STAGES}/{launch_id}"
+
+
+def remote_run_log(launch_id: str) -> str:
+    """This launch's job log on the node, inside its own stage: queued jobs never share it."""
+    return f"{remote_stage(launch_id)}/run.log"
+
+
+def run_line(exp_rel: str, job: str, sets: list[str], launch_id: str,
+             job_args: list[str] = ()) -> str:
+    """Build the benchmark command using the launch-specific staged directory.
+
+    Pass the launch ID through the CLI for manifest tracking and result sync,
+    keeping it out of the execution environment.
+    """
     setargs = "".join(f" --set {shlex.quote(a)}" for a in sets)
-    lid = ""
-    if launch_id is not None:
-        if not LAUNCH_ID_RE.fullmatch(launch_id):
-            raise LaunchError(f"launch id {launch_id!r}: not <UTC>_<sha>[-N]")
-        lid = f" --launch-id {launch_id}"
-    cmd = "sweep" if job == "sweep" else "run"
-    return (f"cd {WORKDIR} && bash env/paper_run.sh --run-dir {RES}/paper_run_$(date -u +%Y%m%dT%H%M%SZ) "
-            f"python -m bench {cmd} {exp_rel}{lid} --results {RES}{setargs} 2>&1 | tee ~/run.log")
+    w = remote_stage(launch_id)
+    cmd = job if job in ("sweep", "tune") else "run"
+    # Append tune arguments last since they may contain `--`.
+    extra = "".join(f" {shlex.quote(x)}" for x in job_args)
+    return (f"cd {w} && bash env/paper_run.sh --run-dir {RES}/paper_run_$(date -u +%Y%m%dT%H%M%SZ) "
+            f"python -m bench {cmd} {exp_rel} --launch-id {launch_id} --results {RES}{setargs}{extra} "
+            f"2>&1 | tee {remote_run_log(launch_id)}")
 
 
-def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str | None = None,
-              move_strays: bool = False) -> str:
+def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str,
+              job_args: list[str] = ()) -> str:
     """The task's `run:` script: setup, build, prewarm, node prep, then the job command
-    between markers."""
+    between markers. Everything runs from this launch's own stage on the node ($W)."""
     L = ["set -uo pipefail",
-         f"W={WORKDIR}; mkdir -p {RES} ~/data; cd $W",
+         f"W={remote_stage(launch_id)}; mkdir -p {RES} ~/data; cd $W",
          f'log() {{ echo "[$(date -u +%FT%TZ)] $*" | tee -a {RES}/progress.log; }}',
          PATHS_LINE,
-         *([STRAY_LINE] if move_strays else []),
          *build_lines(exp),
          *prewarm_lines(),
-         *prep.node_prep(exp),
+         # a tune reads the corpus only: no queries to prepare
+         *([] if job == "tune" else prep.node_prep(exp)),
          RUN_BEGIN,
-         run_line(exp_rel, job, sets, launch_id),
+         run_line(exp_rel, job, sets, launch_id, job_args),
          RUN_END]
     return "\n".join(L) + "\n"
 
@@ -193,9 +218,10 @@ def extract_run_line(task_yaml_text: str) -> str:
     return "\n".join(lines[i + 1:j])
 
 
-def task(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str | None = None,
-         move_strays: bool = False) -> dict:
-    """The SkyPilot task: env/node.yaml's keys plus the name and the generated run block."""
+def task(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str, stage: str,
+         job_args: list[str] = ()) -> dict:
+    """The SkyPilot task: env/node.yaml's keys plus the name, a file mount that copies the
+    local `stage` to this launch's own directory on the node, and the generated run block."""
     node = load_node()
     t = {"name": cluster_name(exp), "resources": copy.deepcopy(node["resources"])}
     if node.get("secrets"):
@@ -203,7 +229,8 @@ def task(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str | No
     for k in ("file_mounts", "envs", "num_nodes", "setup"):
         if node.get(k) is not None:
             t[k] = copy.deepcopy(node[k])
-    t["run"] = run_block(exp, exp_rel, job, sets, launch_id, move_strays)
+    t.setdefault("file_mounts", {})[remote_stage(launch_id)] = stage
+    t["run"] = run_block(exp, exp_rel, job, sets, launch_id, job_args)
     return t
 
 
@@ -222,8 +249,10 @@ def dump_task(t: dict) -> str:
     return head + yaml.dump(t, Dumper=_D, sort_keys=False, default_flow_style=False, width=200)
 
 
-def sky_command(task_path: str, cluster: str, stage: str, node: dict) -> list[str]:
-    cmd = ["sky", "launch", "-d", "-y", "-c", cluster, task_path, "--workdir", stage]
+def sky_command(task_path: str, cluster: str, node: dict) -> list[str]:
+    """`sky launch` of the task, detached. No --workdir: the stage travels as the task's own
+    file mount (see STAGES)."""
+    cmd = ["sky", "launch", "-d", "-y", "-c", cluster, task_path]
     for s in (node.get("secrets") or {}):
         cmd += ["--secret", s]
     return cmd
@@ -351,9 +380,10 @@ def stage_code(exp: dict, stage: str, rev: str, allow_dirty: bool) -> dict:
     # the private path values, beside the code (never through git; not in the code hash)
     with open(os.path.join(stage, os.path.relpath(private_paths.FILE, private_paths.CB)), "w") as f:
         f.write(private_paths.file_text(private_paths.values()))
-    # SkyPilot uploads the workdir minus what its .gitignore files exclude, and the stage's own
-    # .gitignore excludes the paths file just written. A .skyignore in the workdir replaces the
-    # .gitignore files: this one excludes nothing, so the whole stage reaches the node
+    # SkyPilot uploads a directory minus what its .gitignore files exclude, and the stage's own
+    # .gitignore excludes the paths file just written. A .skyignore at the top of the uploaded
+    # directory replaces the .gitignore files: this one excludes nothing, so the whole stage
+    # reaches the node
     with open(os.path.join(stage, ".skyignore"), "w") as f:
         f.write(SKYIGNORE)
     local = {d: ship_local_dir(stage, d) for d in LOCAL_DIRS}
@@ -495,8 +525,37 @@ def sweep_verdict(run_dir: str) -> list[str]:
     return out
 
 
+def tune_verdict(run_dir: str) -> list[str]:
+    """What failed in a synced I/O tune (empty means it passed): its tune.json must say exit 0
+    with a recommendation (bench tune's own exit rule)."""
+    try:
+        t = json.load(open(os.path.join(run_dir, "tune.json")))
+    except (OSError, ValueError) as exc:
+        return [f"no readable tune.json ({type(exc).__name__}: the tune did not finish)"]
+    out = []
+    if t.get("exit") != 0:
+        out.append(f"io_tune exit {t.get('exit')}")
+    if not t.get("recommended"):
+        out.append("no recommendation")
+    return out
+
+
+def tune_notes(run_dir: str) -> list[str]:
+    """What to flag in a synced I/O tune that still passed: its floor warnings (every floor
+    setting failed; the ceiling read below the pipeline)."""
+    try:
+        return list(json.load(open(os.path.join(run_dir, "tune.json"))).get("warnings") or [])
+    except (OSError, ValueError):
+        return []
+
+
+VERDICTS = {"run": run_verdict, "sweep": sweep_verdict, "tune": tune_verdict}
+NOTES = {"tune": tune_notes}   # flagged in the sync summary, never a failure
+
+
 def results_rel(rec: dict) -> str:
-    """Where a launch's runs go under the results root (and ~/res): <exp>, or sweeps/<sweep>."""
+    """Where a launch's runs go under the results root (and ~/res): <exp>, sweeps/<sweep>, or
+    tune/<exp>."""
     return rec.get("results_dir") or rec["experiment"]
 
 
@@ -505,13 +564,17 @@ def sync(launch_dir: str, runner=subprocess.call) -> int:
     Returns non-zero when an rsync failed or the synced run failed.
 
     A run launch's results are in ~/res/<exp>/, a `--job sweep` launch's in
-    ~/res/sweeps/<sweep file stem>/ (results_rel). A run belongs to this launch only when its
+    ~/res/sweeps/<sweep file stem>/, a `--job tune` launch's in ~/res/tune/<exp>/ (results_rel). A run belongs to this launch only when its
     manifest's `launch_id` matches (the run line passes `--launch-id`). Any other run, such as an earlier launch's on a reused
     cluster, is `not_this_launch`: never stamped, and it does not count as arrived."""
     rec = json.load(open(os.path.join(launch_dir, "launch.json")))
     cl = rec["cluster"]
     job = rec.get("job", "run")
     lid = rec.get("launch_id")
+    if not lid or not LAUNCH_ID_RE.fullmatch(lid):
+        # its run log and results are found by this id on the node (its own stage)
+        raise LaunchError(f"{launch_dir}: launch.json's launch_id {lid!r} is not a launch id of "
+                          "this launcher (<UTC>_<sha>-<6 hex>): its node layout cannot be synced")
     rel = results_rel(rec)
     node_dir = os.path.join(launch_dir, "node")
     os.makedirs(node_dir, exist_ok=True)
@@ -522,7 +585,7 @@ def sync(launch_dir: str, runner=subprocess.call) -> int:
     before = set(os.listdir(dest))
     cmds = [["rsync", "-a", src, dest + "/"],
             ["rsync", "-a", "--exclude", f"/{rel}/", f"{cl}:{RES}/", os.path.join(node_dir, "res") + "/"],
-            ["rsync", "-a", f"{cl}:run.log", os.path.join(node_dir, "run.log")]]
+            ["rsync", "-a", f"{cl}:{remote_run_log(lid)}", os.path.join(node_dir, "run.log")]]
     rcs = [runner(c) for c in cmds]
     runs = sorted(d for d in os.listdir(dest) if d != "launch" and
                   os.path.isfile(os.path.join(dest, d, "manifest.json")))
@@ -530,28 +593,34 @@ def sync(launch_dir: str, runner=subprocess.call) -> int:
     # or still on a reused cluster) is never stamped with this launch
     mine, others = [], []
     for d in runs:
-        (mine if lid and _manifest(os.path.join(dest, d)).get("launch_id") == lid
+        (mine if _manifest(os.path.join(dest, d)).get("launch_id") == lid
          else others).append(d)
     for d in mine:
         p = os.path.join(dest, d, "launch.json")
         if not os.path.exists(p):
             shutil.copy2(os.path.join(launch_dir, "launch.json"), p)
     problems = [f"rsync exit {r}: {' '.join(c)}" for c, r in zip(cmds, rcs) if r != 0]
-    if not lid:
-        problems.append("launch.json has no launch_id: no run can be matched to this launch")
     what = f"bench {job}"
     if not mine:
         problems.append(f"no run of this launch ({lid}) arrived in {dest} (the job died before "
                         f"`{what}` wrote one? see {os.path.join(node_dir, 'run.log')})"
                         + (f"; not this launch's: {', '.join(others)}" if others else ""))
-    verdict = sweep_verdict if job == "sweep" else run_verdict
+    verdict = VERDICTS.get(job, run_verdict)
+    notes = NOTES.get(job, lambda d: [])
+    warnings = []
     for d in mine:
         problems += [f"{d}: {x}" for x in verdict(os.path.join(dest, d))]
+        warnings += [f"{d}: {x}" for x in notes(os.path.join(dest, d))]
     with open(os.path.join(launch_dir, "synced.json"), "w") as f:
         json.dump({"rsync": cmds, "exit": rcs, "launch_id": lid, "runs": mine,
                    "new": [d for d in mine if d not in before],
-                   "not_this_launch": others, "problems": problems}, f, indent=1)
+                   "not_this_launch": others, "problems": problems, "warnings": warnings},
+                  f, indent=1)
     print(f"bench launch: synced into {dest} (rsync exits {rcs}); tear down with `sky down {cl}`")
+    if warnings:
+        print(f"bench launch: WARNING ({len(warnings)}, not failures):", file=sys.stderr)
+        for x in warnings:
+            print(f"  - {x}", file=sys.stderr)
     if problems:
         print(f"bench launch: the launched run FAILED ({len(problems)} problem(s)):", file=sys.stderr)
         for x in problems:
@@ -561,7 +630,7 @@ def sync(launch_dir: str, runner=subprocess.call) -> int:
 
 
 def _home_masked(x):
-    """A launch record with this machine's home directory written as ~ (the record is tracked)."""
+    """A launch record with this machine's home directory written as ~ (the record may be shared)."""
     home = os.path.expanduser("~").rstrip("/")
     if not home or home == "/":
         return x
@@ -585,12 +654,17 @@ def main(argv=None) -> int:
     ap.add_argument("--rev", default="HEAD", help="the commit staged (default HEAD)")
     ap.add_argument("--allow-dirty", action="store_true",
                     help="stage the working tree although it has uncommitted changes (recorded)")
-    ap.add_argument("--job", choices=["run", "sweep"], default="run",
-                    help="what the node runs under paper_run.sh: bench run EXPERIMENT (default) "
-                         "or bench sweep SWEEP")
+    ap.add_argument("--job", choices=["run", "sweep", "tune"], default="run",
+                    help="what the node runs under paper_run.sh: bench run EXPERIMENT (default), "
+                         "bench sweep SWEEP, or bench tune EXPERIMENT (read-only I/O tune)")
+    ap.add_argument("--tune-args", default=None, metavar="ARGS",
+                    help="--job tune: bench tune's own flags as one string, given with `=` (a "
+                         "value starting with -- needs it), e.g. "
+                         "--tune-args=\"--within 0.05 --max-files 64 -- --prefetch 8 16\" "
+                         "(passes: --set protocol.rounds=N)")
     ap.add_argument("--cluster", default=None, help="SkyPilot cluster name (default bench-<exp>)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                    help="passed to bench run / sweep on the node (and validated here)")
+                    help="passed to bench run / sweep / tune on the node (and validated here)")
     ap.add_argument("--data-src", action="append", default=[], metavar="KEY=PATH",
                     help="override a staged data source (a prep.stage entry's key)")
     ap.add_argument("--queries-src", default=None,
@@ -601,12 +675,13 @@ def main(argv=None) -> int:
     ap.add_argument("--results", default=RESULTS)
     ap.add_argument("--dry-run", action="store_true", help="write the task + file list, launch nothing")
     ap.add_argument("--no-wait", action="store_true", help="launch detached and return (sync later)")
-    ap.add_argument("--move-strays", action="store_true",
-                    help="first move code files in the node's workdir that the stage does not list "
-                         "to ~/sky_workdir_stray_<UTC>/ (env/stray_files.py; nothing is deleted)")
     a = ap.parse_args(argv)
     if a.sync:
-        return sync(a.sync)
+        try:
+            return sync(a.sync)
+        except LaunchError as exc:
+            print(f"bench launch: {exc}", file=sys.stderr)
+            return 2
     if not a.experiment:
         ap.error("an experiment file (or --sync LAUNCH_DIR)")
     # these flags are experiment values (prep:), passed on as --set so the node's `bench run`
@@ -615,6 +690,9 @@ def main(argv=None) -> int:
         a.set.append(f"prep.queries_src={a.queries_src}")
     if a.textscan:
         a.set.append("prep.textscan=true")
+    if a.tune_args is not None and a.job != "tune":
+        ap.error("--tune-args goes with --job tune")
+    a.job_args = shlex.split(a.tune_args or "")
     try:
         return launch(a)
     except (LaunchError, prep.PrepError, experiment_mod.ExperimentError) as exc:
@@ -638,9 +716,20 @@ def launch(a) -> int:
         if "sweep" in raw:
             raise LaunchError(f"{exp_rel}: a sweep file (launch it with --job sweep)")
         exp = experiment_mod.finish(raw, path)
-    ph = experiment_mod.placeholders(exp)
-    if ph:
-        raise LaunchError("placeholder value(s) (TODO): " + "; ".join(ph) + runner.io_hint(exp, ph))
+    if a.job == "tune":
+        # io TODOs are what a tune measures; anything else it refuses is refused here, before
+        # a node is started
+        from bench import tune as tune_mod
+        why = tune_mod.refusal(exp)
+        if why:
+            raise LaunchError(why)
+        tune_args_problem = tune_mod.launch_args_refusal(exp_rel, a.job_args)
+        if tune_args_problem:
+            raise LaunchError(f"--tune-args {a.tune_args!r}: {tune_args_problem}")
+    else:
+        ph = experiment_mod.placeholders(exp)
+        if ph:
+            raise LaunchError("placeholder value(s) (TODO): " + "; ".join(ph) + runner.io_hint(exp, ph))
     try:
         private_paths.check([exp, a.set])
         out = private_paths.expand(exp.get("novabf_output"))
@@ -670,20 +759,22 @@ def launch(a) -> int:
     dirty = dirty_paths(shipped_paths(exp))
     if dirty and not a.allow_dirty:   # refuse before anything is written
         stage_code(exp, None, a.rev, False)
-    launch_id = f"{_utc()}_{sha}"
-    # where bench run / bench sweep put the runs (and this launch's record)
-    rel = (exp["name"] if a.job == "run" else
-           "sweeps/" + os.path.splitext(os.path.basename(path))[0])
-    launch_dir = os.path.join(a.results, *rel.split("/"), "launch", launch_id)
-    n = 1
-    while os.path.exists(launch_dir):
-        n += 1
-        launch_dir = os.path.join(a.results, *rel.split("/"), "launch", f"{launch_id}-{n}")
-    launch_id = os.path.basename(launch_dir)
+    # where bench run / sweep / tune put the runs (and this launch's record)
+    rel = {"run": exp["name"], "tune": f"tune/{exp['name']}",
+           "sweep": "sweeps/" + os.path.splitext(os.path.basename(path))[0]}[a.job]
+    while True:
+        launch_id = new_launch_id(sha)
+        launch_dir = os.path.join(a.results, *rel.split("/"), "launch", launch_id)
+        if not os.path.exists(launch_dir):
+            break
     os.makedirs(launch_dir)
     stage = os.path.abspath(a.stage or os.path.join(launch_dir, "stage"))
     st = stage_code(exp, stage, a.rev, a.allow_dirty)
-    plan = prep.data_plan(exp, srcs)
+    if not os.path.isfile(os.path.join(stage, exp_rel)):
+        # the node runs the experiment by this path: a file neither tracked nor in LOCAL_DIRS
+        # would only fail there, after the node is paid for
+        raise LaunchError(f"{exp_rel}: not staged (git-ignored and outside {', '.join(LOCAL_DIRS)})")
+    plan = [] if a.job == "tune" else prep.data_plan(exp, srcs)   # a tune needs no staged data
     data_lines = [f"data {d['path']}: WOULD {d['how']} {d['source']} (dry run: not copied)"
                   for d in plan] if a.dry_run else prep.stage_data(stage, plan)
     csha = code_sha(stage)
@@ -696,29 +787,25 @@ def launch(a) -> int:
     with open(os.path.join(stage, "STAGED"), "w") as f:
         f.write(_home_masked("\n".join(staged) + "\n"))
     shutil.copy2(os.path.join(stage, "STAGED"), os.path.join(launch_dir, "STAGED"))
-    t = task(exp, exp_rel, a.job, a.set, launch_id, a.move_strays)
+    t = task(exp, exp_rel, a.job, a.set, launch_id, stage, a.job_args)
     task_path = os.path.join(launch_dir, "task.yaml")
     with open(task_path, "w") as f:
         f.write(dump_task(t))
-    # the stage's own file list, shipped with it: env/stray_files.py on the node moves aside any
-    # code file in the workdir that it does not name (not code itself: .txt)
-    files = sorted(staged_files(stage) + ["STAGED_files.txt"])
-    with open(os.path.join(stage, "STAGED_files.txt"), "w") as f:
-        f.write("\n".join(files) + "\n")
+    files = staged_files(stage)
     with open(os.path.join(launch_dir, "staged_files.txt"), "w") as f:
         f.write("\n".join(files + [f"{d['path']}  (data: {d['how']} of {d['source']})" for d in plan]
                           if a.dry_run else files) + "\n")
     cluster = a.cluster or cluster_name(exp)
-    cmd = sky_command(task_path, cluster, stage, node)
+    cmd = sky_command(task_path, cluster, node)
     with open(os.path.join(launch_dir, "sky_command.txt"), "w") as f:
         f.write(shlex.join(cmd) + "\n")
     rec = {"schema": 1, "experiment": exp["name"], "experiment_file": exp_rel,
-           "experiment_text": open(path).read(), "sets": a.set, "job": a.job, "results_dir": rel,
+           "experiment_text": open(path).read(), "sets": a.set, "job": a.job, "job_args": a.job_args, "results_dir": rel,
            "commit": st["commit"], "rev": a.rev, "dirty": st["dirty"], "dirty_paths": st["dirty_paths"],
-           "allow_dirty": a.allow_dirty, "move_strays": a.move_strays,
-           "stage_source": st["source"], "stage": stage,
+           "allow_dirty": a.allow_dirty,
+           "stage_source": st["source"], "stage": stage, "remote_stage": remote_stage(launch_id),
            "code_sha": csha, "stack_sha": stack_sha(os.path.join(stage, "env", "versions.env")),
-           "node": node, "cluster": cluster, "sky_command": cmd, "run_line": run_line(exp_rel, a.job, a.set, launch_id),
+           "node": node, "cluster": cluster, "sky_command": cmd, "run_line": run_line(exp_rel, a.job, a.set, launch_id, a.job_args),
            "data": plan, "prep": exp["prep"], "results_root": os.path.abspath(a.results), "dry_run": a.dry_run,
            "launch_id": launch_id, "paths": private_paths.record([exp, a.set]),
            "local_dirs": st["local_dirs"]}

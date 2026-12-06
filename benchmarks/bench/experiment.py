@@ -1,60 +1,70 @@
 """Experiment configuration schema and validation.
 
-Unknown keys are rejected. Experiments define what to measure; timing and
-execution are controlled by timing.py and leg.py.
+Unknown keys are rejected. Experiments define what to measure;
+timing.py and leg.py control execution and timing.
 
 Top-level fields:
 
-  name        str: results directory (results/<name>/)
-  modality    dense | sparse | multivector | filtered
-  corpus      {path, column, recursive: false, region: null}
-              Local or S3 path; local paths are relative to the repository root.
-  queries     {path, column, nq: null}
-              nq null: use the harness default.
-  search      {k, metric}  metric: ip | cosine (similarities, higher is better: what the systems
-              and the checks support)
-  io          {files_in_flight, gets, part_mib, read_mode, range_scope, chosen_from}: the
-              default for every system; a system's own `io:` overrides it key by key
-              Shared across systems; chosen_from identifies the I/O sweep.
-  threads     int, required: OMP threads for all systems (0 = the usable CPU count)
-  copies      {h2d, h2d_overlap, d2h, d2h_overlap}
-              Host<->GPU copy modes of the GPU harness systems. Default: pinned and
-              overlapped both ways (COPIES_DEFAULT); the file's values override it and a
-              system's own copy knobs override both (e.g. `h2d: pageable, h2d_overlap: false`).
-              The CPU references (cpu, masked) have no copies and never get these.
-  filter      {config}: nova-bf filter configuration (filtered only)
-  searches    [{name, systems, filter_search}]
-              Each search specifies its systems and initial execution order.
-  search_name str: default search name when searches is omitted
-  systems     {name: preset | {system, preset, knobs..., io, chosen_from}}
-              io: the system's own {files_in_flight, gets, part_mib, read_mode, range_scope}
-  novabf_output  str: nova-bf output directory or S3 prefix
-  e2e         {system, keep_cache: false, tiebreak}: cold end-to-end nova-bf run;
-              tiebreak {mode: ordinal | id, field} (id: ties ordered by that corpus field)
-  protocol    {rounds: 3}
-  checks      {mode: light, exact_scan: false, queries: 1000, light_ulps: 128,
-               expect_inexact: [system, ...]} (bench/verify/check.py)
-              mode: light (default: the systems' reported scores against each other, no corpus
-              read) | disputed (rescore the rows the systems disagree on in float64, filter
-              check) | exhaustive (disputed, plus every rank against the float64 reference).
-              exact_scan: true is the same as mode: exhaustive (an error with another mode).
-              light_ulps: light only: the allowance for one reported score, in float32 ULPs at
-              the query's largest |score|, where no float32 bound applies without corpus data.
-              queries: exact_scan only: how many queries (a seeded random sample, seed 0) get
-              the exhaustive rules: a positive integer (default 1000) or "all".
-              expect_inexact: systems judged and reported, never failing the run: names or
-              fnmatch patterns matched against system / sweep variant names ("*rerank-released*").
-  prep        Data preparation steps used by bench launch:
-              stage: files to copy or transform
-              queries: {script, args}
-              queries_src: optional query source URI
+  name          str: results directory (results/<name>/)
+  modality      dense | sparse | multivector | filtered
+  corpus        {path, column, recursive: false, region: null}
+                Local or S3 path. Local paths are relative to the repo root.
+  queries       {path, column, nq: null}
+                nq: query count; null uses the harness default.
+  search        {k, metric}
+                metric: ip | cosine (higher scores are better).
+  io            {files_in_flight, gets, part_mib, read_mode, range_scope,
+                 window_per_reader, chosen_from}
+                Shared I/O settings, overridden per key by each system.
+                chosen_from identifies the source I/O sweep.
+                files_in_flight: reader count (--workers / io_workers).
+                window_per_reader (default 1): harness ring slots per reader.
+                Harness prefetch = window_per_reader * files_in_flight.
+                nova-bf ignores this setting and uses 2 * io_workers.
+  threads       int: required OMP thread count (0 = all usable CPUs).
+  copies        {h2d, h2d_overlap, d2h, d2h_overlap}
+                GPU transfer settings. Default: pinned and overlapped in
+                both directions. System settings override experiment
+                settings, which override COPIES_DEFAULT.
+                Not applicable to CPU references (cpu, masked).
+  filter        {config}: nova-bf filter configuration (filtered only).
+  searches      [{name, systems, filter_search}]
+                Searches with their systems and initial execution order.
+  search_name   str: default search name when searches is omitted.
+  systems       {name: preset | {system, preset, knobs..., io, chosen_from}}
+                System configurations with optional I/O overrides.
+  novabf_output str: nova-bf output directory or S3 prefix.
+  e2e           {system, keep_cache: false, tiebreak}
+                Cold end-to-end nova-bf run.
+                tiebreak: {mode: ordinal | id, field}
+                ID-based ties are ordered by the specified corpus field.
+  protocol      {rounds: 3}
+  checks        {mode: light, exact_scan: false, queries: 1000,
+                 light_ulps: 128, expect_inexact: [system, ...]}
+                Verification settings (bench/verify/check.py):
+                  light: compare reported scores without reading the corpus.
+                  disputed: rescore disputed rows in float64 and check filters.
+                  exhaustive: disputed checks plus every rank against the
+                              float64 reference.
+                exact_scan: true is equivalent to mode: exhaustive and
+                cannot be combined with another mode.
+                queries: number of queries checked exhaustively, sampled
+                with seed 0; a positive integer or "all".
+                light_ulps: score tolerance in FP32 ULPs at each query's
+                largest absolute score (light mode only).
+                expect_inexact: system names or glob patterns that are
+                evaluated and reported but cannot fail verification.
+  prep          Data preparation for bench launch:
+                  stage: files to copy or transform.
+                  queries: {script, args}
+                  queries_src: optional query source URI.
 
 Sweep-only fields: base, sweep, subset.
 
-Paths expand ~ at execution, and the private S3 prefixes `${READ}` / `${WRITE}` too
-(bench/paths.py: their values are per experiment in experiments/local_paths.env, never in
-these files). Values containing "TODO" are accepted during validation but rejected by
-bench run.
+Paths expand ~ and ${READ}/${WRITE} at execution (bench/paths.py).
+Private S3 prefixes belong in experiments/local_paths.env, not experiment
+configs. Values containing "TODO" pass validation but cannot be executed
+by bench run.
 """
 
 
@@ -86,7 +96,8 @@ SECTIONS = {
     "queries": ({"path", "column"}, {"path", "column", "nq"}),
     "search": ({"k", "metric"}, {"k", "metric"}),
     "io": ({"files_in_flight", "gets", "part_mib"},
-           {"files_in_flight", "gets", "part_mib", "read_mode", "range_scope", "chosen_from"}),
+           {"files_in_flight", "gets", "part_mib", "read_mode", "range_scope", "window_per_reader",
+            "chosen_from"}),
     "copies": (set(), {"h2d", "h2d_overlap", "d2h", "d2h_overlap"}),
     "filter": ({"config"}, {"config"}),
     "protocol": (set(), {"rounds"}),
@@ -183,6 +194,9 @@ def validate(doc: dict, where: str = "") -> dict:
                 _int(e["io"][k], f"{where}io.{k}")
         e["io"].setdefault("read_mode", "native")
         e["io"].setdefault("range_scope", "total")
+        e["io"].setdefault("window_per_reader", 1)
+        if not _is_todo(e["io"]["window_per_reader"]):
+            _int(e["io"]["window_per_reader"], f"{where}io.window_per_reader")
     else:
         e["io"] = None
     # required: SkyPilot sets OMP_NUM_THREADS=1, and only this value resets the baselines' CPU
@@ -446,7 +460,16 @@ def finish(raw: dict, path: str) -> dict:
     """Validate a raw experiment and record its file and base chain (_file, _base)."""
     raw = dict(raw)
     bases = raw.pop("_base", [])
+    sweep = raw.pop("_sweep", False)
     e = validate(raw, where=f"{os.path.basename(path)}: ")
+    if not sweep:
+        # the GPU-memory guard is switched off by memory sweeps only: a run (or a tune) that
+        # skips it could report a point the guard would have refused
+        off = [n for n, sy in e["systems"].items() if sy["knobs"].get("gpu_memory_guard") == "off"]
+        if off:
+            raise ExperimentError(f"{path}: systems {off}: gpu_memory_guard: off is for "
+                                  "`bench sweep` only (a memory sweep, where the library "
+                                  "decides whether a point fits); remove it from this experiment")
     e["_file"] = os.path.abspath(path)
     e["_base"] = bases
     from bench import paths
@@ -468,7 +491,8 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
            named `<NAME>-<knob>-<value>[-<knob>-<value>...]`. Variants run in file order, each
            grid as itertools.product over its keys in file order; that list is round 1's
            order (timing.py rotates it). Knobs must be declared sweepable (systems/base.py).
-           A grid key `io.<key>` (files_in_flight, gets, part_mib, read_mode, range_scope)
+           A grid key `io.<key>` (files_in_flight, gets, part_mib, read_mode, range_scope,
+           window_per_reader)
            sets that `io:` value for the variant only, for any system and modality (nova-bf:
            only the keys its config takes from ${NOVABF_*}).
     The sweep runs on the same leg runner as a final run."""
@@ -565,6 +589,7 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
     elif raw.get("search_name"):
         exp["search_name"] = raw["search_name"]
     exp.pop("e2e", None)
+    exp["_sweep"] = True   # finish() allows sweep-only settings (gpu_memory_guard: off)
     own = _read_yaml(os.path.abspath(path)) if os.path.isfile(path) else {}
     # a sweep is one warm run per variant, unless the sweep file itself sets protocol.rounds
     # (the base's rounds are the paper run's, so they do not count) or keep_rounds is set
@@ -575,7 +600,8 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
 
 # the harness knobs that override an io key in the leg's args (leg.harness_args:
 # --read-mode / --prefetch / --workers take the knob's value over the io value)
-HARNESS_IO_SHADOW = {"files_in_flight": ("prefetch", "workers"), "read_mode": ("read_mode",)}
+HARNESS_IO_SHADOW = {"files_in_flight": ("prefetch", "workers"), "read_mode": ("read_mode",),
+                     "window_per_reader": ("prefetch",)}
 
 
 def io_shadow(spec, r: dict, ik: str, grid: dict) -> str | None:

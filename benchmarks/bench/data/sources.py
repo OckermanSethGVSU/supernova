@@ -738,6 +738,30 @@ def native_url(fs, path):
     raise ValueError(f"--read-mode native reads local paths and s3:// only, not {kind}")
 
 
+# Tokio threads per reader process. Limit to 2 to avoid CPU oversubscription.
+READER_CLIENT_THREADS = 2
+READER_CLIENT_THREADS_ENV = "BENCH_READER_CLIENT_THREADS"
+
+# Process-specific thread count, set by _reader_main.
+# None uses rust_fetch's default for inline reads and network tuning.
+_CLIENT_THREADS = None
+
+
+def reader_client_threads():
+    """Tokio threads for each reader process's Client: READER_CLIENT_THREADS, or
+    a positive integer from $BENCH_READER_CLIENT_THREADS."""
+    raw = os.environ.get(READER_CLIENT_THREADS_ENV, "").strip()
+    if not raw:
+        return READER_CLIENT_THREADS
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"{READER_CLIENT_THREADS_ENV}={raw!r}: expected a positive integer")
+    return n
+
+
 def native_client(region, concurrency, part_bytes):
     """This process's rust_fetch Client for ``(region, concurrency, part_bytes)``.
 
@@ -746,17 +770,20 @@ def native_client(region, concurrency, part_bytes):
     calls. A Client inherited across ``fork()`` is unusable (rust_fetch refuses
     it), so a forked child builds its own and keeps the inherited ones
     referenced (dropping one in the child is not safe). Reader processes are
-    spawned, so each simply makes its own."""
+    spawned, so each simply makes its own, with ``reader_client_threads()``
+    runtime threads."""
     rust_fetch = native_import()
+    threads = _CLIENT_THREADS
     with _NATIVE_LOCK:
         if _NATIVE["pid"] != os.getpid():
             _NATIVE["orphans"].append(_NATIVE["clients"])
             _NATIVE["pid"], _NATIVE["clients"] = os.getpid(), {}
-        key = (region, int(concurrency), int(part_bytes))
+        key = (region, int(concurrency), int(part_bytes), threads)
         client = _NATIVE["clients"].get(key)
         if client is None:
             client = rust_fetch.Client(region=region, concurrency=int(concurrency),
-                                       part_size=int(part_bytes))
+                                       part_size=int(part_bytes),
+                                       **({"threads": threads} if threads else {}))
             _NATIVE["clients"][key] = client
         return client
 
@@ -1565,6 +1592,8 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
     the shared-memory segments and exit.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    global _CLIENT_THREADS
+    _CLIENT_THREADS = reader_client_threads()
     ppid = os.getppid()
     if not io_threads:  # its share of Arrow's default IO pool, as this fresh process sees it
         io_threads = split_threads(pa.io_thread_count(), readers)[index]
@@ -1845,6 +1874,7 @@ class _ProcReaders:
         open, or an abort cut short) is aborted first, so the pipe is empty and
         no old reader can still write a slot when a dead reader is replaced."""
         self.abort()  # no-op when idle
+        reader_client_threads()  # a bad override fails here, not in every reader
         if self.ring is None:
             self.ring = _BlockRing(self.prefix, self.slot_bytes, self.n_slots, self.pin)
         if self.chan[0] is None:

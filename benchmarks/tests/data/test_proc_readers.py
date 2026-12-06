@@ -480,6 +480,30 @@ def test_readers_warm_up_before_ready(corpus):
     assert all(i["dataset_imported"] for i in infos)
 
 
+def test_reader_processes_make_their_clients_with_reader_threads(corpus):
+    with ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native",
+                       read_fn=readhooks.client_threads_probe).start() as src:
+        infos = [b.info for b in src]
+    assert infos and all(i["client_threads"] == sources.READER_CLIENT_THREADS for i in infos)
+    assert sources._CLIENT_THREADS is None     # the parent keeps rust_fetch's default
+
+
+def test_reader_thread_override_reaches_reader_processes(corpus, monkeypatch):
+    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, "8")
+    with ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native",
+                       read_fn=readhooks.client_threads_probe).start() as src:
+        infos = [b.info for b in src]
+    assert infos and all(i["client_threads"] == 8 for i in infos)
+
+
+@pytest.mark.parametrize("raw", ["0", "-2", "two", "1.5"])
+def test_bad_reader_thread_override_fails_before_readers_start(corpus, monkeypatch, raw):
+    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, raw)
+    with pytest.raises(ValueError, match=sources.READER_CLIENT_THREADS_ENV):
+        ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native",
+                      read_fn=readhooks.client_threads_probe).start()
+
+
 def test_readers_and_ring_capped_by_file_count(corpus):
     """No more reader processes, and no more ring slots, than files: prefetch
     8 / workers 8 over the 6-file corpus is 6 readers (so the range-GET budget

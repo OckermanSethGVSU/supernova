@@ -16,7 +16,6 @@ search: {k: 1000, metric: ip}                 # nova-bf config: dot
 # FineWeb-100M: the first 101 files of the corpus in path order (all in shard 00/), 100,032,238 rows
 subset: {files: 101}
 io:
-  # the default for every system (a system's own `io:` overrides it) (4 files in flight, 512 ranged GETs of 16 MiB parts)
   files_in_flight: 4
   gets: 512
   part_mib: 16
@@ -55,4 +54,4 @@ prep:
        source: fineweb_redo_files/ms_marco_shared_queries_fp32.parquet, how: copy}
   queries:
     script: bench/prep/prep_queries_fineweb.py
-    args: [~/sky_workdir/data/ms_marco_shared_queries_fp32.parquet, ~/data]
+    args: [data/ms_marco_shared_queries_fp32.parquet, ~/data]

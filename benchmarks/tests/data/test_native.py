@@ -191,6 +191,25 @@ def test_client_per_process_and_settings():
     assert sources.native_client(None, 32, 8 << 20) is not a
 
 
+def test_client_threads_follow_the_process(monkeypatch):
+    """The parent (inline reads, io_tune's floor) keeps rust_fetch's default runtime
+    threads; a reader process's Clients get READER_CLIENT_THREADS, a Client of their own."""
+    import rust_fetch
+    made = []
+    real = rust_fetch.Client
+
+    def spy(**kw):
+        made.append(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(rust_fetch, "Client", spy)
+    a = sources.native_client(None, 16, 8 << 20)
+    assert "threads" not in made[-1]
+    monkeypatch.setattr(sources, "_CLIENT_THREADS", sources.READER_CLIENT_THREADS)
+    b = sources.native_client(None, 16, 8 << 20)
+    assert made[-1]["threads"] == sources.READER_CLIENT_THREADS == 2 and b is not a
+
+
 def test_concurrency_mapping(shaped):
     """One Client per reader process at its share of the budget (total
     scope), or the whole budget per process (per-file); the inline reader

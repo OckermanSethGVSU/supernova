@@ -11,6 +11,10 @@ bench run experiments/<name>.yaml
 # Sweep parameters and select the best valid configuration
 bench sweep experiments/sweeps/<name>.yaml --pick
 
+# Read-only I/O tune (dense): reads alone over an io grid vs the network ceiling,
+# prints the shared `io:` change (on a node: bench launch EXPERIMENT --job tune)
+bench tune experiments/<name>.yaml
+
 # Run an experiment on SkyPilot
 bench launch experiments/<name>.yaml
 
@@ -24,6 +28,8 @@ bench verify RUN_DIR [--exact-scan]
 ```
 
 Use `--set KEY=VALUE` to override experiment settings, `--dev` for local CPU development, and `--dry-run` to inspect a SkyPilot launch.
+
+Several `bench launch --no-wait --cluster C` launches can share one node: SkyPilot queues their jobs, and each job runs its own staged code and private paths, copied to `~/stages/<launch ID>` on the node when it is submitted. Results from every launch go to the shared `~/res`; `bench launch --sync LAUNCH_DIR` collects only that launch's runs.
 
 ## Experimental Workflow
 

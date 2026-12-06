@@ -55,4 +55,4 @@ prep:
        source: fineweb_redo_files/ms_marco_shared_queries_fp32.parquet, how: copy}
   queries:
     script: bench/prep/prep_queries_fineweb.py
-    args: [~/sky_workdir/data/ms_marco_shared_queries_fp32.parquet, ~/data]
+    args: [data/ms_marco_shared_queries_fp32.parquet, ~/data]

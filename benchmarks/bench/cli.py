@@ -9,6 +9,7 @@ Commands:
     verify         Re-run the checks on a finished run dir (checks.json).
     plot           Generate figures from saved results.
     launch         Stage and run benchmarks on a SkyPilot node.
+    tune           Time the corpus reads alone (no GPU) over an I/O grid; print the io change.
 
 Engines run in separate processes to keep CLI imports lightweight.
 """
@@ -28,6 +29,8 @@ COMMANDS = {
     "summarize": "medians, per-round values and excluded legs of a results dir",
     "sweep": "run a sweep file's grid of variants; --pick prints the winner + YAML change",
     "launch": "run an experiment on a SkyPilot node (env/node.yaml) and sync results back",
+    "tune": "read-only I/O tune (dense): reads alone over an io grid vs the network ceiling; "
+            "prints the shared `io:` change",
     "plot": "figures from saved results only (one time attribution per search)",
     "check": "check the pinned paper environment (env/check.py); extra ARGS go to it",
     "verify": "the checks again on a finished run dir (CHECKS_REDESIGN.md): rewrites checks.json",
@@ -83,6 +86,9 @@ def main(argv=None):
     if argv[:1] == ["verify"]:
         from bench.verify import check
         return check.main(argv[1:])
+    if argv[:1] == ["tune"]:
+        from bench import tune
+        return tune.main(argv[1:])
     if argv[:1] == ["launch"]:
         from bench import launch
         return launch.main(argv[1:])

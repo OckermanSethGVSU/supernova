@@ -70,7 +70,7 @@ def read_file(path: str = FILE) -> dict:
 
 def _local(p: str) -> str:
     """A recorded benchmarks file path as this checkout holds it: a run synced back from a
-    node records the node's path (e.g. /home/ubuntu/sky_workdir/experiments/x.yaml)."""
+    node records the node's path (e.g. /home/ubuntu/stages/<launch id>/experiments/x.yaml)."""
     if os.path.exists(p):
         return p
     s = str(p).replace(os.sep, "/")
@@ -211,6 +211,21 @@ def mask(obj, path: str = FILE):
             return tuple(m(v) for v in x)
         return x
     return m(obj)
+
+
+def home_masked(x):
+    """A value with this machine's home directory written as ~ (strings inside dicts / lists
+    too), for text that reaches a record that may be shared, e.g. a leg's error line naming a path."""
+    home = os.path.expanduser("~").rstrip("/")
+    if not home or home == "/":
+        return x
+    if isinstance(x, str):
+        return re.sub(re.escape(home) + r"(?=/|$)", "~", x)
+    if isinstance(x, dict):
+        return {k: home_masked(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [home_masked(v) for v in x]
+    return x
 
 
 def sha256(vals: dict) -> str | None:

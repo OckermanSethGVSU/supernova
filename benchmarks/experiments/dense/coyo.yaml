@@ -14,15 +14,12 @@ queries:
   nq: 25000                                                      # every query in the file
 search: {k: 1000, metric: cosine}
 io:
-  # the default for every system (a system's own `io:`, its I/O sweep winner, overrides it):
-  # 64 files in flight (Coyo's files are small, ~20k rows each),
-  # 512 ranged GETs of 16 MiB parts, the native reader, the GET limit over all files in flight;
-  # nova-bf gets the same three through its config's ${NOVABF_IO_WORKERS} / _RUST_FETCH_CONC / _PART_MIB
-  files_in_flight: 64
+  files_in_flight: 32
   gets: 512
   part_mib: 16
   read_mode: native
   range_scope: total
+  window_per_reader: 2
 threads: 32          # one per vCPU of the g5.8xlarge, for every leg
 copies:              # pinned and overlapped both ways, for every GPU baseline
   h2d: pinned

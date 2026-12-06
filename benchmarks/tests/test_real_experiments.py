@@ -67,3 +67,17 @@ def test_every_todo_in_a_real_experiment_is_reported(path):
 def test_every_real_sweep_file_expands(path):
     e, variants, _ = E.load_sweep(path)
     assert variants and e["subset"]["files"] >= 1
+
+
+def test_coyo_harness_ring_is_two_slots_per_reader(tmp_path):
+    """The one value check on a real file: Coyo's harness systems run 32 readers over 64 ring
+    slots (window_per_reader 2) and nova-bf io_workers 32. Drop this test when the Coyo I/O is
+    re-tuned."""
+    from bench import leg as L
+    e = E.load(os.path.join(REAL, "dense", "coyo.yaml"))
+    for name, sy in e["systems"].items():
+        if sy["kind"] == "novabf":
+            assert L.NOVABF_CONFIG_ENV["NOVABF_IO_WORKERS"](e, sy["knobs"], L.leg_io(e, sy)) == 32
+        else:
+            a = L.harness_args(e, e["searches"][0], sy, str(tmp_path), "t")
+            assert (a[a.index("--prefetch") + 1], a[a.index("--workers") + 1]) == ("64", "32"), name

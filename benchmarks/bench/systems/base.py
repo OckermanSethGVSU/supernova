@@ -73,7 +73,8 @@ COPY_KNOBS = {
 # filtered's per-variant --read-mode native). Not sweepable: a sweep sets shared I/O as `io.*`.
 IO_KNOBS = {
     "read_mode": Knob("--read-mode", str, False, "reader mode (overrides io.read_mode)"),
-    "prefetch": Knob("--prefetch", int, False, "files in flight (overrides io.files_in_flight)"),
+    "prefetch": Knob("--prefetch", int, False,
+                     "files in flight (overrides io.window_per_reader x io.files_in_flight)"),
     "workers": Knob("--workers", int, False, "reader processes (overrides io.files_in_flight)"),
 }
 FILTER_KNOBS = {
@@ -88,6 +89,14 @@ FILTER_KNOBS = {
 EVENTS_KNOBS = {"gpu_events": Knob("--no-gpu-events", str, True,
                                    "CUDA event timing (on = harness default; off = --no-gpu-events)",
                                    ("on", "off"), flag_when="off")}
+# GPU memory guards are enabled by default. Disable only for memory sweeps:
+# estimates are still recorded, but the library decides whether the run fits.
+# Host memory guards remain enabled.
+GPU_GUARD_KNOBS = {"gpu_memory_guard": Knob("--no-gpu-memory-guard", str, True,
+                                            "GPU memory guard (off: record estimate, "
+                                            "let the library decide)", ("on", "off"),
+                                            flag_when="off")}
+
 SPARSE_PROJECT = {"sparse_project": Knob("--sparse-project", str, True,
                                          "query-vocabulary projection", ("off", "query-vocab"))}
 
@@ -95,6 +104,8 @@ SPARSE_PROJECT = {"sparse_project": Knob("--sparse-project", str, True,
 def _harness(name, backend, modalities, own, presets, cpu_ok=False, doc="", mode_knob=None,
              mode_only=None):
     knobs = {**COPY_KNOBS, **IO_KNOBS, **own, **EVENTS_KNOBS}   # CPU backends: gpu_events n/a
+    if backend not in HOST_BACKENDS:
+        knobs.update(GPU_GUARD_KNOBS)
     if "filtered" in modalities:
         knobs.update(FILTER_KNOBS)
     return SystemSpec(name, "harness", backend, tuple(modalities), knobs,
@@ -267,6 +278,9 @@ def resolve(name: str, entry) -> dict:
             raise SystemError_(f"systems.{name}: unknown key {k!r} for {sysname} "
                                f"(knobs: {sorted(spec.knobs)})")
         knobs[k] = check_knob(spec, k, v, where=f"systems.{name}.{k}")
+    if spec.kind == "novabf" and "window_per_reader" in io:
+        raise SystemError_(f"systems.{name}.io.window_per_reader: harness systems only (nova-bf's "
+                           "window is always 2 x io_workers)")
     if spec.kind == "novabf" and "config" not in knobs:
         raise SystemError_(f"systems.{name}: nova-bf needs `config:` (its config file)")
     out = {"name": name, "system": sysname, "kind": spec.kind, "preset": preset,
@@ -278,7 +292,7 @@ def resolve(name: str, entry) -> dict:
 
 # the `io:` keys a sweep may grid per variant (`io.<key>`); passed on exactly like `io:`
 SWEEP_IO_KEYS = {"files_in_flight": int, "gets": int, "part_mib": int, "read_mode": str,
-                 "range_scope": str}
+                 "range_scope": str, "window_per_reader": int}
 # the nova-bf config variable each io key reaches (bench/leg.py NOVABF_CONFIG_ENV)
 SWEEP_IO_NOVABF_VAR = {"files_in_flight": "NOVABF_IO_WORKERS", "gets": "NOVABF_RUST_FETCH_CONC",
                        "part_mib": "NOVABF_RUST_FETCH_PART_MIB"}

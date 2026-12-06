@@ -1,9 +1,14 @@
 """Memory guards for a harness leg, checked before any pass: refuse a --verify run whose host
 RAM peak (passes or oracle) would not fit, an --h2d-overlap run whose two device blocks would
 not fit on the GPU, and a cuVS device-merge run whose merge would not fit. Per modality.
+
+The GPU guards (overlap_gpu_memory_guard, cuvs_device_merge_guard) can be switched off with
+--no-gpu-memory-guard for a memory sweep: the estimate is still made and returned, but the run
+goes ahead and the library decides whether it fits. The host-RAM guards are always enforced.
 """
 
 import math
+import sys
 
 import numpy as np
 
@@ -40,8 +45,9 @@ def verify_memory_need(rows, d, nq, k, passes, block_itemsize, ring_bytes=0,
     ``verify_memory_phases`` returns the three parts.
 
     * The passes: the reader ring (``ring_bytes``), the readers' decode
-      transients (``reader_bytes``) and this process's own inline reads
-      (``transient_bytes``).
+      memory (``reader_bytes``; with native reads each reader keeps its
+      staging buffers, up to the Client's cap, for its lifetime) and this
+      process's own inline reads (``transient_bytes``).
     * The oracle: the reloaded corpus at the stored dtype
       (``block_itemsize``), searched in place, plus the larger of the
       reload's decode transient (``reload_bytes``; freed after every file)
@@ -103,7 +109,10 @@ CUDA_HOST_ALLOWANCE = 2 * 2**30
 VERIFY_SAFETY = 1.25
 # --read-mode native: per column chunk in flight, its staging buffer (the
 # compressed chunk) plus the decoder's scratch (up to a decompressed page,
-# never more than the chunk's decoded rows): an allowance of 3x the chunk
+# never more than the chunk's decoded rows): an allowance of 3x the chunk.
+# The staging buffers are not freed after each file: a reader's rust_fetch
+# Client keeps them (up to its staging_pool_bytes cap) for its lifetime and
+# reuses them, which this allowance already covers.
 NATIVE_STAGING_FACTOR = 3
 
 
@@ -111,7 +120,8 @@ def native_read_transient(files, footers):
     """Host bytes rust_fetch's dense read holds beside the block, largest file.
 
     Up to NATIVE_CHUNKS_IN_FLIGHT column chunks at once, each charged at
-    NATIVE_STAGING_FACTOR x the chunk. An allowance from the decoder's
+    NATIVE_STAGING_FACTOR x the chunk. The staging part stays allocated
+    between files (the Client keeps its buffers for reuse, up to its cap). An allowance from the decoder's
     structure (dense.rs read_dense), not a measured fit."""
     best = 0
     for r in files:
@@ -335,6 +345,23 @@ def sparse_verify_need(args, files, footers, q, host_dtype):
 OVERLAP_GPU_MARGIN = 512 << 20
 
 
+def gpu_guard_verdict(args, guard, need, free, total, message):
+    """The outcome of one GPU-memory guard as a record: its estimate (``need``), the GPU's free
+    and total bytes, and whether it would refuse the run. Refuses (SystemExit(message)) when the
+    estimate does not fit and the guard is on; with --no-gpu-memory-guard it only warns and the
+    run goes ahead, so the library decides whether it fits."""
+    enforced = not getattr(args, "no_gpu_memory_guard", False)
+    would_refuse = need > free
+    if would_refuse:
+        if enforced:
+            raise SystemExit(message)
+        print(f"WARNING: --no-gpu-memory-guard: running anyway; the guard would refuse: "
+              f"{message}", file=sys.stderr, flush=True)
+    return {"guard": guard, "need_bytes": int(need), "free_bytes": int(free),
+            "total_bytes": int(total), "would_refuse": bool(would_refuse),
+            "enforced": enforced}
+
+
 # device bytes per result cell at the peak of a block's results: D float32 4 +
 # I int64 8 + _globalize's mask 1, I + offset temporary 8 and output 8, + the
 # previous block's D / I (12) still alive under --d2h-overlap's record_stream
@@ -357,7 +384,8 @@ def overlap_gpu_need(block_bytes, rows, d, nq, k, stored_itemsize, compute_items
 def overlap_gpu_memory_guard(args, backend, source, nq, dtype):
     """Refuse a --h2d-overlap run whose two device blocks (plus the rest of
     overlap_gpu_need) would not fit in the GPU's free memory, before any pass.
-    Skipped off CUDA (tests on torch's CPU device)."""
+    Returns gpu_guard_verdict's record; None when skipped off CUDA (tests on torch's CPU
+    device)."""
     if not getattr(backend, "_cuda", False):
         return
     torch = backend.torch
@@ -379,14 +407,14 @@ def overlap_gpu_memory_guard(args, backend, source, nq, dtype):
             min(args.temp_mem, schema.FAISS_MAX_TEMP_MEM)
     need = overlap_gpu_need(rows * d * stored, rows, d, nq, args.k, stored,
                             np.dtype(dtype).itemsize, engine)
-    if need > free:
-        raise SystemExit(
-            f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
-            f"queries (two {rows} x {d} blocks of {rows * d * stored / 2**30:.2f} GiB, "
-            f"the outputs{', the device cast' if np.dtype(dtype).itemsize != stored else ''}"
-            f"{', FAISS temp memory' if engine else ''}, {OVERLAP_GPU_MARGIN >> 20} MiB "
-            f"margin; cuVS's RMM workspace not estimated), only {free / 2**30:.2f} of "
-            f"{total / 2**30:.2f} GiB free. Run without --h2d-overlap")
+    return gpu_guard_verdict(
+        args, "h2d_overlap", need, free, total,
+        f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
+        f"queries (two {rows} x {d} blocks of {rows * d * stored / 2**30:.2f} GiB, "
+        f"the outputs{', the device cast' if np.dtype(dtype).itemsize != stored else ''}"
+        f"{', FAISS temp memory' if engine else ''}, {OVERLAP_GPU_MARGIN >> 20} MiB "
+        f"margin; cuVS's RMM workspace not estimated), only {free / 2**30:.2f} of "
+        f"{total / 2**30:.2f} GiB free. Run without --h2d-overlap")
 
 
 def _sparse_overlap_guard(args, source, footers, nq, free, total, backend=None):
@@ -430,14 +458,14 @@ def _sparse_overlap_guard(args, source, footers, nq, free, total, backend=None):
         what = f"cuVS's score tile at batch_size_index x batch_size_query {bi}x{bq}"
     need = (2 * block + widen + nq * args.k * OVERLAP_RESULT_BYTES_PER_CELL + tile
             + OVERLAP_GPU_MARGIN)
-    if need > free:
-        raise SystemExit(
-            f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
-            f"queries (two packed sparse blocks of {block / 2**30:.2f} GiB ({f.num_rows} rows, "
-            f"<= {f.sparse_nnz} nonzeros){', the device widen' if widen else ''}, the "
-            f"outputs, {what} ({tile >> 20} MiB), {OVERLAP_GPU_MARGIN >> 20} MiB "
-            f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Run without "
-            "--h2d-overlap")
+    return gpu_guard_verdict(
+        args, "h2d_overlap", need, free, total,
+        f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
+        f"queries (two packed sparse blocks of {block / 2**30:.2f} GiB ({f.num_rows} rows, "
+        f"<= {f.sparse_nnz} nonzeros){', the device widen' if widen else ''}, the "
+        f"outputs, {what} ({tile >> 20} MiB), {OVERLAP_GPU_MARGIN >> 20} MiB "
+        f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Run without "
+        "--h2d-overlap")
 
 
 def mv_overlap_block_bytes(args, footer, host):
@@ -473,13 +501,13 @@ def _mv_overlap_guard(args, source, footers, nq, free, total):
             f"the largest file, {f.num_rows} documents, packs to {whole / 2**30:.2f} GiB)"
             if block < whole else
             f"two packed multi-vector blocks of {block / 2**30:.2f} GiB ({f.num_rows} documents)")
-    if need > free:
-        raise SystemExit(
-            f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
-            f"queries ({what}{', the device widen' if widen else ''}, the "
-            f"outputs, PyLate's scratch ({tile >> 20} MiB), {OVERLAP_GPU_MARGIN >> 20} MiB "
-            f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Lower "
-            "--mv-block-mib or --pylate-max-mib, or run without --h2d-overlap")
+    return gpu_guard_verdict(
+        args, "h2d_overlap", need, free, total,
+        f"--h2d-overlap: the GPU would need about {need / 2**30:.2f} GiB beyond the "
+        f"queries ({what}{', the device widen' if widen else ''}, the "
+        f"outputs, PyLate's scratch ({tile >> 20} MiB), {OVERLAP_GPU_MARGIN >> 20} MiB "
+        f"margin), only {free / 2**30:.2f} of {total / 2**30:.2f} GiB free. Lower "
+        "--mv-block-mib or --pylate-max-mib, or run without --h2d-overlap")
 
 
 # --modality multivector, --verify guard: Arrow's decode of a list<list<float>>
@@ -598,7 +626,8 @@ def cuvs_device_merge_guard(args, backend, source, nq, dtype):
     With the RMM pool on, the pool's initial size (``backend.rmm_pool_bytes``) is already
     reserved from the GPU, so mem_get_info does not count it as free; CuPy allocates from it
     (rmm_cupy_allocator), so it is headroom for the merge, not used memory. The blocks and the
-    widen are torch allocations (its own caching allocator) and must fit in the free memory."""
+    widen are torch allocations (its own caching allocator) and must fit in the free memory.
+    Returns gpu_guard_verdict's record (None off CUDA)."""
     if not getattr(backend, "_cuda", False):
         return
     free, total = backend.torch.cuda.mem_get_info(backend.device)
@@ -620,13 +649,13 @@ def cuvs_device_merge_guard(args, backend, source, nq, dtype):
         if cuvs_engine.cuvs_pool_spec(args) else 0
     torch_need = blocks * block + parts.get("widen", 0) + OVERLAP_GPU_MARGIN
     total_need = torch_need + max(0, parts["merge"] - pool)
-    if total_need > free:
-        detail = ", ".join(f"{k} {v / 2**30:.2f} GiB" for k, v in parts.items())
-        raise SystemExit(
-            f"--backend cuvs (cuVS's own recipe, --cuvs-merge device): the GPU would need "
-            f"about {total_need / 2**30:.2f} GiB beyond the queries ({detail}, "
-            f"{OVERLAP_GPU_MARGIN >> 20} MiB margin"
-            + (f"; the merge may use the RMM pool's {pool / 2**30:.2f} GiB" if pool else "")
-            + f"; cuVS's RMM workspace not estimated), only {free / 2**30:.2f} of "
-            f"{total / 2**30:.2f} GiB free. Use --cuvs-merge host (per_file_host), fewer "
-            "queries, or a larger GPU")
+    detail = ", ".join(f"{k} {v / 2**30:.2f} GiB" for k, v in parts.items())
+    return gpu_guard_verdict(
+        args, "cuvs_device_merge", total_need, free, total,
+        f"--backend cuvs (cuVS's own recipe, --cuvs-merge device): the GPU would need "
+        f"about {total_need / 2**30:.2f} GiB beyond the queries ({detail}, "
+        f"{OVERLAP_GPU_MARGIN >> 20} MiB margin"
+        + (f"; the merge may use the RMM pool's {pool / 2**30:.2f} GiB" if pool else "")
+        + f"; cuVS's RMM workspace not estimated), only {free / 2**30:.2f} of "
+        f"{total / 2**30:.2f} GiB free. Use --cuvs-merge host (per_file_host), fewer "
+        "queries, or a larger GPU")

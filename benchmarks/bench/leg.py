@@ -49,6 +49,22 @@ def leg_io(exp: dict, sysr: dict) -> dict | None:
     return {**(exp["io"] or {}), **(sysr.get("io") or {})}
 
 
+def harness_window(io: dict) -> int:
+    """A harness leg's ring slots (--prefetch): io.window_per_reader per reader, one per
+    reader unless set. nova-bf never reads it (its own window is 2 x io_workers)."""
+    return io.get("window_per_reader", 1) * io["files_in_flight"]
+
+
+def corpus_url(c: dict) -> str:
+    """The harness's --corpus for an experiment's `corpus:`: private paths filled in, ~
+    expanded, and `?region=` for an s3:// path when the experiment names one (a local
+    path takes no region)."""
+    url = _x(c["path"])
+    if url.startswith("s3://") and c.get("region"):
+        url += f"?region={c['region']}"
+    return url
+
+
 def _x(p):
     """A path string as the leg uses it: private-path placeholders filled in, ~ expanded;
     anything else is returned as is."""
@@ -70,8 +86,7 @@ def harness_args(exp: dict, search: dict, sysr: dict, run_dir: str, tg: str) -> 
     spec = systems_base.SYSTEMS[sysr["system"]]
     kn = sysr["knobs"]
     c, q, s = exp["corpus"], exp["queries"], exp["search"]
-    url = _x(c["path"]) + (f"?region={c['region']}" if c.get("region") else "")
-    a = ["--regime", "stream", "--corpus", url]
+    a = ["--regime", "stream", "--corpus", corpus_url(c)]
     if c.get("recursive"):
         a.append("--corpus-recursive")
     if exp["modality"] in ("sparse", "multivector"):
@@ -88,7 +103,7 @@ def harness_args(exp: dict, search: dict, sysr: dict, run_dir: str, tg: str) -> 
         a += ["--read-mode", kn.get("read_mode", io["read_mode"]),
               "--range-concurrency", str(io["gets"]), "--range-scope", io["range_scope"],
               "--range-mib", str(io["part_mib"]),
-              "--prefetch", str(kn.get("prefetch", io["files_in_flight"])),
+              "--prefetch", str(kn.get("prefetch", harness_window(io))),
               "--workers", str(kn.get("workers", io["files_in_flight"]))]
     else:
         for k in ("read_mode", "prefetch", "workers"):
@@ -841,6 +856,60 @@ def last_error_line(txt: str, width: int = 300) -> str | None:
     return m[-1].strip()[:width] if m else None
 
 
+# how the engines' libraries word a GPU out-of-memory, each specific to the GPU: torch / CuPy
+# (their OutOfMemoryError, "CUDA out of memory"), FAISS (cudaMalloc error / CUDA error N out of
+# memory), RMM (std::bad_alloc: out_of_memory), the CUDA runtime / driver / cuBLAS enums.
+# Host-memory errors (Python's MemoryError "Unable to allocate", DuckDB's OutOfMemoryException
+# "Out of Memory Error") match none of these.
+_GPU_OOM = re.compile(r"\b(?:torch(?:\.cuda)?|cupy[\w.]*)\.OutOfMemoryError\b|CUDA out of memory|"
+                      r"cudaMalloc error out of memory|CUDA error \d+ out of memory|"
+                      r"std::bad_alloc: out_of_memory|cudaErrorMemoryAllocation|"
+                      r"CUDA_ERROR_OUT_OF_MEMORY|CUBLAS_STATUS_ALLOC_FAILED")
+# FAISS's assertions print one line and abort (no Python traceback, exit 134)
+_FAISS_ASSERT = re.compile(r"^Faiss assertion .+$", re.M)
+
+
+def gpu_oom_error(txt: str, width: int = 1000) -> str | None:
+    """The leg log's last error line (a traceback's last line, an `error: ...` line or a FAISS
+    assertion) when it is a GPU out-of-memory raised by a library (see _GPU_OOM), cut to
+    ``width`` characters (FAISS puts the cause at the end of a long line); None otherwise,
+    including when only an earlier line mentioned one."""
+    last = max((m for rx in (_ERR_LINE, _FAISS_ASSERT) for m in rx.finditer(txt or "")),
+               key=lambda m: m.start(), default=None)
+    if last is None or not _GPU_OOM.search(last.group(0)):
+        return None
+    return last.group(0).strip()[:width]
+
+
+_GUARD_LINE = re.compile(r"^gpu_memory_guard: (\{.*\})$", re.M)
+
+
+def gpu_memory_guard(txt: str) -> dict | None:
+    """The harness's GPU-memory guard record (its `gpu_memory_guard: {...}` log line, printed
+    before the first pass with --no-gpu-memory-guard only): the mode and each guard's estimate,
+    the GPU's free bytes and whether it would refuse. None when the log has none (the guard on,
+    CPU backends, nova-bf, a run that died first), so a default leg record is unchanged."""
+    m = _GUARD_LINE.findall(txt or "")
+    if not m:
+        return None
+    try:
+        rec = json.loads(m[-1])
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) and rec.get("mode") == "off" else None
+
+
+def _guard_note(guard: dict | None) -> str:
+    """What the GPU-memory guard had predicted, for a failure line: '' without a record."""
+    if not guard or not guard.get("guards"):
+        return ""
+    parts = [f"{g.get('guard')} estimate {g.get('need_bytes', 0) / 2**30:.2f} GiB vs "
+             f"{g.get('free_bytes', 0) / 2**30:.2f} GiB free"
+             f" ({'would refuse' if g.get('would_refuse') else 'fits'})"
+             for g in guard["guards"]]
+    return f"; our guard ({guard.get('mode')}): " + ", ".join(parts)
+
+
 def run_leg(exp: dict, search: str | None, system: str, rnd: int | None, run_dir: str,
             dev: bool = False, e2e: bool = False, base_env: dict | None = None,
             spec: LegSpec | None = None) -> dict:
@@ -875,11 +944,16 @@ def run_leg(exp: dict, search: str | None, system: str, rnd: int | None, run_dir
     cleared = timing.clear_e2e_caches() if cold else []
     run = spawn(spec, base_env)
     txt = open(spec["log"], errors="replace").read() if os.path.exists(spec["log"]) else ""
+    guard = gpu_memory_guard(txt)
     if run["exit_code"] != 0:
         # keep the engine's last error line, so a refusal (e.g. cuVS's "empty after
-        # query-vocab projection") shows in the record and summary.md, not only the log
+        # query-vocab projection") shows in the record and summary.md, not only the log; a
+        # library's GPU out-of-memory is named as such, beside what our guard had estimated
+        oom = gpu_oom_error(txt)
         err = last_error_line(txt)
-        failures.append(f"exit status {run['exit_code']}" + (f" ({err})" if err else ""))
+        failures.append(f"exit status {run['exit_code']}" + (
+            f" (out of GPU memory: {oom}{_guard_note(guard)})" if oom else
+            f" ({err})" if err else ""))
     m = EXIT.findall(txt)
     if m and int(m[-1]) != 0 and run["exit_code"] == 0:
         failures.append(f"/usr/bin/time says exit status {m[-1]}")
@@ -891,7 +965,7 @@ def run_leg(exp: dict, search: str | None, system: str, rnd: int | None, run_dir
         except Exception as exc:  # noqa: BLE001
             failures.append(f"could not write the top-k npz: {type(exc).__name__}: {exc}")
     return _write_record(exp, spec, run_dir, failures, res, run, rss, process_wall_s(txt), dev,
-                         e2e, cleared, gpu_foreign=foreign)
+                         e2e, cleared, gpu_foreign=foreign, gpu_guard=guard)
 
 
 ELAPSED = re.compile(r"Elapsed \(wall clock\) time \(h:mm:ss or m:ss\): ([\d:.]+)")
@@ -910,7 +984,7 @@ def process_wall_s(txt: str) -> float | None:
 
 
 def _write_record(exp, spec, run_dir, failures, res, run, rss, wall, dev, e2e, cleared,
-                  gpu_foreign=None) -> dict:
+                  gpu_foreign=None, gpu_guard=None) -> dict:
     """Write legs/<tag>.json atomically and return it; a failed leg gets no timed_seconds."""
     rec = {
         "schema": RECORD_SCHEMA, "experiment": exp["name"], "tag": spec["tag"],
@@ -941,6 +1015,10 @@ def _write_record(exp, spec, run_dir, failures, res, run, rss, wall, dev, e2e, c
         # other GPU processes when the leg started ([] = none; see gpu_foreign_procs)
         "gpu_foreign_procs": gpu_foreign,
     }
+    if gpu_guard is not None:
+        # the harness's GPU-memory guard estimates (gpu_memory_guard above); absent when the
+        # leg printed none
+        rec["gpu_memory_guard"] = gpu_guard
     for k in ("clock", "clock_agreement", "boundary", "e2e", "native_textscan", "stage_dirs_importable",
               "import_origins"):
         if k in res:

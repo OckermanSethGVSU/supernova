@@ -12,10 +12,6 @@ queries:
   nq: 22723                                                      # every labelled query
 search: {k: 1000, metric: cosine}
 io:
-  # the default for every system (a system's own `io:`, its I/O sweep winner, overrides it):
-  # 4 files in flight (Pes2o's files are large), 512 ranged GETs
-  # of 16 MiB parts, the native reader, the GET limit over all files in flight; nova-bf gets
-  # the same three through its config's ${NOVABF_IO_WORKERS} / _RUST_FETCH_CONC / _PART_MIB
   files_in_flight: 4
   gets: 512
   part_mib: 16
@@ -46,4 +42,4 @@ prep:
        source: ../pes2o_sample/labelled_queries.parquet, how: copy}
   queries:
     script: bench/prep/prep_queries_pes2o.py
-    args: [~/sky_workdir/data/labelled_queries.parquet, ~/data, 22723]
+    args: [data/labelled_queries.parquet, ~/data, 22723]
