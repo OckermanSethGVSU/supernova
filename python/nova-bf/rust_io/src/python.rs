@@ -82,6 +82,12 @@ impl DensePlan {
     fn num_row_groups(&self) -> usize {
         self.p.chunks.len()
     }
+    /// Bytes of the largest column chunk: the biggest staging buffer a read
+    /// of this plan takes (0 for a file with no row groups).
+    #[getter]
+    fn max_chunk_bytes(&self) -> u64 {
+        self.p.chunks.iter().map(|c| c.len).max().unwrap_or(0)
+    }
     /// ETag of the object version this plan (and every read made with it)
     /// is pinned to; None if the store reports none.
     #[getter]
@@ -139,19 +145,20 @@ fn writable_dest(obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<u8>, Dest)> {
     Ok((buf, dest))
 }
 
-/// Long-lived native downloader. Thread-safe: share one per process.
+/// Thread-safe native downloader, shared across calls within a process.
 ///
 /// Client(region=None, concurrency=64, part_size=16 MiB, connect_timeout_s=5,
 ///        part_timeout_s=60, retries=5, endpoint=None, allow_http=None, threads=None,
-///        anonymous=False, access_key_id=None, secret_access_key=None, session_token=None)
+///        anonymous=False, access_key_id=None, secret_access_key=None, session_token=None,
+///        staging_pool_bytes=1 GiB)
 ///
-/// Credentials/region/endpoint come from the standard AWS_* env vars or the
-/// instance profile; `region`/`endpoint`/`allow_http` override them.
-/// `anonymous=True` sends unsigned requests (public buckets); explicit keys
-/// replace the env's credentials entirely (an env session token is never
-/// paired with them). With no
-/// region anywhere (and no custom endpoint) the bucket's region is resolved.
-/// `concurrency` caps in-flight GETs across ALL calls on this client.
+/// Uses standard AWS environment and instance credentials unless overridden.
+/// Explicit credentials replace environment credentials entirely.
+/// Anonymous mode sends unsigned requests. Region is resolved automatically
+/// if neither a region nor a custom endpoint is provided.
+///
+/// `concurrency` limits concurrent GETs across all client calls.
+/// `staging_pool_bytes` caps retained staging memory (0 disables reuse).
 #[pyclass(frozen, module = "rust_fetch")]
 struct Client {
     // ManuallyDrop: see `Drop for Client`.
@@ -289,7 +296,8 @@ impl Client {
     #[new]
     #[pyo3(signature = (region=None, concurrency=64, part_size=16<<20, connect_timeout_s=5.0,
                         part_timeout_s=60.0, retries=5, endpoint=None, allow_http=None, threads=None,
-                        anonymous=false, access_key_id=None, secret_access_key=None, session_token=None))]
+                        anonymous=false, access_key_id=None, secret_access_key=None, session_token=None,
+                        staging_pool_bytes=crate::core::DEFAULT_STAGING_POOL_BYTES))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         region: Option<String>,
@@ -305,6 +313,7 @@ impl Client {
         access_key_id: Option<String>,
         secret_access_key: Option<String>,
         session_token: Option<String>,
+        staging_pool_bytes: u64,
     ) -> PyResult<Self> {
         let auth = S3Auth::from_args(anonymous, access_key_id, secret_access_key, session_token)
             .map_err(PyValueError::new_err)?;
@@ -342,6 +351,7 @@ impl Client {
             retries,
             part_timeout,
             connect_timeout,
+            staging_pool_bytes,
             ..Default::default()
         };
         let f = Fetcher::new(cfg, S3Settings { region, endpoint, allow_http, auth }).map_err(to_py)?;
@@ -509,6 +519,22 @@ impl Client {
         self.f.cfg.part_size
     }
 
+    #[getter]
+    fn staging_pool_bytes(&self) -> u64 {
+        self.f.staging.cap()
+    }
+
+    /// Raise `staging_pool_bytes` to at least `n` (never lowers it), for a
+    /// caller that sizes the pool from the chunks it reads; returns the cap.
+    fn raise_staging_pool_bytes(&self, n: u64) -> u64 {
+        self.f.staging.raise_cap(n)
+    }
+
+    /// (buffers, bytes) of idle staging buffers this client is holding.
+    fn staging_retained(&self) -> (usize, u64) {
+        self.f.staging.retained()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "rust_fetch.Client(concurrency={}, part_size={}, retries={}, region={:?}, endpoint={:?}, auth={})",
@@ -540,5 +566,8 @@ fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UnsupportedLayout", m.py().get_type::<UnsupportedLayout>())?;
     m.add("CorruptParquet", m.py().get_type::<CorruptParquet>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // True only in test builds with the `pool-poison` feature, so a test run
+    // can report which build it exercised.
+    m.add("_POOL_POISON", cfg!(feature = "pool-poison"))?;
     Ok(())
 }

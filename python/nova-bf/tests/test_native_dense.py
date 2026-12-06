@@ -74,9 +74,10 @@ def test_read_dense_matches_dense_to_2d(tmp_path, native_on, np_type, kind, comp
 @pytest.fixture
 def fresh_rust_fetch_cfg(monkeypatch):
     """Built-in defaults, no env overrides, restored afterwards."""
-    for k in ("DENSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS"):
+    for k in ("DENSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS", "STAGING_MIB", "THREADS"):
         monkeypatch.delenv(f"NOVA_BF_RUST_FETCH_{k}", raising=False)
     monkeypatch.setattr(nio, "_NATIVE_CFG", dict(nio._NATIVE_DEFAULTS))
+    monkeypatch.setattr(nio, "_NATIVE_READERS", {"io_workers": None})
 
 
 def _one_file(tmp_path):
@@ -341,6 +342,9 @@ def test_object_rewritten_mid_read_falls_back(tmp_path, native_on, monkeypatch):
 
         def read_dense_into(self, *a, **k):
             return client.read_dense_into(*a, **k)
+
+        def raise_staging_pool_bytes(self, n):  # an earlier run left the auto cap on
+            return client.raise_staging_pool_bytes(n)
 
     monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: Rewriting())
     assert Store(str(tmp_path)).read_dense(str(p), "dense_embedding") is None
@@ -759,3 +763,167 @@ def test_narrow_fetch_keeps_only_fetched_pages_resident(tmp_path, monkeypatch):
     assert got is not None and got[0].equals(pq.read_table(str(p), columns=["id"]))
     assert os.path.getsize(p) > 20 * 1024 * 1024
     assert grew < 8, f"narrow fetch of a {os.path.getsize(p) >> 20} MiB file kept {grew:.0f} MiB resident"
+
+
+# ---- staging pool cap (params.rust_fetch_staging_mib) and runtime threads
+# (params.rust_fetch_threads)
+
+
+def _row_group_file(tmp_path, row_group_size=70):
+    """By default five row groups of unequal size (70 x4 + 20 rows), so the
+    largest chunk is not every chunk."""
+    v = np.random.default_rng(8).standard_normal((300, 10)).astype(np.float32)
+    p = tmp_path / f"rg{row_group_size}.parquet"
+    pq.write_table(pa.table({"dense_embedding": _dense_col(v)}), str(p),
+                   compression="none", row_group_size=row_group_size)
+    md = pq.read_metadata(str(p))
+    biggest = max(md.row_group(g).column(0).total_compressed_size
+                  for g in range(md.num_row_groups))
+    return p, biggest
+
+
+def _read(tmp_path, p):
+    got = Store(str(tmp_path)).read_dense(str(p), "dense_embedding")
+    assert got.tobytes() == _pyarrow_ref(str(p), "dense_embedding").tobytes()
+    return nio._native_client(None)
+
+
+@pytest.fixture
+def client_spy(monkeypatch):
+    """Records the keyword arguments of every rust_fetch.Client nova-bf makes;
+    a fresh client cache so each test builds its own."""
+    made = []
+    real = rust_fetch.Client
+
+    def spy(**kw):
+        made.append(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(rust_fetch, "Client", spy)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    return made
+
+
+def test_plan_max_chunk_bytes_is_the_largest_column_chunk(tmp_path, fresh_rust_fetch_cfg):
+    p, biggest = _row_group_file(tmp_path)
+    plan = rust_fetch.Client().dense_plan(str(p), "dense_embedding", None)
+    assert plan.num_row_groups == pq.read_metadata(str(p)).num_row_groups == 5
+    assert plan.max_chunk_bytes == biggest
+    assert plan.max_chunk_bytes < plan.column_bytes
+
+
+def test_auto_staging_cap_is_io_workers_times_the_largest_chunk(tmp_path, fresh_rust_fetch_cfg,
+                                                                client_spy, monkeypatch):
+    """io_workers x min(chunks in flight, chunks in the plan) x the largest chunk: the
+    buffers in flight at peak"""
+    one, one_chunk = _row_group_file(tmp_path, row_group_size=300)   # one row group
+    p, biggest = _row_group_file(tmp_path)                           # five
+    nio.configure_rust_fetch(io_workers=3)
+    c = _read(tmp_path, one)
+    # created empty, raised from the plan before the read
+    assert client_spy[-1]["staging_pool_bytes"] == 0
+    assert c.staging_pool_bytes == 3 * one_chunk
+    # five chunks, 8 in flight by default: all five
+    assert 15 * biggest > 3 * one_chunk
+    c = _read(tmp_path, p)
+    assert c.staging_pool_bytes == 3 * 5 * biggest
+    n, held = c.staging_retained()
+    assert n >= 1 and 0 < held <= 15 * biggest
+    assert nio.rust_fetch_settings()["staging_mib"] == "auto"
+    # fewer in flight than chunks: that many per reader (a fresh client, the cap only rises)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    nio.configure_rust_fetch(io_workers=3, chunks=2)
+    assert _read(tmp_path, p).staging_pool_bytes == 3 * 2 * biggest
+
+
+def test_explicit_staging_cap_overrides_auto(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                             monkeypatch):
+    p, _ = _row_group_file(tmp_path)
+    nio.configure_rust_fetch(staging_mib=5, io_workers=3)
+    c = _read(tmp_path, p)
+    assert client_spy[-1]["staging_pool_bytes"] == 5 << 20 and c.staging_pool_bytes == 5 << 20
+    assert nio.rust_fetch_settings()["staging_mib"] == 5
+    # zero keeps no buffer; the env var overrides the config
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_STAGING_MIB", "0")
+    c = _read(tmp_path, p)
+    assert c.staging_pool_bytes == 0 and c.staging_retained() == (0, 0)
+    assert nio.rust_fetch_settings()["staging_mib"] == 0
+    # a bad env value is ignored with a warning: the config's value stays
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_STAGING_MIB", "-1")
+    assert nio._staging_mib() == 5
+
+
+def test_no_configured_run_keeps_rust_fetchs_default_cap(tmp_path, fresh_rust_fetch_cfg,
+                                                          client_spy):
+    p, _ = _row_group_file(tmp_path)
+    c = _read(tmp_path, p)
+    assert "staging_pool_bytes" not in client_spy[-1]
+    assert c.staging_pool_bytes == rust_fetch.Client().staging_pool_bytes
+
+
+def test_client_threads_auto_config_and_env(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                            monkeypatch):
+    p, _ = _row_group_file(tmp_path)
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 64)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == nio._NATIVE_THREADS_MAX == 16
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 4)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 4
+    nio.configure_rust_fetch(threads=3)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 3 and nio.rust_fetch_settings()["threads"] == 3
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_THREADS", "5")
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 5 and nio.rust_fetch_settings()["threads"] == 5
+
+
+def test_params_reach_the_reader_and_outputs_do_not_change(tmp_path, fresh_rust_fetch_cfg,
+                                                           client_spy):
+    """run_compute passes rust_fetch_staging_mib / rust_fetch_threads and its io_workers;
+    a run keeping no staging buffers writes the same files as the auto cap"""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    auto = _run(cdir, qpath, tmp_path / "auto", SEARCHES["dense_only"], rust_fetch_threads=3)
+    assert nio._NATIVE_READERS["io_workers"] == 2
+    assert client_spy and all(kw["threads"] == 3 and kw["staging_pool_bytes"] == 0
+                              for kw in client_spy)
+    zero = _run(cdir, qpath, tmp_path / "zero", SEARCHES["dense_only"], rust_fetch_staging_mib=0)
+    assert auto and auto == zero
+
+
+@pytest.mark.parametrize("kw", [{"rust_fetch_staging_mib": -1}, {"rust_fetch_threads": 0},
+                                {"rust_fetch_threads": 1025}, {"rust_fetch_staging_mib": "8"}])
+def test_bad_staging_and_thread_params_are_refused(kw):
+    with pytest.raises(ValueError):
+        ParamsConfig(**kw)
+    assert ParamsConfig(rust_fetch_staging_mib=0).rust_fetch_staging_mib == 0
+    assert ParamsConfig().rust_fetch_staging_mib is None and ParamsConfig().rust_fetch_threads is None
+
+
+def test_explicit_zero_never_reuses_an_auto_client(tmp_path, fresh_rust_fetch_cfg, client_spy):
+    """an auto client's cap grows as it reads, so an explicit-cap run (0 included) in the
+    same process gets a client of its own, and keeps no buffers"""
+    p, biggest = _row_group_file(tmp_path)
+    nio.configure_rust_fetch(io_workers=3)
+    auto = _read(tmp_path, p)
+    assert auto.staging_pool_bytes == 15 * biggest
+    nio.configure_rust_fetch(io_workers=3, staging_mib=0)
+    zero = _read(tmp_path, p)
+    assert zero is not auto and zero.staging_pool_bytes == 0 and zero.staging_retained() == (0, 0)
+    nio.configure_rust_fetch(io_workers=3)
+    assert _read(tmp_path, p) is auto
+
+
+def test_run_compute_sizes_the_auto_cap_by_its_io_workers_argument(tmp_path, fresh_rust_fetch_cfg):
+    """the io_workers argument (the CLI override) wins over params.io_workers, as in the scan"""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    out = tmp_path / "o"
+    out.mkdir()
+    run_compute(BruteForceConfig(
+        corpus=CorpusConfig(path=str(cdir), id_column="sid"),
+        queries=QueriesConfig(path=str(qpath), id_column="qid", payload_fields=["want"]),
+        output=OutputConfig(path=str(out)),
+        params=ParamsConfig(io_workers=2, dense_batch_size=16),
+        searches=SEARCHES["dense_only"],
+    ), io_workers=5)
+    assert nio._NATIVE_READERS["io_workers"] == 5

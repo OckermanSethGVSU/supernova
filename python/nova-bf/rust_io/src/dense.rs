@@ -9,7 +9,7 @@
 //! Gzip, Zstd, and LZ4_RAW compression.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use parquet::basic::{
     Compression, ConvertedType, LogicalType, Repetition, Type as PhysicalType,
@@ -1712,11 +1712,6 @@ pub async fn read_dense(
         ))));
     }
     let in_flight = in_flight.max(1);
-    // One flag for the whole read: an error in any chunk (or the caller)
-    // stops new chunks AND the parts of chunks already downloading.
-    // Staging buffers are recycled across chunks: a fresh multi-MB
-    // allocation per chunk would page-fault its way through every byte.
-    let pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let row_bytes = plan.dim * plan.elem as u64;
 
     let mut set: JoinSet<DResult<()>> = JoinSet::new();
@@ -1726,33 +1721,31 @@ pub async fn read_dense(
         while first_err.is_none() && !stop.load(Ordering::Relaxed) && set.len() < in_flight && next < plan.chunks.len() {
             let ci = next;
             next += 1;
-            let (f, plan, stop, pool) = (f.clone(), plan.clone(), stop.clone(), pool.clone());
+            let (f, plan, stop) = (f.clone(), plan.clone(), stop.clone());
             set.spawn(async move {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let c = &plan.chunks[ci];
                 let clen = c.len as usize;
-                let mut buf = pool.lock().unwrap().pop().unwrap_or_default();
-                // Grow only: re-zeroing a recycled buffer would be a wasted
-                // memory pass (the fetch overwrites [0, clen) completely).
-                if buf.len() < clen {
-                    buf.resize(clen, 0);
-                }
-                let staged = Dest { addr: buf.as_mut_ptr() as usize, len: c.len };
+                // Reuse a staging buffer to avoid repeated allocation and page faults.
+                // Decode only [0, clen) after a successful fetch overwrites it.
+                let mut buf = f.staging.take(clen);
+                // Use the actual buffer length for fetch bounds checking.
+                let staged = Dest { addr: buf.as_mut_ptr() as usize, len: buf.len() as u64 };
                 let opts = ReadOpts { stop: stop.clone(), if_match: plan.etag.clone() };
                 let fetched = f.read_spans_opts(&plan.url, &[Span { src: c.offset, len: c.len, dst: 0 }], staged, opts).await;
                 if let Err(e) = fetched {
-                    pool.lock().unwrap().push(buf);
+                    f.staging.give(buf);
                     return Err(e.into());
                 }
                 if stop.load(Ordering::Relaxed) {
-                    pool.lock().unwrap().push(buf);
+                    f.staging.give(buf);
                     return Ok(());
                 }
                 let out_off = c.row_start * row_bytes;
                 let out_len = c.n_rows * row_bytes;
-                let (plan2, pool2, stop2) = (plan.clone(), pool.clone(), stop.clone());
+                let (plan2, f2, stop2) = (plan.clone(), f.clone(), stop.clone());
                 // Awaited to completion (never aborted), so the blocking
                 // closure is finished before this task -- and read_dense -- end.
                 tokio::task::spawn_blocking(move || {
@@ -1764,7 +1757,8 @@ pub async fn read_dense(
                     };
                     let mut scratch = Vec::new();
                     let r = decode_chunk_stoppable(&plan2, &plan2.chunks[ci], &buf[..clen], out, &mut scratch, &stop2);
-                    pool2.lock().unwrap().push(buf);
+                    // Back to the pool only once decoding is done with it.
+                    f2.staging.give(buf);
                     r
                 })
                 .await
@@ -1776,6 +1770,9 @@ pub async fn read_dense(
             Some(joined) => {
                 let r = joined.unwrap_or_else(|e| Err(DenseError::Corrupt(format!("chunk task failed: {e}"))));
                 if let Err(e) = r {
+                    // One flag for the whole read: an error in any chunk (or
+                    // the caller) stops new chunks AND the parts of chunks
+                    // already downloading.
                     stop.store(true, Ordering::Relaxed);
                     // Keep the first REAL error; a Cancelled part only
                     // echoes it (or the caller's stop).
@@ -1943,5 +1940,244 @@ mod tests {
         assert_eq!((h.page_type, h.uncompressed, h.compressed, h.num_values), (0, 100, 100, 8));
         assert_eq!((h.encoding, h.def_encoding, h.rep_encoding, h.header_len), (0, 3, 3, n));
         assert!(parse_page_header(&b[..n - 3]).is_err());
+    }
+}
+
+/// read_dense through the fetcher's staging pool: buffers are reused across
+/// reads of different files, so these check that a reused buffer never
+/// leaks an earlier read's bytes into a later output. Test builds fill
+/// every buffer `take` hands out with 0xAA, so any decode of bytes that
+/// were not fetched for the current chunk fails or mismatches.
+#[cfg(test)]
+mod staging_pool_tests {
+    use super::*;
+    use crate::core::{FetchConfig, S3Settings};
+    use parquet::data_type::FloatType;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    struct Tmp(std::path::PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn tmpdir(tag: &str) -> Tmp {
+        let d = std::env::temp_dir().join(format!("rust_fetch_pool_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Tmp(d)
+    }
+
+    /// Row-major [n, dim] float32 values, distinct per `seed`.
+    fn values(n: usize, dim: usize, seed: u32) -> Vec<f32> {
+        (0..n * dim)
+            .map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed.wrapping_mul(40503)) as f32 / 7.0)
+            .collect()
+    }
+
+    /// An uncompressed parquet file with one list<float> column `e`, in
+    /// `rgs` row groups of `n / rgs` rows each (n divisible by rgs).
+    fn write_file(path: &std::path::Path, v: &[f32], n: usize, dim: usize, rgs: usize) {
+        let schema = Arc::new(
+            parse_message_type(
+                "message s { optional group e (LIST) { repeated group list { optional float element; } } }",
+            )
+            .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_data_page_row_count_limit(64)
+                .set_write_batch_size(64)
+                .build(),
+        );
+        let mut w = SerializedFileWriter::new(std::fs::File::create(path).unwrap(), schema, props).unwrap();
+        let per = n / rgs;
+        for g in 0..rgs {
+            let vals = &v[g * per * dim..(g + 1) * per * dim];
+            let def = vec![3i16; vals.len()];
+            let rep: Vec<i16> = (0..vals.len()).map(|i| if i % dim == 0 { 0 } else { 1 }).collect();
+            let mut rg = w.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<FloatType>().write_batch(vals, Some(&def), Some(&rep)).unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+        }
+        w.close().unwrap();
+    }
+
+    fn fetcher(cap: u64) -> Arc<Fetcher> {
+        let cfg = FetchConfig { concurrency: 8, part_size: 1 << 14, staging_pool_bytes: cap, ..Default::default() };
+        Arc::new(Fetcher::new(cfg, S3Settings::default()).unwrap())
+    }
+
+    async fn plan(f: &Arc<Fetcher>, url: &str) -> DResult<Arc<DensePlan>> {
+        Ok(Arc::new(plan_dense(f, url, "e", None, Arc::new(AtomicBool::new(false))).await?))
+    }
+
+    async fn read_plan(f: &Arc<Fetcher>, plan: Arc<DensePlan>, stop: Arc<AtomicBool>) -> DResult<Vec<u8>> {
+        let mut out = vec![0x55u8; plan.nbytes() as usize];
+        let dest = Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 };
+        read_dense(f.clone(), plan, dest, 4, stop).await?;
+        Ok(out)
+    }
+
+    async fn read(f: &Arc<Fetcher>, url: &str) -> DResult<Vec<u8>> {
+        let p = plan(f, url).await?;
+        read_plan(f, p, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// (url, expected output bytes) for a new n x dim file in `rgs` row groups.
+    fn make(dir: &Tmp, name: &str, n: usize, dim: usize, rgs: usize, seed: u32) -> (String, Vec<u8>) {
+        let v = values(n, dim, seed);
+        let p = dir.0.join(name);
+        write_file(&p, &v, n, dim, rgs);
+        (p.to_str().unwrap().to_string(), v.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reuse_across_files_of_every_size_is_byte_exact() {
+        let d = tmpdir("reuse");
+        let f = fetcher(1 << 30);
+        // Big, then smaller and different, then bigger again, then many row groups.
+        let files = [
+            make(&d, "big.parquet", 2000, 48, 1, 1),
+            make(&d, "small.parquet", 300, 48, 1, 2),
+            make(&d, "tiny.parquet", 7, 5, 1, 3),
+            make(&d, "bigger.parquet", 2400, 64, 1, 4),
+            make(&d, "multi.parquet", 1200, 16, 6, 5),
+            make(&d, "small2.parquet", 300, 48, 1, 6),
+        ];
+        for round in 0..3 {
+            for (url, want) in &files {
+                let got = read(&f, url).await.unwrap();
+                assert!(got == *want, "{url} differs in round {round}");
+            }
+        }
+        let (n, held) = f.staging.retained();
+        assert!(n >= 1 && held > 0, "buffers were not kept: {n} / {held}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_fetch_then_reuse() {
+        let d = tmpdir("err");
+        let f = fetcher(1 << 30);
+        let (a, want_a) = make(&d, "a.parquet", 1000, 32, 1, 7);
+        // b: a copy of a, so a reused buffer holds exactly the bytes a decode
+        // of b would expect -- a decode after a failed fetch would "succeed".
+        let b = d.0.join("b.parquet");
+        std::fs::copy(&a, &b).unwrap();
+        let b = b.to_str().unwrap().to_string();
+        assert!(read(&f, &a).await.unwrap() == want_a);
+        let pb = plan(&f, &b).await.unwrap();
+        // Truncate b after planning: its chunk fetch must fail, and the read
+        // must report that failure.
+        let len = std::fs::metadata(&b).unwrap().len();
+        std::fs::OpenOptions::new().write(true).open(&b).unwrap().set_len(len / 2).unwrap();
+        let e = read_plan(&f, pb, Arc::new(AtomicBool::new(false))).await.unwrap_err();
+        assert!(matches!(e, DenseError::Fetch(FetchError::Changed(_) | FetchError::Io(_))), "{e:?}");
+        // The fetcher stays usable and exact.
+        assert!(read(&f, &a).await.unwrap() == want_a);
+        let (c, want_c) = make(&d, "c.parquet", 500, 32, 1, 8);
+        assert!(read(&f, &c).await.unwrap() == want_c);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transport_error_then_reuse() {
+        use std::os::unix::fs::PermissionsExt;
+        // Running as root, a mode-0 file is still readable: nothing to test.
+        if std::fs::read("/proc/self/status").is_ok_and(|s| {
+            String::from_utf8_lossy(&s).lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"))
+        }) {
+            return;
+        }
+        let d = tmpdir("io");
+        let f = fetcher(1 << 30);
+        let (a, want_a) = make(&d, "a.parquet", 1000, 32, 1, 12);
+        // b: a copy of a whose version (ETag) stays the same but whose chunk
+        // cannot be read -- a transport error, not a changed object.
+        let b = d.0.join("b.parquet");
+        std::fs::copy(&a, &b).unwrap();
+        assert!(read(&f, &a).await.unwrap() == want_a);
+        let pb = plan(&f, b.to_str().unwrap()).await.unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0)).unwrap();
+        let e = read_plan(&f, pb, Arc::new(AtomicBool::new(false))).await.unwrap_err();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(e, DenseError::Fetch(FetchError::Io(_))), "{e:?}");
+        assert!(read(&f, &a).await.unwrap() == want_a);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_is_freed_with_the_fetcher() {
+        let d = tmpdir("drop");
+        let f = fetcher(1 << 30);
+        let (a, want) = make(&d, "a.parquet", 1000, 32, 4, 13);
+        assert!(read(&f, &a).await.unwrap() == want);
+        assert!(f.staging.retained().0 > 0);
+        // Once a read has returned, nothing else holds the fetcher (every
+        // task is joined), so dropping the last handle drops its pool.
+        let only = Arc::try_unwrap(f).unwrap_or_else(|_| panic!("a read left a fetcher handle behind"));
+        drop(only);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopped_read_then_reuse() {
+        let d = tmpdir("stop");
+        let f = fetcher(1 << 30);
+        let (a, want_a) = make(&d, "a.parquet", 1000, 32, 4, 9);
+        let pa = plan(&f, &a).await.unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let e = read_plan(&f, pa, stop).await.unwrap_err();
+        assert!(matches!(e, DenseError::Fetch(FetchError::Cancelled)), "{e:?}");
+        assert!(read(&f, &a).await.unwrap() == want_a);
+    }
+
+    #[test]
+    fn concurrent_reads_on_one_fetcher() {
+        let d = tmpdir("conc");
+        let files: Vec<(String, Vec<u8>)> = (0..6)
+            .map(|i| make(&d, &format!("f{i}.parquet"), 300 + 150 * i, 24 + 8 * (i % 3), 1 + i % 3, 100 + i as u32))
+            .collect();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        // A small cap too, so buffers are both reused and dropped under load.
+        for cap in [1u64 << 30, 200_000] {
+            let f = fetcher(cap);
+            std::thread::scope(|s| {
+                for t in 0..12 {
+                    let (f, files, rt) = (&f, &files, &rt);
+                    s.spawn(move || {
+                        for k in 0..20 {
+                            let (url, want) = &files[(t * 7 + k * 5) % files.len()];
+                            let got = rt.block_on(read(f, url)).unwrap();
+                            assert!(got == *want, "thread {t} iter {k}: {url} differs (cap {cap})");
+                        }
+                    });
+                }
+            });
+            assert!(f.staging.retained().1 <= cap);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_cap_is_honoured() {
+        let d = tmpdir("cap");
+        let (a, want) = make(&d, "a.parquet", 1000, 32, 1, 11);
+        let chunk = plan(&fetcher(0), &a).await.unwrap().chunks[0].len;
+        // Nothing kept at 0 or just under one chunk; exactly one chunk-sized
+        // buffer kept once it fits, however roomy the cap.
+        for (cap, n_kept) in [(0u64, 0usize), (chunk - 1, 0), (chunk, 1), (1 << 30, 1)] {
+            let f = fetcher(cap);
+            for _ in 0..3 {
+                assert!(read(&f, &a).await.unwrap() == want);
+            }
+            let (n, held) = f.staging.retained();
+            assert_eq!(n, n_kept, "cap {cap}");
+            assert!(held <= cap);
+            if n == 1 {
+                assert_eq!(held, chunk, "capacity tracks the chunk length exactly");
+            }
+        }
     }
 }

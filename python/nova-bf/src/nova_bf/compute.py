@@ -7313,6 +7313,396 @@ def _select_device(torch) -> str:
     return want
 
 
+class _ScanReads:
+    """Coordinate file handoff between reader threads and the in-order consumer.
+
+    Window permits limit files in flight to 2 * io_workers across reading,
+    filtering, and buffering. Each permit is released when the consumer
+    takes the file, keeping the unbounded pending queue in check.
+    """
+
+    def __init__(self, mine, io_workers: int):
+        self.work: Queue = Queue()
+        for item in mine:
+            self.work.put(item)
+        self.fq: Queue = Queue(maxsize=io_workers * 2)
+        self.window = Semaphore(io_workers * 2)
+        self.pending: dict[int, tuple] = {}
+
+    def claim(self):
+        """The next `(gidx, file)` to read, holding a window permit; None when
+        no file is left (the permit is given back)."""
+        self.window.acquire()
+        try:
+            return self.work.get_nowait()
+        except Empty:
+            self.window.release()
+            return None
+
+    def _fetch_or_raise(self) -> tuple:
+        it = self.fq.get()
+        if isinstance(it, Exception):
+            # The cause's text is repeated in the message: a validation
+            # error (missing/list filter field, bad sparse row, non-finite
+            # vector) is the useful part, and a CLI may print only str().
+            raise RuntimeError(
+                "a reader thread failed while reading/decoding a corpus file, or a "
+                "build thread while filtering/compacting it: "
+                f"{type(it).__name__}: {it}"
+            ) from it
+        return it
+
+    def take(self, want_gidx: int) -> tuple:
+        """The item for file `want_gidx`, in file order (see `_next_in_order`);
+        its window permit goes back, so a reader may start another file."""
+        item = _next_in_order(want_gidx, self.pending, self._fetch_or_raise)
+        self.window.release()
+        return item
+
+
+@dataclass
+class _CorpusRead:
+    """The per-run settings a reader thread reads and decodes each corpus file
+    with (see `_read_corpus_file`); the sparse fields are the queries' (vocab,
+    sign and smallest positive value), unused without a sparse search."""
+    cstore: Store
+    vts_needed: list
+    dense_col: str | None
+    sparse_col: str | None
+    multivector_col: str | None
+    id_col: str | None
+    filter_cols: list
+    filter_users: dict
+    read_cols: list
+    read_col_groups: dict | None
+    read_timing: bool
+    use_native_dense: bool
+    use_native_fetch: bool
+    corpus_date_fmts: object
+    need_sparse_norms: bool = False
+    sparse_q_nonneg: bool = False
+    sparse_q_min_pos: float = float("inf")
+    query_vocab: object = None
+    query_vocab_lut: object = None
+
+
+def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
+                         filter_cols):
+    """The corpus columns a scan reads and how: `(read_cols, read_timing,
+    use_native_dense, use_native_fetch, read_col_groups)`."""
+    read_cols = list(dict.fromkeys(
+        ([dense_col] if "dense" in vts_needed else [])
+        + ([sparse_col] if "sparse" in vts_needed else [])
+        + ([multivector_col] if "multivector" in vts_needed else [])
+        + ([id_col] if id_col else [])
+        + filter_cols
+    ))
+    # Optional read-phase profiling, grouped by column shape/type so timings remain 
+    # meaningful across corpora with different column names.
+    read_timing = profiling.read_timing_on()
+    # Use native dense reads when enabled and the column is needed only
+    # for dense search. Read profiling always uses PyArrow.
+    use_native_dense = (
+        "dense" in vts_needed and rust_fetch_dense_enabled() and not read_timing
+        and read_cols.count(dense_col) == 1
+        and dense_col not in ([id_col] if id_col else []) + filter_cols
+        and dense_col not in (
+            ([sparse_col] if "sparse" in vts_needed else [])
+            + ([multivector_col] if "multivector" in vts_needed else []))
+    )
+    if use_native_dense:
+        logger.info("dense corpus column %r: rust_fetch read path (params.rust_fetch_dense)", dense_col)
+    # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
+    # (params.rust_fetch_columns; see Store.read_columns_fetched).
+    use_native_fetch = rust_fetch_columns_enabled() and not read_timing
+    if use_native_fetch:
+        logger.info("corpus columns read by pyarrow: rust_fetch download (params.rust_fetch_columns)")
+    read_col_groups = {
+        "dense": [dense_col] if "dense" in vts_needed else [],
+        "sparse": [sparse_col] if "sparse" in vts_needed else [],
+        "multivector": [multivector_col] if "multivector" in vts_needed else [],
+        "text": [c for c in filter_cols if c in ("text", "url")],
+        "other": [c for c in read_cols
+                  if c not in (dense_col, sparse_col, multivector_col)
+                  and c not in ("text", "url")],
+    } if read_timing else None
+    return read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups
+
+def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
+    """Read and decode a corpus file for the filter-build stage.
+
+    `table` holds only filter columns (None if no table is needed).
+    `arrs` holds decoded vectors by vector type.
+    """
+    cstore, vts_needed, dense_col = rd.cstore, rd.vts_needed, rd.dense_col
+    sparse_col, multivector_col, id_col = rd.sparse_col, rd.multivector_col, rd.id_col
+    filter_cols, filter_users, read_cols = rd.filter_cols, rd.filter_users, rd.read_cols
+    read_col_groups, read_timing = rd.read_col_groups, rd.read_timing
+    use_native_dense, use_native_fetch = rd.use_native_dense, rd.use_native_fetch
+    corpus_date_fmts, need_sparse_norms = rd.corpus_date_fmts, rd.need_sparse_norms
+    sparse_q_nonneg, sparse_q_min_pos = rd.sparse_q_nonneg, rd.sparse_q_min_pos
+    query_vocab, query_vocab_lut = rd.query_vocab, rd.query_vocab_lut
+    t0 = time.perf_counter()
+    # Optional per-file read timing
+    rt: dict | None = None
+    
+    # Native dense reads return decoded vectors; PyArrow reads only the
+    # remaining columns to avoid downloading dense data twice.
+    # None triggers the PyArrow fallback.
+    try:
+        native = (
+            cstore.read_dense_versioned(f.read_path, dense_col)
+            if use_native_dense else None
+        )
+        native_dense, native_etag = native if native is not None else (None, None)
+        if read_timing:
+            table, rt = profiling.fetch_and_decode(
+                cstore, f.read_path, read_cols, read_col_groups)
+        elif native_dense is not None:
+            rest_cols = [c for c in read_cols if c != dense_col]
+            table = None
+            fetch_pinned = False
+            if rest_cols:
+                # Native download pinned to the SAME version as the
+                # dense read (None if that version is gone).
+                fetched = (cstore.read_columns_fetched(f.read_path, rest_cols,
+                                                       etag=native_etag)
+                           if use_native_fetch else None)
+                if fetched is not None:
+                    table, fetch_pinned = fetched[0], True
+                else:
+                    table = cstore.read_columns(f.read_path, rest_cols, ranged=False)
+                # Never keep a second reference to the table: the
+                # reader drops it before compaction (peak memory).
+                fetched = None
+            if (table is not None and not fetch_pinned
+                    and not cstore.same_version(f.read_path, native_etag)):
+                # Rewritten between the two reads: never pair one
+                # version's ids/filters with another's vectors.
+                # Read everything again in ONE pyarrow read.
+                logger.warning("%s changed during the read; re-reading it with "
+                               "pyarrow", f.key)
+                native_dense = None
+                table = cstore.read_columns(f.read_path, read_cols)
+            if (table is not None and native_dense is not None
+                    and len(table) != native_dense.shape[0]):
+                raise ValueError(
+                    f"{f.key}: native dense read gave {native_dense.shape[0]} "
+                    f"rows but the other columns have {len(table)}"
+                )
+        else:
+            fetched = (cstore.read_columns_fetched(f.read_path, read_cols)
+                       if use_native_fetch else None)
+            table = (fetched[0] if fetched is not None
+                     else cstore.read_columns(f.read_path, read_cols))
+            fetched = None  # see above: no second reference to the table
+    except Exception as exc:
+        # A filtered field this file lacks: say so (field, file) instead
+        # of pyarrow's bare `No match for FieldRef`.
+        _explain_corpus_read_error(exc, filter_users, cstore, f)
+        raise
+    # Per-file twin of the start-up check: a filtered field must not be
+    # a list column in ANY file. The schema is already decoded -- free.
+    if table is not None and filter_users:
+        filters_mod.check_corpus_filter_columns(filter_users, table.schema, f.key)
+
+    # Normalize declared datetime columns before any filter reads them.
+    ts = time.perf_counter()
+    if table is not None:
+        table = convert_table_date_columns(table, corpus_date_fmts)
+    if rt is not None:
+        rt["dates"] = time.perf_counter() - ts
+
+    # Decode each vector type once per file and share it across its specs.
+    arrs: dict[str, object] = {}
+    ts = time.perf_counter()
+    if "dense" in vts_needed:
+        arrs["dense"] = (native_dense if native_dense is not None
+                         else dense_to_2d(table[dense_col]))
+        # Same check on both read paths (native rust_fetch and
+        # pyarrow): a chunked np.isfinite over the decoded array.
+        check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
+    native_dense = None
+    if rt is not None:
+        # Recorded only when the stage RAN
+        if "dense" in vts_needed:
+            rt["dense_cast"] = time.perf_counter() - ts
+        ts = time.perf_counter()
+    if "multivector" in vts_needed:
+        arrs["multivector"] = multivector_to_ragged(table[multivector_col])
+        check_finite(arrs["multivector"][1], f"corpus file {f.key}",
+                     multivector_col, row_offsets=arrs["multivector"][0])
+        if rt is not None:
+            rt["multivector_cast"] = time.perf_counter() - ts
+    if rt is not None:
+        ts = time.perf_counter()
+    if "sparse" in vts_needed:
+        # Time sparse decode, norms/gate, and vocab remap separately.
+        sp_offsets, sp_idx, sp_val = sparse_to_coo_parts(
+            table[sparse_col],
+            source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)")
+        # Original (pre-remap) values: a NaN anywhere in the file
+        # is an error, even on a token no query uses.
+        check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
+                     row_offsets=sp_offsets)
+        if rt is not None:
+            rt["sparse_decode"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        # Norms/gate use the original, unremapped sparse values.
+        sp_norms = _sparse_file_norms(sp_offsets, sp_idx, sp_val) if need_sparse_norms else None
+        if rt is not None:
+            rt["sparse_norms"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        sp_gate = _zero_gate_file_ok(sp_val, sparse_q_nonneg, sparse_q_min_pos)
+        if rt is not None:
+            rt["sparse_gate"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        sp_offsets, sp_idx, sp_val = _remap_sparse_file(
+            sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
+        )
+        arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
+        if rt is not None:
+            rt["sparse_remap"] = time.perf_counter() - ts
+    if rt is not None:
+        ts = time.perf_counter()
+
+    # Keep IDs contiguous and aligned with `arrs`.
+    ids = table[id_col].combine_chunks() if id_col else None
+    if rt is not None:
+        rt["ids"] = time.perf_counter() - ts
+
+    # Keep only filter columns; vector/ID data is already retained elsewhere.
+    # `table` is None only on the native path with no other
+    # columns to read (no ids, filters or other vector types).
+    n_rows_file = len(table) if table is not None else int(arrs["dense"].shape[0])
+    ts = time.perf_counter()
+    if filter_cols:
+        table = table.select(filter_cols)
+    if rt is not None:
+        rt["select"] = time.perf_counter() - ts
+    t1 = time.perf_counter()
+    if rt is not None:
+        rt["rows"] = n_rows_file
+        rt["total"] = t1 - t0
+        profiling.read_split_add({k: v for k, v in rt.items()
+                         if k not in ("rows",)})
+        mb = rt["bytes"] / 1e6
+
+        # Build stage logging from the shared field list so instrumentation stays
+        # in sync when stages are added or split.
+        stages = " ".join(
+            f"{k}={rt[k]:.3f}s" for k in profiling.READ_SPLIT_FIELDS
+            if k in rt
+        )
+        logger.info(
+            "read-split file=%s rows=%d MB=%.0f total=%.3fs "
+            "(includes the per-column-group RE-READS below, which "
+            "is why the stages do not sum to it) | fetch %s | %s | "
+            "group re-reads: %s",
+            f.key.rsplit("/", 1)[-1], n_rows_file, mb, rt["total"],
+            ("ranged" if rt.get("fetch_mode")
+             else "single-stream") + f" {mb / max(rt['fetch'], 1e-9):.0f} MB/s",
+            stages,
+            " ".join(
+                f"{k[len('decode_parquet_'):]}={v:.3f}s"
+                for k, v in sorted(rt.items())
+                if k.startswith("decode_parquet_")
+            ) or "none",
+        )
+    return [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
+
+def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
+    """The run's rust_fetch settings from `cfg.params` (see `configure_rust_fetch`)."""
+    configure_rust_fetch(
+        dense=cfg.params.rust_fetch_dense, columns=cfg.params.rust_fetch_columns,
+        concurrency=cfg.params.rust_fetch_concurrency,
+        part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
+        staging_mib=cfg.params.rust_fetch_staging_mib, threads=cfg.params.rust_fetch_threads,
+        # the scan's reader count, resolved as the scan resolves it
+        io_workers=max(1, io_workers if io_workers is not None else cfg.params.io_workers))
+
+
+def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
+                io_workers: int | None = None, io_thread_count: int | None = None,
+                cpu_thread_count: int | None = None, max_files: int | None = None):
+    """Run nova-bf's corpus reader pipeline without queries, search, or GPU.
+
+    Uses the same I/O configuration and reader threads as `run_compute`.
+    Yields (gidx, file, n_rows) in file order, discarding decoded data
+    before each yield.
+
+    `files` overrides the corpus listing; `max_files` limits file count.
+    Supports unfiltered dense configs only. Closing the iterator stops
+    readers after their current reads finish.
+    """
+    vts_needed = sorted({s.vector_type for s in cfg.searches})
+    if vts_needed != ["dense"] or any(s.filter is not None for s in cfg.searches):
+        raise ValueError("read_corpus reads dense, unfiltered configs only; this one has "
+                         f"vector types {vts_needed} and "
+                         f"{sum(s.filter is not None for s in cfg.searches)} filtered search(es)")
+    io_workers = max(1, io_workers if io_workers is not None else cfg.params.io_workers)
+    _configure_rust_fetch(cfg, io_workers)
+    configure_thread_pools(cfg, io_thread_count, cpu_thread_count)
+    cstore = Store(cfg.corpus.path, ranged_get=cfg.params.io_ranged_get, s3=cfg.corpus.s3)
+    if files is None:
+        all_files = filter_corpus_files(cstore.list_parquets(), cfg.corpus.include,
+                                        cfg.corpus.exclude)
+    else:
+        all_files = [ParquetFile(p, cstore._loader_key(p)) for p in files]
+    mine = list(enumerate(all_files))
+    if max_files is not None:
+        mine = mine[:max_files]
+    dense_col, id_col = cfg.corpus.dense_column, cfg.corpus.id_column
+    read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups = (
+        _corpus_read_columns(vts_needed, dense_col, None, None, id_col, []))
+    rd = _CorpusRead(
+        cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=None,
+        multivector_col=None, id_col=id_col, filter_cols=[], filter_users={},
+        read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
+        use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+        corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
+    return _read_corpus_iter(rd, mine, io_workers)
+
+
+def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
+    sr = _ScanReads(mine, io_workers)
+
+    def reader():
+        while True:
+            item = sr.claim()
+            if item is None:
+                return
+            try:
+                state = _read_corpus_file(rd, *item)
+                sr.fq.put((state[0], state[1], state[5]))
+                state = None
+            except Exception as exc:
+                sr.fq.put(exc)
+                return
+
+    threads = [Thread(target=reader, name="bf-read", daemon=True) for _ in range(io_workers)]
+    for t in threads:
+        t.start()
+    try:
+        for want_gidx, _f in mine:
+            yield sr.take(want_gidx)
+    finally:
+        # Stop early: no new files, then wake every reader waiting for a permit
+        # and drain what the others still hand over until all have returned.
+        while True:
+            try:
+                sr.work.get_nowait()
+            except Empty:
+                break
+        for _ in threads:
+            sr.window.release()
+        while any(t.is_alive() for t in threads):
+            try:
+                sr.fq.get(timeout=0.05)
+            except Empty:
+                pass
+
+
 def configure_thread_pools(cfg, io_thread_count: int | None,
                           cpu_thread_count: int | None) -> tuple[int, int]:
     """Size pyarrow's IO and DECODE pools; return `(decode width, io width)`.
@@ -7604,10 +7994,7 @@ def run_compute(
     # After the reset, which returns the mode to "unconfigured".
     twopass.set_rescore_mode(cfg.params.two_pass_rescore)
     twopass.set_pipeline_pass_one(cfg.params.pipeline_pass_one)
-    configure_rust_fetch(
-        dense=cfg.params.rust_fetch_dense, columns=cfg.params.rust_fetch_columns,
-        concurrency=cfg.params.rust_fetch_concurrency,
-        part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks)
+    _configure_rust_fetch(cfg, io_workers)
     # Local imports: both modules are imported function-locally throughout this
     # file (triton is optional), and `topk_triton` is otherwise reached only via
     # `tiebreak`.
@@ -8741,44 +9128,9 @@ def run_compute(
 
     corpus_date_fmts = normalize_date_fields(cfg.corpus.date_fields)
 
-    read_cols = list(dict.fromkeys(
-        ([dense_col] if "dense" in vts_needed else [])
-        + ([sparse_col] if "sparse" in vts_needed else [])
-        + ([multivector_col] if "multivector" in vts_needed else [])
-        + ([id_col] if id_col else [])
-        + filter_cols
-    ))
-    # Optional read-phase profiling, grouped by column shape/type so timings remain 
-    # meaningful across corpora with different column names.
-    read_timing = profiling.read_timing_on()
-    # rust_fetch dense read path (params.rust_fetch_dense; see io.py). Read timing
-    # keeps the pyarrow path: it exists to profile THAT path's stages.
-    # Only when the dense column plays no other role (id / filter / another
-    # vector type would need it from the pyarrow table too).
-    use_native_dense = (
-        "dense" in vts_needed and rust_fetch_dense_enabled() and not read_timing
-        and read_cols.count(dense_col) == 1
-        and dense_col not in ([id_col] if id_col else []) + filter_cols
-        and dense_col not in (
-            ([sparse_col] if "sparse" in vts_needed else [])
-            + ([multivector_col] if "multivector" in vts_needed else []))
-    )
-    if use_native_dense:
-        logger.info("dense corpus column %r: rust_fetch read path (params.rust_fetch_dense)", dense_col)
-    # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
-    # (params.rust_fetch_columns; see Store.read_columns_fetched).
-    use_native_fetch = rust_fetch_columns_enabled() and not read_timing
-    if use_native_fetch:
-        logger.info("corpus columns read by pyarrow: rust_fetch download (params.rust_fetch_columns)")
-    read_col_groups = {
-        "dense": [dense_col] if "dense" in vts_needed else [],
-        "sparse": [sparse_col] if "sparse" in vts_needed else [],
-        "multivector": [multivector_col] if "multivector" in vts_needed else [],
-        "text": [c for c in filter_cols if c in ("text", "url")],
-        "other": [c for c in read_cols
-                  if c not in (dense_col, sparse_col, multivector_col)
-                  and c not in ("text", "url")],
-    } if read_timing else None
+    read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups = (
+        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col,
+                             id_col, filter_cols))
     # HERE, not in `profiling.configure()`: that runs after the reader threads
     # start, so resetting there discards timings files have already reported
     # (measured: 82% of the split silently lost, and no test catches it).
@@ -8847,16 +9199,20 @@ def run_compute(
         raise
     try:
         _start_threshold_exchange()
-        work: Queue = Queue()
-        for item in mine:
-            work.put(item)
-        fq: Queue = Queue(maxsize=io_workers * 2)
-
-        # `pending` is unbounded, so the queue size alone cannot bound memory while
-        #  waiting for an earlier file. Hold a permit from read start through consume
-        #  to cap the entire in-flight pipeline at `2 * io_workers` files, including
-        #  files waiting for or in the filter-build stage.
-        window = Semaphore(io_workers * 2)
+        # The files to read, the `2 * io_workers` window of files in flight (read
+        # start through consume, including files waiting for or in the
+        # filter-build stage) and the queue readers hand finished files to.
+        sr = _ScanReads(mine, io_workers)
+        fq = sr.fq
+        rd = _CorpusRead(
+            cstore=cstore, vts_needed=vts_needed, dense_col=dense_col,
+            sparse_col=sparse_col, multivector_col=multivector_col, id_col=id_col,
+            filter_cols=filter_cols, filter_users=filter_users, read_cols=read_cols,
+            read_col_groups=read_col_groups, read_timing=read_timing,
+            use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+            corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
+            sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
+            query_vocab=query_vocab, query_vocab_lut=query_vocab_lut)
 
         # Separate reading and filtering so downloads continue during filter
         # evaluation and compaction. Without filters, the reader builds inline.
@@ -9063,12 +9419,10 @@ def run_compute(
 
         def _read_files():
             while True:
-                window.acquire()
-                try:
-                    gidx, f = work.get_nowait()
-                except Empty:
-                    window.release()
+                item = sr.claim()
+                if item is None:
                     return
+                gidx, f = item
                 # Taken after `window`, before the download (and its clock)
                 # starts; the build stage owns it from the hand-off on.
                 handed_off = False
@@ -9077,179 +9431,10 @@ def run_compute(
                 # Propagate reader failures through the queue so the consumer does not block
                 # forever waiting for a file whose reader thread exited.
                 try:
-                    t0 = time.perf_counter()
-                    # Optional per-file read timing
-                    rt: dict | None = None
-                    # Native dense path (opt-in, see io.py): the dense column
-                    # arrives already decoded; pyarrow reads only the OTHER
-                    # columns (projected -- never a whole-file ranged GET,
-                    # which would re-buy the dense bytes). None = fall back.
-                    try:
-                        native = (
-                            cstore.read_dense_versioned(f.read_path, dense_col)
-                            if use_native_dense else None
-                        )
-                        native_dense, native_etag = native if native is not None else (None, None)
-                        if read_timing:
-                            table, rt = profiling.fetch_and_decode(
-                                cstore, f.read_path, read_cols, read_col_groups)
-                        elif native_dense is not None:
-                            rest_cols = [c for c in read_cols if c != dense_col]
-                            table = None
-                            fetch_pinned = False
-                            if rest_cols:
-                                # Native download pinned to the SAME version as the
-                                # dense read (None if that version is gone).
-                                fetched = (cstore.read_columns_fetched(f.read_path, rest_cols,
-                                                                       etag=native_etag)
-                                           if use_native_fetch else None)
-                                if fetched is not None:
-                                    table, fetch_pinned = fetched[0], True
-                                else:
-                                    table = cstore.read_columns(f.read_path, rest_cols, ranged=False)
-                                # Never keep a second reference to the table: the
-                                # reader drops it before compaction (peak memory).
-                                fetched = None
-                            if (table is not None and not fetch_pinned
-                                    and not cstore.same_version(f.read_path, native_etag)):
-                                # Rewritten between the two reads: never pair one
-                                # version's ids/filters with another's vectors.
-                                # Read everything again in ONE pyarrow read.
-                                logger.warning("%s changed during the read; re-reading it with "
-                                               "pyarrow", f.key)
-                                native_dense = None
-                                table = cstore.read_columns(f.read_path, read_cols)
-                            if (table is not None and native_dense is not None
-                                    and len(table) != native_dense.shape[0]):
-                                raise ValueError(
-                                    f"{f.key}: native dense read gave {native_dense.shape[0]} "
-                                    f"rows but the other columns have {len(table)}"
-                                )
-                        else:
-                            fetched = (cstore.read_columns_fetched(f.read_path, read_cols)
-                                       if use_native_fetch else None)
-                            table = (fetched[0] if fetched is not None
-                                     else cstore.read_columns(f.read_path, read_cols))
-                            fetched = None  # see above: no second reference to the table
-                    except Exception as exc:
-                        # A filtered field this file lacks: say so (field, file) instead
-                        # of pyarrow's bare `No match for FieldRef`.
-                        _explain_corpus_read_error(exc, filter_users, cstore, f)
-                        raise
-                    # Per-file twin of the start-up check: a filtered field must not be
-                    # a list column in ANY file. The schema is already decoded -- free.
-                    if table is not None and filter_users:
-                        filters_mod.check_corpus_filter_columns(filter_users, table.schema, f.key)
-
-                    # Normalize declared datetime columns before any filter reads them.
-                    ts = time.perf_counter()
-                    if table is not None:
-                        table = convert_table_date_columns(table, corpus_date_fmts)
-                    if rt is not None:
-                        rt["dates"] = time.perf_counter() - ts
-
-                    # Decode each vector type once per file and share it across its specs.
-                    arrs: dict[str, object] = {}
-                    ts = time.perf_counter()
-                    if "dense" in vts_needed:
-                        arrs["dense"] = (native_dense if native_dense is not None
-                                         else dense_to_2d(table[dense_col]))
-                        # Same check on both read paths (native rust_fetch and
-                        # pyarrow): a chunked np.isfinite over the decoded array.
-                        check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
-                    native_dense = None
-                    if rt is not None:
-                        # Recorded only when the stage RAN
-                        if "dense" in vts_needed:
-                            rt["dense_cast"] = time.perf_counter() - ts
-                        ts = time.perf_counter()
-                    if "multivector" in vts_needed:
-                        arrs["multivector"] = multivector_to_ragged(table[multivector_col])
-                        check_finite(arrs["multivector"][1], f"corpus file {f.key}",
-                                     multivector_col, row_offsets=arrs["multivector"][0])
-                        if rt is not None:
-                            rt["multivector_cast"] = time.perf_counter() - ts
-                    if rt is not None:
-                        ts = time.perf_counter()
-                    if "sparse" in vts_needed:
-                        # Time sparse decode, norms/gate, and vocab remap separately.
-                        sp_offsets, sp_idx, sp_val = sparse_to_coo_parts(
-                            table[sparse_col],
-                            source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)")
-                        # Original (pre-remap) values: a NaN anywhere in the file
-                        # is an error, even on a token no query uses.
-                        check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
-                                     row_offsets=sp_offsets)
-                        if rt is not None:
-                            rt["sparse_decode"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        # Norms/gate use the original, unremapped sparse values.
-                        sp_norms = _sparse_file_norms(sp_offsets, sp_idx, sp_val) if need_sparse_norms else None
-                        if rt is not None:
-                            rt["sparse_norms"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        sp_gate = _zero_gate_file_ok(sp_val, sparse_q_nonneg, sparse_q_min_pos)
-                        if rt is not None:
-                            rt["sparse_gate"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        sp_offsets, sp_idx, sp_val = _remap_sparse_file(
-                            sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
-                        )
-                        arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
-                        if rt is not None:
-                            rt["sparse_remap"] = time.perf_counter() - ts
-                    if rt is not None:
-                        ts = time.perf_counter()
-
-                    # Keep IDs contiguous and aligned with `arrs`.
-                    ids = table[id_col].combine_chunks() if id_col else None
-                    if rt is not None:
-                        rt["ids"] = time.perf_counter() - ts
-
-                    # Keep only filter columns; vector/ID data is already retained elsewhere.
-                    # `table` is None only on the native path with no other
-                    # columns to read (no ids, filters or other vector types).
-                    n_rows_file = len(table) if table is not None else int(arrs["dense"].shape[0])
-                    ts = time.perf_counter()
-                    if filter_cols:
-                        table = table.select(filter_cols)
-                    if rt is not None:
-                        rt["select"] = time.perf_counter() - ts
-                    t1 = time.perf_counter()
-                    if rt is not None:
-                        rt["rows"] = n_rows_file
-                        rt["total"] = t1 - t0
-                        profiling.read_split_add({k: v for k, v in rt.items()
-                                         if k not in ("rows",)})
-                        mb = rt["bytes"] / 1e6
-
-                        # Build stage logging from the shared field list so instrumentation stays
-                        # in sync when stages are added or split.
-                        stages = " ".join(
-                            f"{k}={rt[k]:.3f}s" for k in profiling.READ_SPLIT_FIELDS
-                            if k in rt
-                        )
-                        logger.info(
-                            "read-split file=%s rows=%d MB=%.0f total=%.3fs "
-                            "(includes the per-column-group RE-READS below, which "
-                            "is why the stages do not sum to it) | fetch %s | %s | "
-                            "group re-reads: %s",
-                            f.key.rsplit("/", 1)[-1], n_rows_file, mb, rt["total"],
-                            ("ranged" if rt.get("fetch_mode")
-                             else "single-stream") + f" {mb / max(rt['fetch'], 1e-9):.0f} MB/s",
-                            stages,
-                            " ".join(
-                                f"{k[len('decode_parquet_'):]}={v:.3f}s"
-                                for k, v in sorted(rt.items())
-                                if k.startswith("decode_parquet_")
-                            ) or "none",
-                        )
+                    state = _read_corpus_file(rd, gidx, f)
                     # Hand the file to the filter-build stage. With filters it runs
                     # on a build thread, so this reader can start its next download
                     # now; this file keeps its `window` permit until consumed.
-                    state = [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
-                    table = arrs = ids = None
-                    sp_offsets = sp_idx = sp_val = sp_norms = sp_gate = None
                     if build_q is None:
                         _build_file(state)
                     else:
@@ -9282,23 +9467,6 @@ def run_compute(
         # normalized to float32-equivalent size; other vector types use their batch size.
         bytes_seen = 0
         wall0 = time.perf_counter()
-
-        def _fetch_or_raise() -> tuple:
-            it = fq.get()
-            if isinstance(it, Exception):
-                # The cause's text is repeated in the message: a validation
-                # error (missing/list filter field, bad sparse row, non-finite
-                # vector) is the useful part, and a CLI may print only str().
-                raise RuntimeError(
-                    "a reader thread failed while reading/decoding a corpus file, or a "
-                    "build thread while filtering/compacting it: "
-                    f"{type(it).__name__}: {it}"
-                ) from it
-            return it
-
-        # Restore deterministic file order after concurrent readers. `pending` is
-        # bounded by the end-to-end `window` semaphore, not by `fq` alone.
-        pending: dict[int, tuple] = {}
 
         # Reset the process-wide prune tallies FIRST, and unconditionally.
         # A disable left by an earlier run's failed audit survives the reset
@@ -9414,10 +9582,10 @@ def run_compute(
         with tqdm(total=len(mine), unit="file", dynamic_ncols=True, desc="bf") as bar:
             for want_gidx, _f in mine:
                 w0 = time.perf_counter()
-                gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows, rsec, fsec = _next_in_order(
-                    want_gidx, pending, _fetch_or_raise
-                )
-                window.release()  # file consumed — a reader may start another
+                # In file order; the file's window permit goes back, so a reader
+                # may start another.
+                gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows, rsec, fsec = sr.take(
+                    want_gidx)
                 io_wait += time.perf_counter() - w0
                 read_secs += rsec
                 filter_secs += fsec

@@ -305,6 +305,7 @@ class ParamsConfig(BaseModel):
     # Pending files are capped at 2 * io_workers, with uncompacted files
     # further limited to 1.5 * io_workers to bound memory in filter-bound runs.
     io_workers: int = 16
+    
     # pyarrow's global IO thread pool size = the TRUE S3 fetch concurrency (see
     # io_workers). 0 → leave pyarrow's default (~8). Raise it (e.g. 32) to test
     # whether the IO pool, rather than the NIC, is the throughput ceiling: if
@@ -312,14 +313,17 @@ class ParamsConfig(BaseModel):
     # pool-bound; if it stays flat you're network-bound. Applied via
     # pa.set_io_thread_count() once at startup.
     io_thread_count: int = 0
+    
     # PyArrow CPU threads used for Parquet decoding/decompression, separate from
     # the I/O thread pool. 0 uses os.cpu_count() rather than PyArrow's default,
     # which may inherit OMP_NUM_THREADS and unintentionally serialize decoding.
     cpu_thread_count: int = 0
+    
     # Use concurrent byte-range reads for large Parquet files with few row groups,
     # improving I/O throughput at the cost of extra host RAM (~one file size).
     # Disabled by default; Arrow-native reads are preferable for many row groups.
     io_ranged_get: bool = False
+    
     # Rust-based corpus I/O (enabled by default).
     # Falls back to pyarrow for unsupported files or configurations.
     #   dense: Downloads and decodes dense vectors directly into a (rows, dim) array.
@@ -335,6 +339,16 @@ class ParamsConfig(BaseModel):
     rust_fetch_concurrency: int = Field(default=128, ge=1, strict=True)
     rust_fetch_part_mib: int = Field(default=16, ge=1, strict=True)
     rust_fetch_chunks: int = Field(default=8, ge=1, strict=True)
+    
+    # Retained staging buffer memory in MiB. Auto sizes the pool to peak
+    # concurrent chunk usage; 0 disables retention. Does not affect results.
+    # Override: NOVA_BF_RUST_FETCH_STAGING_MIB.
+    rust_fetch_staging_mib: int | None = Field(default=None, ge=0, strict=True)
+    
+    # Tokio worker threads shared by all readers. Auto = min(usable CPUs, 16).
+    # Override: NOVA_BF_RUST_FETCH_THREADS.
+    rust_fetch_threads: int | None = Field(default=None, ge=1, le=1024, strict=True)
+    
     # Maximum rows scored per GPU batch for dense / sparse searches to limit
     # memory usage. Shared across searches of this vector type. None processes
     # the entire file (or union of filtered rows). Both default to 8192, the
@@ -342,14 +356,17 @@ class ParamsConfig(BaseModel):
     # selection.
     dense_batch_size: int | None = Field(default=8192, gt=0)
     sparse_batch_size: int | None = Field(default=8192, gt=0)
+    
     # Sparse scoring only. When the dense corpus operand exceeds the swap-memory
     # budget, chunk rows and stay on the faster, more reproducible dense GEMM path.
     # Set False to use the legacy sparse-CSR transpose fallback.
     sparse_chunk: bool = True
+    
     # Sparse scoring backend. "auto" uses the Triton posting-list kernel when
     # available and falls back to cuSPARSE. "posting" requires the Triton kernel;
     # "cusparse" always uses the densify + cuSPARSE path.
     sparse_kernel: Literal["auto", "posting", "cusparse"] = "auto"
+    
     # Sparse block-max skipping for the sparse posting kernel's hot path.
     # "on" (default) enables it; "off" disables skipping; "overhead" builds bounds
     # without skipping to measure overhead. Final (merged) results are
@@ -363,10 +380,12 @@ class ParamsConfig(BaseModel):
     # in the manifest. Each kernel variant is checked on first use (an
     # adversarial fp-model probe, then sampled rows against cuSPARSE).
     sparse_block_skip: Literal["off", "on", "overhead"] = "on"
+    
     # Documents per sub-block (tuning knob; 64 is the measured default). A
     # power of two up to 512, so it divides the kernel's 512-document block;
     # widths below 16 (more than 32 sub-blocks per block) are declined at run time.
     sparse_block_skip_sub: int = Field(default=64, ge=1, le=512, strict=True)
+    
     # Leave dead sub-blocks' cells unwritten and let the top-k kernel mask them
     # out (True), or store -inf there (False; A/B of the elision itself).
     sparse_block_skip_elide: bool = True
@@ -384,6 +403,7 @@ class ParamsConfig(BaseModel):
         if v & (v - 1):
             raise ValueError("sparse_block_skip_sub must be a power of two")
         return v
+    
     # Memory budget (MiB) for the FP32 MaxSim score block, not total GPU memory.
     # Tile sizes are estimated by splitting the budget evenly across query and
     # document tokens, using their average token counts.
@@ -397,6 +417,7 @@ class ParamsConfig(BaseModel):
         if isinstance(v, bool):
             raise ValueError("multivector_budget_mib is a size in MiB, not a boolean")
         return v
+    
     # MaxSim implementation. `torch` is the established matmul + segmented
     # reduction path. `triton_reduce` retains the cuBLAS FP32 matmul but
     # fuses the ragged max/sum reduction (requires CUDA + Triton, fails
@@ -405,6 +426,7 @@ class ParamsConfig(BaseModel):
     # working. (A fully fused `triton` backend was removed after measuring
     # ~4x slower than triton_reduce — see docs/brute-force/multivector-maxsim.md.)
     multivector_kernel: Literal["torch", "triton_reduce", "auto"] = "auto"
+    
     # CUDA-only ordered transfer prefetch for multivector slices. The next
     # packed ragged slice is copied through pinned host staging on a dedicated
     # CUDA stream while the current slice's GEMM/reduction/top-k work runs.
@@ -450,6 +472,7 @@ class ParamsConfig(BaseModel):
         if v is False:
             return "off"
         return v
+    
     # Allow TF32 tensor-core matmuls on Ampere+ GPUs (CUDA only — a no-op on
     # CPU). OFF by default so ground truth stays bit-for-bit f32, matching
     # Qdrant's f32 scoring exactly. When on, the score matmul runs in TF32
@@ -463,10 +486,12 @@ class ParamsConfig(BaseModel):
     # pathological score ties at your k). Affects every vector_type's dense
     # matmul (dense scoring, multivector MaxSim); sparse SpMM is unaffected.
     allow_tf32: bool = False
+    
     # Exact dense-score optimization: `auto` (the default) uses the two-pass
     # path when its runtime eligibility, safety, and crossover checks agree;
     # `off` always uses the ordinary one-pass fp32 path.
     two_pass: Literal["auto", "off"] = "auto"
+    
     # Second-pass rescoring: `slice` rescores the live queries with a cuBLAS
     # GEMM at exactly their height; `slice-padded` pads that GEMM to a height
     # verified against the full one, producing byte-identical one-pass
@@ -483,34 +508,41 @@ class ParamsConfig(BaseModel):
     # memory pressure triggers a fallback.
     # Override with NOVA_BF_PIPELINE_PASS_ONE (0 disables).
     pipeline_pass_one: bool = PIPELINE_PASS_ONE_DEFAULT
+    
     # Merge partials in row batches and stream results to disk to bound memory.
     # `None` auto-sizes for ~20M candidate slots; set explicitly to trade more
     # memory for larger batches and fewer parquet row groups. Merge warns when 
     # your value is above its own target.
     merge_batch_size: int | None = None
+    
     # Merge partials by range-fetching each file into memory before Parquet parsing.
     # Helps remote single-row-group partials, but adds one raw file's bytes per
     # in-flight partial and is usually slower for local storage.
     merge_ranged_reads: bool = False
+    
     # How many partials the merge may hold IN FLIGHT at once. 2 gives
     # read/fold overlap -- one partial folding while the next arrives; 1 makes
     # the merge strictly sequential.
     merge_window: int = Field(default=2, ge=1, strict=True)
+    
     # Force the merge past its provenance checks (mixed runs, config
     # mismatch, tie-break mismatch, missing ranks). The output is stamped
     # `nova_bf.merge_forced=true` and is NOT verified ground truth. Duplicate
     # rank coverage is refused regardless -- see `merge._refuse`. Overridable
     # per-invocation with NOVA_BF_MERGE_FORCE.
     merge_force: bool = False
+    
     # Fleet runs: workers share their running per-query top scores under
     # `<output.path>/_thresholds/` and prune against the combined k-th best.
     # Exact. Off by itself for a single worker; needs a shared output.path.
     threshold_exchange: bool = True
+    
     # Seconds between polls for peers' updated scores.
     threshold_exchange_refresh_s: float = Field(default=5.0, gt=0.0, le=threading.TIMEOUT_MAX,
                                                 allow_inf_nan=False, strict=True)
     # Peer files downloaded concurrently per poll.
     threshold_exchange_fetch_concurrency: int = Field(default=8, ge=1, strict=True)
+    
     # With the exchange on: drop partial entries that cannot reach the global
     # top-k (~k/N per query left), so the merge reads less. Verified by merge.
     trim_partials: bool = True

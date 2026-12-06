@@ -3,7 +3,7 @@
 //! buffer. No Python here -- `python.rs` wraps this and releases the GIL.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -199,6 +199,9 @@ pub struct FetchConfig {
     pub connect_timeout: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// Most bytes of idle staging buffers the fetcher keeps between reads
+    /// (see `StagingPool`); 0 keeps none.
+    pub staging_pool_bytes: u64,
 }
 
 impl Default for FetchConfig {
@@ -211,7 +214,78 @@ impl Default for FetchConfig {
             connect_timeout: Duration::from_secs(5),
             backoff_base: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
+            staging_pool_bytes: DEFAULT_STAGING_POOL_BYTES,
         }
+    }
+}
+
+/// Default cap on retained staging buffers (1 GiB).
+pub const DEFAULT_STAGING_POOL_BYTES: u64 = 1 << 30;
+
+/// Reusable download buffers that avoid repeated allocation and page faults.
+///
+/// Buffers are exclusively owned between `take` and `give` and may contain
+/// stale data. Callers must overwrite bytes before reading them.
+/// Returned buffers are freed if retaining them would exceed `cap`.
+/// The cap can be raised as chunk sizes become known.
+pub struct StagingPool {
+    cap: AtomicU64,
+    idle: Mutex<Vec<Vec<u8>>>,
+}
+
+impl StagingPool {
+    pub fn new(cap: u64) -> Self {
+        Self { cap: AtomicU64::new(cap), idle: Mutex::new(Vec::new()) }
+    }
+
+    /// Return a buffer of at least `need` bytes, owned until `give`.
+    /// Reuse the smallest fitting buffer or grow the largest available.
+    /// Only newly added bytes are zero-filled.
+    pub fn take(&self, need: usize) -> Vec<u8> {
+        let picked = {
+            let mut idle = self.idle.lock().unwrap();
+            let fit = idle.iter().enumerate().filter(|(_, b)| b.len() >= need).min_by_key(|(_, b)| b.len());
+            let i = fit.or_else(|| idle.iter().enumerate().max_by_key(|(_, b)| b.len())).map(|(i, _)| i);
+            i.map(|i| idle.swap_remove(i))
+        };
+        let mut buf = picked.unwrap_or_default();
+        if buf.len() < need {
+            buf.reserve_exact(need - buf.len());
+            buf.resize(need, 0);
+        }
+        // Test builds hand out buffers full of a marker byte, so any read of
+        // bytes the caller did not write (stale or never fetched) shows up.
+        #[cfg(any(test, feature = "pool-poison"))]
+        buf.fill(0xAA);
+        buf
+    }
+
+    /// Return a buffer taken with `take`. Freed (outside the lock) when
+    /// keeping it would put the idle total over the cap.
+    pub fn give(&self, buf: Vec<u8>) {
+        let mut idle = self.idle.lock().unwrap();
+        let held: u64 = idle.iter().map(|b| b.capacity() as u64).sum();
+        if held + buf.capacity() as u64 <= self.cap.load(Ordering::Relaxed) {
+            idle.push(buf);
+        } else {
+            drop(idle);
+            drop(buf);
+        }
+    }
+
+    /// (idle buffers, their total capacity in bytes).
+    pub fn retained(&self) -> (usize, u64) {
+        let idle = self.idle.lock().unwrap();
+        (idle.len(), idle.iter().map(|b| b.capacity() as u64).sum())
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// Raise the cap to at least `n` (never lowers it); returns the cap now.
+    pub fn raise_cap(&self, n: u64) -> u64 {
+        self.cap.fetch_max(n, Ordering::Relaxed).max(n)
     }
 }
 
@@ -541,13 +615,16 @@ pub async fn fetch_spans(
     }
 }
 
-/// Long-lived fetcher: config, a shared GET semaphore, and a cache of object
-/// stores (one per bucket; each owns a reqwest connection pool).
+/// Long-lived fetcher: config, a shared GET semaphore, a cache of object
+/// stores (one per bucket; each owns a reqwest connection pool), and the
+/// staging buffers dense reads reuse.
 pub struct Fetcher {
     pub cfg: Arc<FetchConfig>,
     pub s3: S3Settings,
     sem: Arc<Semaphore>,
     stores: Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
+    /// Staging buffers reused across this fetcher's dense reads.
+    pub staging: StagingPool,
 }
 
 impl Fetcher {
@@ -560,6 +637,7 @@ impl Fetcher {
         }
         Ok(Self {
             sem: Arc::new(Semaphore::new(cfg.concurrency)),
+            staging: StagingPool::new(cfg.staging_pool_bytes),
             cfg: Arc::new(cfg),
             s3,
             stores: Mutex::new(HashMap::new()),
@@ -1087,4 +1165,41 @@ mod tests {
         assert!(matches!(e, FetchError::Cancelled), "{e:?}");
     }
 
+    #[test]
+    fn staging_pool_best_fit_growth_and_cap() {
+        let p = StagingPool::new(1000);
+        let a = p.take(100);
+        assert_eq!((a.len(), a.capacity()), (100, 100));
+        assert!(a.iter().all(|&b| b == 0xAA), "test builds poison every buffer handed out");
+        let b = p.take(300);
+        p.give(a);
+        p.give(b);
+        assert_eq!(p.retained(), (2, 400));
+        // Smallest that fits.
+        let c = p.take(50);
+        assert_eq!(c.len(), 100);
+        p.give(c);
+        // None fits: the largest grows, exactly.
+        let d = p.take(500);
+        assert_eq!((d.len(), d.capacity()), (500, 500));
+        assert_eq!(p.retained(), (1, 100));
+        p.give(d);
+        assert_eq!(p.retained(), (2, 600));
+        // Over the cap: freed, the idle set unchanged.
+        p.give(vec![0u8; 401]);
+        assert_eq!(p.retained(), (2, 600));
+        p.give(vec![0u8; 400]);
+        assert_eq!(p.retained(), (3, 1000));
+        // Bigger than the cap on its own: never kept.
+        let q = StagingPool::new(10);
+        q.give(vec![0u8; 11]);
+        assert_eq!(q.retained(), (0, 0));
+        // Raising the cap keeps what it used to free; lowering is a no-op.
+        assert_eq!(q.raise_cap(11), 11);
+        assert_eq!(q.raise_cap(5), 11);
+        assert_eq!(q.cap(), 11);
+        q.give(vec![0u8; 11]);
+        assert_eq!(q.retained(), (1, 11));
+        assert_eq!(StagingPool::new(0).take(0).len(), 0);
+    }
 }

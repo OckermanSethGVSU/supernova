@@ -69,8 +69,8 @@ REVERSE_PATCHES = [
     #    by `len(table)` either, since patch 1 sets `table` to None by then.
     #    Keeping it is harmless: patch 4 restores `n_rows = len(table)`, so the
     #    un-optimised path is reproduced either way.
-    ("                    if filter_cols:\n"
-     "                        table = table.select(filter_cols)\n", ""),
+    ("    if filter_cols:\n"
+     "        table = table.select(filter_cols)\n", ""),
     ("                n_rows = n_rows_file\n",
      "                n_rows = len(table)\n"),
 ]

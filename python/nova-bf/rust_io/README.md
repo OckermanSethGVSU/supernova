@@ -1,94 +1,93 @@
 # rust_fetch (nova-bf native I/O)
 
-A small Rust extension (pyo3 + object_store + tokio) that moves nova-bf's
-corpus reads off pyarrow's I/O path. Python import name: `rust_fetch`.
+A Rust extension (`pyo3`, `object_store`, `tokio`) for downloading and decoding corpus data without relying on PyArrow's I/O path.
 
-## Why
+## Motivation
 
-On an A10G node, nova-bf's Pes2o run is limited by reading, not by the GPU.
-pyarrow's S3 transport tops out around 1–1.8 GB/s (with GIL stalls) and its
-parse + `dense_to_2d` copy around 2 GB/s, while the 25 Gbps NIC delivers
-~3 GB/s. This crate reaches NIC line rate on S3 and decodes the dense vector
-column at 6–8 GB/s, GIL-free.
+With an efficient GPU implementation, search workloads can become I/O-bound. On a node with 25 Gbps network bandwidth, PyArrow's S3 transport achieves only 1–1.8 GB/s, while dense vector decoding reaches approximately 2 GB/s. `rust_fetch` saturates the network bandwidth and decodes dense vectors at 6–8 GB/s without holding the GIL.
 
-## What it does
+## Features
 
-- **Transport.** Concurrent ranged GETs (S3 or local files), written straight
-  into a caller-provided buffer with the GIL released, with retries, timeouts,
-  cancellation (Ctrl-C / `Client.cancel()`), and every multi-GET read pinned to
-  one object version (ETag / If-Match).
-- **Dense decode.** For a `list<float32|float16>` vector column: fetch only
-  that column's chunks and decode the pages straight into a row-major
-  `(n, dim)` array — output bytes identical to pyarrow's. Any layout it cannot
-  reproduce exactly (nulls, ragged rows, other dtypes, Brotli, malformed or
-  ambiguous metadata, ...) raises `UnsupportedLayout` and the caller falls back
-  to pyarrow.
+- **Transport:** Concurrent ranged reads from S3 or local files directly into caller-provided buffers. Supports retries, timeouts, cancellation, and object version consistency.
+- **Dense decoding:** Reads and decodes `list<float32|float16>` Parquet columns directly into row-major arrays. Unsupported layouts fall back to PyArrow.
+- **Staging buffers:** Reuses column-chunk buffers across reads to reduce allocation overhead. Retained memory is configurable through `Client(staging_pool_bytes=...)` and can be adjusted as files are read.
 
-## How nova-bf uses it
+## Configuration
 
-Both paths are on by default and fall back to pyarrow on any doubt. They are
-set in the config's `params:` block; the env var overrides it for one run
-(`=0` turns a path off, `=1` on):
+Native downloading and dense decoding are enabled by default. Settings are specified in the configuration's `params` block and can be overridden through environment variables.
 
-| `params` key (default) | Env override | Effect |
-|---|---|---|
-| `rust_fetch_dense` (true) | `NOVA_BF_RUST_FETCH_DENSE` | The dense corpus column is downloaded and decoded in Rust. |
-| `rust_fetch_columns` (true) | `NOVA_BF_RUST_FETCH_COLUMNS` | The other corpus columns (sparse, ids, filter/date fields) and the `tiebreak='id'` id pass are *downloaded* in Rust (footer + needed column chunks only); pyarrow still decodes them. |
-| `rust_fetch_concurrency` (128) | `NOVA_BF_RUST_FETCH_CONC` | Ranged GETs in flight per process, shared by all files. |
-| `rust_fetch_part_mib` (16) | `NOVA_BF_RUST_FETCH_PART_MIB` | Bytes per ranged GET. |
-| `rust_fetch_chunks` (8) | `NOVA_BF_RUST_FETCH_CHUNKS` | Row groups fetched/decoded at once per file. |
+| Parameter | Environment variable | Default | Description |
+|---|---|---|---|
+| `rust_fetch_dense` | `NOVA_BF_RUST_FETCH_DENSE` | `true` | Download and decode dense vectors in Rust. |
+| `rust_fetch_columns` | `NOVA_BF_RUST_FETCH_COLUMNS` | `true` | Download other corpus columns in Rust; decode with PyArrow. |
+| `rust_fetch_concurrency` | `NOVA_BF_RUST_FETCH_CONC` | `128` | Concurrent ranged reads per process. |
+| `rust_fetch_part_mib` | `NOVA_BF_RUST_FETCH_PART_MIB` | `16` | Ranged read size in MiB. |
+| `rust_fetch_chunks` | `NOVA_BF_RUST_FETCH_CHUNKS` | `8` | Concurrent row groups per file. |
+| `rust_fetch_staging_mib` | `NOVA_BF_RUST_FETCH_STAGING_MIB` | `auto` | Retained staging memory in MiB. |
+| `rust_fetch_threads` | `NOVA_BF_RUST_FETCH_THREADS` | `auto` | Tokio worker threads, capped at 16 by default. |
 
-If `rust_fetch` is not installed, nova-bf logs one warning and reads with
-pyarrow. The resolved settings are recorded in the run record under
-`rust_fetch`.
+Automatic staging capacity is determined by reader concurrency, concurrent row groups, and the largest dense column chunk encountered. Setting it to `0` disables buffer retention.
 
-What still goes through pyarrow: listing the corpus, loading the query file,
-writing partials and manifests, `nova-bf merge`, the per-file schema check, and
-every fallback.
+If the extension is unavailable or a layout is unsupported, nova-bf falls back to PyArrow. Resolved settings are recorded under `rust_fetch` in the run record.
 
-Outputs with these on are byte-identical to runs with them off; see
-`python/nova-bf/tests/test_native_dense.py`.
+PyArrow remains responsible for corpus listing, query loading, schema validation, output writing, merging, and fallback decoding.
 
-## API sketch
+Native and PyArrow paths produce byte-identical results, tested in `python/nova-bf/tests/test_native_dense.py`.
+
+## API
 
 ```python
-import numpy as np, rust_fetch
+import rust_fetch
 
 c = rust_fetch.Client(region=None, concurrency=64, part_size=16 << 20)
 size, etag = c.head("s3://bucket/key")
-c.read_ranges_into("s3://bucket/key", buf, [(src_off, length, dst_off), ...], if_match=etag)
 
-out = rust_fetch.read_dense(c, "s3://bucket/part-0.parquet", "embedding")  # (n, dim) array
+c.read_ranges_into(
+    "s3://bucket/key",
+    buf,
+    [(src_off, length, dst_off)],
+    if_match=etag,
+)
+
+out = rust_fetch.read_dense(
+    c, "s3://bucket/part-0.parquet", "embedding"
+)
 ```
 
-Errors: `UnsupportedLayout` (a ValueError: use pyarrow instead),
-`CorruptParquet` (an OSError), `FileNotFoundError`, `OSError` for transport
-failures. One `Client` per process; it is thread-safe but not usable across
-`fork()`.
+Errors include `UnsupportedLayout`, `CorruptParquet`, `FileNotFoundError`, and `OSError`. Clients are thread-safe but cannot be shared across forked processes.
 
-## Caveats
+## Limitations
 
-- The raw crate does not parse the footer's `ARROW:schema` metadata. Callers
-  that need pyarrow equivalence must cross-check `pq.read_schema` (nova-bf does).
-- If the interpreter exits while a daemon thread is inside a call, CPython
-  aborts the process; join threads, or cancel and drain in an atexit hook
-  (nova-bf does).
-- A hung local filesystem is not bounded by `part_timeout_s` (a local read is
-  never abandoned mid-write).
 - Linux only.
+- Callers must validate the Arrow schema separately to guarantee PyArrow-equivalent decoding.
+- Active calls must finish or be cancelled before interpreter shutdown.
+- Local filesystem reads cannot be interrupted by transport timeouts.
 
 ## Build and test
 
-`make bf` installs it alongside nova-bf (editable; needs cargo), and nova-dist's
-bf workers install it with `uv tool install --with 'rust_fetch @ git+...#subdirectory=python/nova-bf/rust_io'`
-(see `configs/skypilot/bf.yaml`). `make test` runs both test suites below.
+`make bf` installs the extension alongside nova-bf and requires Cargo. Distributed installation is configured in `configs/skypilot/bf.yaml`. `make test` runs both test suites.
+
+To build and test manually from the repository root:
 
 ```bash
-uv pip install -e python/nova-bf/rust_io                      # from the repo root
+uv pip install -e python/nova-bf/rust_io
+
 cargo test --manifest-path python/nova-bf/rust_io/Cargo.toml --no-default-features
+
 uv run --directory python/nova-bf --extra dev --with ./rust_io pytest -q rust_io/tests
-# S3 cases skip unless RUST_FETCH_TEST_S3_ENDPOINT points at a minio
 ```
 
-Layout: `src/core.rs` transport, `src/dense.rs` parquet dense decoder,
-`src/python.rs` bindings, `tests/` (incl. hand-crafted adversarial parquet files).
+S3 tests require `RUST_FETCH_TEST_S3_ENDPOINT` to point to a MinIO instance.
+
+Rust tests poison staging buffers to detect reads of stale or unfetched bytes. Python tests can enable the same checks using:
+
+```bash
+maturin develop --release --features python,pool-poison
+```
+
+## Source layout
+
+- `src/core.rs`: Transport and buffer management.
+- `src/dense.rs`: Dense Parquet decoder.
+- `src/python.rs`: Python bindings.
+- `tests/`: Tests, including adversarial Parquet layouts.

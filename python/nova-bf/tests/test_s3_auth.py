@@ -246,12 +246,15 @@ def test_old_rust_fetch_build_never_signs_with_env(monkeypatch):
 
     built = []
 
-    class OldClient:
-        def __init__(self, region=None, concurrency=64, part_size=16 << 20):
+    class OldClient:  # `threads` predates the auth kwargs
+        def __init__(self, region=None, concurrency=64, part_size=16 << 20, threads=None):
             built.append(region)
 
     monkeypatch.setitem(sys.modules, "rust_fetch", types.SimpleNamespace(Client=OldClient))
     monkeypatch.setitem(nio._NATIVE, "clients", {})
+    # not a configured run (an earlier run in this process may have left one)
+    monkeypatch.setitem(nio._NATIVE_READERS, "io_workers", None)
+    monkeypatch.setitem(nio._NATIVE_CFG, "staging_mib", None)
     monkeypatch.setitem(nio._NATIVE, "warned", set())
     for auth in (S3AccessConfig(anonymous=True),
                  S3AccessConfig(access_key_id=KEY, secret_access_key=SECRET)):

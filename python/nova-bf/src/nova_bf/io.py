@@ -100,34 +100,83 @@ def _copy_range(dst: np.ndarray, buf) -> None:
         raise OSError(f"ranged read returned {len(buf)} bytes, expected {dst.size}")
     np.copyto(dst, np.frombuffer(buf, dtype=np.uint8))
 
-
-# rust_fetch I/O, on by default (`params.rust_fetch_dense` / `_columns`).
-# Dense: Rust fetches dense chunks via concurrent ranged GETs and decodes
-# directly into (n, dim), avoiding intermediate Arrow buffers and copies.
-# Preserves bitwise equivalence with dense_to_2d; unsupported layouts
-# fall back to PyArrow. Columns: see Store.read_columns_fetched.
-# Settings come from `configure_rust_fetch` (called by compute with the run's
-# `params`); NOVA_BF_RUST_FETCH_DENSE / _COLUMNS / _CONC / _PART_MIB / _CHUNKS
-# override them per run.
+# Native I/O defaults: Rust downloads and decodes dense vectors directly
+# into (n, dim), preserving bitwise equivalence with dense_to_2d.
+# Other columns are downloaded in Rust and decoded by PyArrow.
+# Unsupported layouts fall back to PyArrow.
+# Settings come from run params and NOVA_BF_RUST_FETCH_* overrides.
+# None selects automatic staging capacity or thread count.
 _NATIVE_DEFAULTS = {"dense": True, "columns": True, "concurrency": 128,
-                    "part_mib": 16, "chunks": 8}
+                    "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None}
 _NATIVE_CFG = dict(_NATIVE_DEFAULTS)
 
+# Reader concurrency used to size the staging pool automatically.
+_NATIVE_READERS: dict = {"io_workers": None}
+
+# Cap automatic Tokio workers to limit contention with compute threads.
+_NATIVE_THREADS_MAX = 16
 
 def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
                          concurrency: int | None = None, part_mib: int | None = None,
-                         chunks: int | None = None) -> None:
-    """Set the run's rust_fetch settings (None = built-in default).
+                         chunks: int | None = None, staging_mib: int | None = None,
+                         threads: int | None = None, io_workers: int | None = None) -> None:
+    """Set the run's rust_fetch settings (None = built-in default; for
+    `staging_mib` and `threads` that is auto). `io_workers` is the scan's
+    reader count, which sizes the auto staging cap.
     NOVA_BF_RUST_FETCH_* environment variables still take precedence."""
     given = {"dense": dense, "columns": columns, "concurrency": concurrency,
-             "part_mib": part_mib, "chunks": chunks}
+             "part_mib": part_mib, "chunks": chunks, "staging_mib": staging_mib,
+             "threads": threads}
     for k, v in given.items():
         _NATIVE_CFG[k] = _NATIVE_DEFAULTS[k] if v is None else v
+    _NATIVE_READERS["io_workers"] = io_workers
 
 
 _NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "columns": "NOVA_BF_RUST_FETCH_COLUMNS",
                "concurrency": "NOVA_BF_RUST_FETCH_CONC", "part_mib": "NOVA_BF_RUST_FETCH_PART_MIB",
-               "chunks": "NOVA_BF_RUST_FETCH_CHUNKS"}
+               "chunks": "NOVA_BF_RUST_FETCH_CHUNKS", "staging_mib": "NOVA_BF_RUST_FETCH_STAGING_MIB",
+               "threads": "NOVA_BF_RUST_FETCH_THREADS"}
+
+
+def _usable_cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _native_threads() -> int:
+    """The Client's tokio worker threads: NOVA_BF_RUST_FETCH_THREADS, else
+    params.rust_fetch_threads, else min(usable CPUs, _NATIVE_THREADS_MAX)."""
+    auto = min(_usable_cpus(), _NATIVE_THREADS_MAX)
+    return _env_int(_NATIVE_ENV["threads"], _NATIVE_CFG["threads"] or auto)
+
+
+def _staging_mib() -> int | None:
+    """The explicit staging cap in MiB (NOVA_BF_RUST_FETCH_STAGING_MIB, else
+    params.rust_fetch_staging_mib; 0 keeps no buffers), or None for auto."""
+    env = _NATIVE_ENV["staging_mib"]
+    raw = os.environ.get(env, "").strip()
+    if raw:
+        try:
+            if int(raw) >= 0:
+                return int(raw)
+        except ValueError:
+            pass
+        _warn_once(f"env:{env}:{raw}", "%s=%r is not an integer >= 0; using %s", env, raw,
+                   "auto" if _NATIVE_CFG["staging_mib"] is None else _NATIVE_CFG["staging_mib"])
+    return _NATIVE_CFG["staging_mib"]
+
+
+def _staging_cap_bytes(max_chunk_bytes: int, n_chunks: int, in_flight: int) -> int | None:
+    """Size the staging pool to peak concurrent chunk memory across readers.
+
+    Returns None if the cap is explicit or reader concurrency is unknown.
+    The cap affects buffer reuse, not read or decode results.
+    """
+    if _staging_mib() is not None or not _NATIVE_READERS["io_workers"]:
+        return None
+    return _NATIVE_READERS["io_workers"] * min(in_flight, n_chunks) * max_chunk_bytes
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -146,7 +195,13 @@ def rust_fetch_settings() -> dict:
     out = {}
     for k, v in _NATIVE_CFG.items():
         env = _NATIVE_ENV[k]
-        out[k] = _env_bool(env, v) if isinstance(v, bool) else _env_int(env, v)
+        if k == "threads":
+            out[k] = _native_threads()
+        elif k == "staging_mib":
+            mib = _staging_mib()
+            out[k] = "auto" if mib is None else mib
+        else:
+            out[k] = _env_bool(env, v) if isinstance(v, bool) else _env_int(env, v)
     return out
 
 
@@ -364,16 +419,16 @@ def rust_fetch_dense_enabled() -> bool:
     return _env_bool("NOVA_BF_RUST_FETCH_DENSE", _NATIVE_CFG["dense"])
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, lo: int = 1) -> int:
     raw = os.environ.get(name, "").strip()
     try:
         v = int(raw) if raw else default
-        if v < 1:
+        if v < lo:
             raise ValueError(v)
         return v
     except ValueError:
-        _warn_once(f"env:{name}:{raw}", "%s=%r is not a positive integer; using %d",
-                   name, raw, default)
+        _warn_once(f"env:{name}:{raw}", "%s=%r is not %s; using %s", name, raw,
+                   "a positive integer" if lo == 1 else f"an integer >= {lo}", default)
         return default
 
 
@@ -432,12 +487,23 @@ def _native_client(region: str | None, s3=None):
     # _NATIVE_LOCK: _warn_once takes that same non-reentrant lock.
     conc = _env_int("NOVA_BF_RUST_FETCH_CONC", _NATIVE_CFG["concurrency"])
     part = _env_int("NOVA_BF_RUST_FETCH_PART_MIB", _NATIVE_CFG["part_mib"]) << 20
+    threads = _native_threads()
+    # Auto starts with an empty pool and grows based on chunk sizes.
+    # Outside configured runs, use rust_fetch's default cap.
+    # Keep client modes separate in the cache to preserve explicit caps.
+    mib = _staging_mib()
+    if mib is not None:
+        staging, mode = {"staging_pool_bytes": mib << 20}, ("explicit", mib)
+    elif _NATIVE_READERS["io_workers"]:
+        staging, mode = {"staging_pool_bytes": 0}, ("auto",)
+    else:
+        staging, mode = {}, ("default",)
     # Keyed by the tuning too: a later run in this process with other
     # settings must not reuse a client built with the old ones.
     # And by auth: an anonymous corpus client must never serve a signed
     # output read, nor one set of keys another's.
     auth = _auth_kwargs(s3)
-    key = (region, conc, part, tuple(sorted(auth.items())))
+    key = (region, conc, part, threads, mode, tuple(sorted(auth.items())))
     unsupported = None
     with _NATIVE_LOCK:
         if _NATIVE["pid"] != os.getpid():
@@ -450,7 +516,7 @@ def _native_client(region: str | None, s3=None):
         if client is None:
             try:
                 client = rust_fetch.Client(region=region, concurrency=conc,
-                                           part_size=part, **auth)
+                                           part_size=part, threads=threads, **staging, **auth)
             except TypeError as e:
                 if not auth:
                     raise
@@ -742,9 +808,12 @@ class Store:
             if plan.n_rows == 0:
                 return np.zeros((0, 0), dtype=np.float32), plan.etag
 
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_row_groups, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
             out = np.empty((plan.n_rows, plan.dim), dtype=plan.dtype)
-            client.read_dense_into(plan, out.reshape(-1).view(np.uint8),
-                                _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"]))
+            client.read_dense_into(plan, out.reshape(-1).view(np.uint8), in_flight)
             return out, plan.etag
 
         except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
