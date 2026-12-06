@@ -6,6 +6,7 @@ import copy
 import datetime
 import os
 import random
+import tempfile
 
 import numpy as np
 import pyarrow as pa
@@ -13,6 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
+from bench import leg
 from bench.data.filters import duckdb_filter as dfm
 from bench.verify import filter_ref as R
 
@@ -105,11 +107,16 @@ def experiment(tmp_path, cfg_path, corpus_tables, queries):
         pq.write_table(t, cdir / f"part-{i:03d}.parquet")
     qp = tmp_path / "queries.parquet"
     pq.write_table(queries, qp)
-    return {"name": "t", "modality": "filtered",
-            "corpus": {"path": str(cdir), "column": "dense_embedding", "recursive": True},
-            "queries": {"path": str(qp), "column": "dense_embedding"},
-            "search": {"k": 10, "metric": "cosine"}, "filter": {"config": str(cfg_path)},
-            "searches": []}
+    exp = {"name": "t", "modality": "filtered",
+           "corpus": {"path": str(cdir), "column": "dense_embedding", "recursive": True},
+           "queries": {"path": str(qp), "column": "dense_embedding"},
+           "search": {"k": 10, "metric": "cosine"}, "filter": {"config": str(cfg_path)},
+           "io": {"files_in_flight": 4, "gets": 64, "part_mib": 8}, "systems": {},
+           "searches": []}
+    # the filter config as a run's legs read it: the ${NOVABF_*} values a leg sets filled in
+    run_dir = tempfile.mkdtemp(dir=tmp_path, prefix="run")
+    exp["filter"]["config"] = leg.filter_config_path(exp, run_dir)
+    return exp
 
 
 def run_compare(exp, name, files=99, **kw):
@@ -151,7 +158,7 @@ def test_real_searches_match_duckdb(fineweb, name):
 
 def test_real_searches_are_not_trivial(fineweb):
     """The synthetic data exercises the searches: some queries pass rows, some pass none."""
-    spec = R.load_spec(FINEWEB_CFG, "text_per_query")
+    spec = R.load_spec(fineweb["filter"]["config"], "text_per_query")
     qt = pq.read_table(fineweb["queries"]["path"])
     qs = R.load_queries(spec, qt)
     assert qs.n == sum(v == "filtered_text" for v in qt["query_set"].to_pylist())
@@ -162,7 +169,7 @@ def test_real_searches_are_not_trivial(fineweb):
 
 
 def test_row_selection_is_by_query_set_in_file_order(fineweb):
-    spec = R.load_spec(FINEWEB_CFG, "structured_per_query")
+    spec = R.load_spec(fineweb["filter"]["config"], "structured_per_query")
     qt = pq.read_table(fineweb["queries"]["path"])
     idx = R.select_rows(qt, spec.rows)
     want = [i for i, v in enumerate(qt["query_set"].to_pylist()) if v == "structured"]
@@ -172,7 +179,7 @@ def test_row_selection_is_by_query_set_in_file_order(fineweb):
 
 
 def test_threads_do_not_change_masks(fineweb):
-    spec = R.load_spec(FINEWEB_CFG, "text_per_query")
+    spec = R.load_spec(fineweb["filter"]["config"], "text_per_query")
     qs = R.load_queries(spec, pq.read_table(fineweb["queries"]["path"]))
     t = pq.read_table(os.path.join(fineweb["corpus"]["path"], "part-000.parquet"))
     old = R.TEXT_BATCH_ROWS
@@ -390,10 +397,10 @@ def test_no_row_passes_and_every_row_passes(tmp_path):
     assert_same(run_compare(exp, "all"))
 
 
-def test_zero_row_file(tmp_path):
+def test_zero_row_file(fineweb):
     corpus = fineweb_corpus(0)
     for name in REAL_SEARCHES:
-        spec = R.load_spec(FINEWEB_CFG, name)
+        spec = R.load_spec(fineweb["filter"]["config"], name)
         qs = R.load_queries(spec, fineweb_queries(30)) if spec.per_query else None
         res = R.FileEval(spec, qs, corpus).result()
         assert res.n_rows == 0
@@ -486,7 +493,7 @@ def test_random_filters_match_duckdb(tmp_path):
 @pytest.mark.parametrize("name", REAL_SEARCHES)
 def test_reference_padding_is_zero(fineweb, name):
     """The reference's own masks keep the bits past the last row at 0 (as FilterResult does)."""
-    spec = R.load_spec(FINEWEB_CFG, name)
+    spec = R.load_spec(fineweb["filter"]["config"], name)
     qs = R.load_queries(spec, pq.read_table(fineweb["queries"]["path"])) if spec.per_query else None
     for f in ("part-002.parquet", "part-003.parquet"):   # 333 and 1 rows
         res = R.FileEval(spec, qs, pq.read_table(os.path.join(fineweb["corpus"]["path"], f))).result()

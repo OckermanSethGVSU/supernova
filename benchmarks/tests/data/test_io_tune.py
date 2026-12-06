@@ -2,6 +2,7 @@
 and one end-to-end sweep on a tiny local sharded corpus (native reads of local
 paths, no GPU, no S3)."""
 import csv
+import glob
 import json
 import os
 import subprocess
@@ -643,8 +644,8 @@ def _novabf_args(data, out, cfg, *extra):
 @pytest.mark.slow
 def test_novabf_reads_the_same_files_through_its_own_reader(tmp_path):
     """every setting (--novabf-points all): nova-bf's knobs from the setting, the whole corpus
-    each pass, its passes alternating with fresh harness passes at exactly that setting, and
-    compared with those; no torch, nothing left naming the files"""
+    each pass, its passes after fresh harness passes at exactly that setting (never both at
+    once), and compared with those; no torch, nothing left naming the files"""
     pytest.importorskip("nova_bf.compute")
     data = _corpus(tmp_path)
     out = tmp_path / "out"
@@ -659,12 +660,12 @@ def test_novabf_reads_the_same_files_through_its_own_reader(tmp_path):
     nb = by["novabf"]
     assert all(r["rows"] == "1200" and r["fallbacks"] == "0" and r["torch_imported"] == "False"
                and float(r["first_block_s"]) > 0 for r in nb)
-    # per setting: harness, nova-bf, harness, nova-bf (pass start times)
+    # per setting: the harness's passes, then nova-bf's (pass start times)
     for key in {(r["prefetch"], r["workers"]) for r in nb}:
         seq = sorted((float(r["started"]), r["system"], r["pass"])
                      for r in by["harness_paired"] + nb if (r["prefetch"], r["workers"]) == key)
-        assert [(x[1], x[2]) for x in seq] == [("harness_paired", "0"), ("novabf", "0"),
-                                               ("harness_paired", "1"), ("novabf", "1")]
+        assert [(x[1], x[2]) for x in seq] == [("harness_paired", "0"), ("harness_paired", "1"),
+                                               ("novabf", "0"), ("novabf", "1")]
     s = json.load(open(out / "summary.json"))
     t = {(x["prefetch"], x["workers"]): x for x in s["novabf"]["table"]}
     assert set(t) == {(1, 1), (2, 2), (2, 1)}               # 1 reader with 2 ring slots too
@@ -680,7 +681,7 @@ def test_novabf_reads_the_same_files_through_its_own_reader(tmp_path):
     assert len(s["sweep"]) == 3 and all(x["n"] == 2 for x in s["sweep"])
     assert all(x["first_block_s"] for x in s["sweep"])
     txt = open(out / "summary.txt").read()
-    assert "passes interleaved" in txt and "nova-bf io_workers 1 (window 2 files)" in txt
+    assert "never both at once" in txt and "nova-bf io_workers 1 (window 2 files)" in txt
     assert "upper bound of nova-bf's read speed inside a search" in txt
     assert not list(out.glob("novabf_files*"))
 
@@ -783,6 +784,68 @@ def test_an_inherited_rust_fetch_override_is_an_error_row(tmp_path, monkeypatch,
     assert s["novabf"]["table"] == [] and says in f["error"] and "NOVA_BF_RUST_FETCH_" in f["error"]
 
 
+def test_the_harness_releases_its_readers_and_ring_before_novabf_starts(tmp_path, monkeypatch):
+    """nova-bf's pass starts only once the paired harness's reader processes are reaped and its
+    shared-memory ring is unlinked, after all of the harness's timed passes: the two never hold
+    memory at the same time"""
+    from bench.data import sources
+    made, seen = [], []
+    real_source = io_tune.ParquetSource
+
+    def make(*a, **kw):
+        src = real_source(*a, **kw)
+        real_start = src.start
+
+        def start():
+            real_start()
+            procs = [e[0] for e in src._procs.procs if e is not None]
+            made.append({"src": src, "procs": procs, "prefix": src.shm_prefix,
+                         "segments": glob.glob(sources._shm_path(src.shm_prefix) + "*")})
+        src.start = start
+        return src
+    monkeypatch.setattr(io_tune, "ParquetSource", make)
+
+    class Child:
+        def __init__(self, cfg, a, files, footers, iface):
+            h = made[-1]
+            seen.append({"closed": h["src"]._procs is None,
+                         "alive": [p.pid for p in h["procs"] if p.is_alive()],
+                         "segments": glob.glob(sources._shm_path(h["prefix"]) + "*"),
+                         "had": (len(h["procs"]), len(h["segments"]))})
+            self.cfg = cfg
+
+        def one_pass(self, p, harness_row=None):
+            seen[-1].setdefault("harness_passes", []).append(harness_row["pass"])
+
+        def close(self, passes):
+            return [{**self.cfg, "system": "novabf", "error": "stub"}]
+    monkeypatch.setattr(io_tune, "NovabfChild", Child)
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_novabf_args(data, out, _nb_cfg(tmp_path), "--prefetch", "2",
+                                     "--novabf-points", "all")) == 0
+    (x,) = seen
+    assert x["had"][0] > 0 and x["had"][1] > 0           # the harness had readers and a ring
+    assert x["closed"] and x["alive"] == [] and x["segments"] == []
+    assert x["harness_passes"] == [0, 1]                 # every harness pass ran first
+
+
+def test_a_harness_that_keeps_its_memory_gets_no_novabf_pass(tmp_path, monkeypatch):
+    """a reader or ring segment outliving the harness's close: an error row each side, and
+    nova-bf is never started"""
+    monkeypatch.setattr(io_tune, "release", lambda src: (src.close(), ["reader pid 1"])[1])
+    started = []
+    monkeypatch.setattr(io_tune, "NovabfChild", lambda *a, **k: started.append(1))
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_novabf_args(data, out, _nb_cfg(tmp_path), "--prefetch", "2",
+                                     "--novabf-points", "all")) == 0
+    assert started == []
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert any(r["system"] == "harness_paired" and "still held" in r["error"] for r in rows)
+    assert any(r["system"] == "novabf" and "not released" in r["error"] for r in rows)
+
+
 def test_a_hung_child_is_killed_and_the_tune_goes_on(tmp_path, monkeypatch):
     """no record within the start deadline: killed at once, an error row"""
     from types import SimpleNamespace
@@ -819,3 +882,220 @@ def test_a_pass_past_its_deadline_is_an_error_row(tmp_path, monkeypatch):
     assert "no pass record" in f["error"]
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     assert sum(r["system"] == "harness_paired" and not r.get("error") for r in rows) == 2
+
+
+# ---------------------------------------------------------------- sparse and multivector
+def _codec_corpus(root, modality, shards=2, per=2, rows=120):
+    """A sharded corpus of one sparse struct<indices, values> or multivector list<list<float>>
+    column, rows of varying length (empty ones included), two row groups a file; returns
+    (data dir, {path: the column as python lists})."""
+    rng = np.random.default_rng(5)
+    want = {}
+    for s in range(shards):
+        os.makedirs(root / f"data/{s:03d}", exist_ok=True)
+        for f in range(per):
+            if modality == "sparse":
+                col = [{"indices": sorted(rng.choice(5000, k, replace=False).tolist()),
+                        "values": rng.random(k, dtype=np.float32).tolist()}
+                       for k in rng.integers(0, 12, rows)]
+                typ = pa.struct([("indices", pa.list_(pa.int32())),
+                                 ("values", pa.list_(pa.float32()))])
+            else:
+                col = [rng.standard_normal((t, 8), dtype=np.float32).tolist()
+                       for t in rng.integers(0, 6, rows)]
+                typ = pa.list_(pa.list_(pa.float32()))
+            path = str(root / f"data/{s:03d}/f{f}.parquet")
+            pq.write_table(pa.table({"id": [f"{s}-{f}-{i}" for i in range(rows)],
+                                     "vec": pa.array(col, typ)}), path, row_group_size=rows // 2)
+            want[path] = col
+    return root / "data", want
+
+
+def _as_lists(modality, x):
+    """A packed block's rows as python lists (the harness engines' input, decoded)."""
+    if modality == "sparse":
+        c = sparse.unpack(x)
+        return [{"indices": c.indices[c.indptr[i]:c.indptr[i + 1]].tolist(),
+                 "values": c.values[c.indptr[i]:c.indptr[i + 1]].tolist()}
+                for i in range(c.n_rows)]
+    r = multivec.unpack(x)
+    return [r.tokens[r.offsets[i]:r.offsets[i + 1]].tolist() for i in range(r.n_rows)]
+
+
+from bench.data.formats import multivector as multivec  # noqa: E402
+from bench.data.formats import sparse  # noqa: E402
+
+
+@pytest.mark.parametrize("modality", ["sparse", "multivector"])
+def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, modality):
+    """the source is built as a GPU leg of that modality builds it (its codec, the stored
+    dtype), and every timed pass hands the consumer exactly the rows and values in the files,
+    in order; rows and bytes are counted per row, not per packed byte"""
+    data, want = _codec_corpus(tmp_path, modality)
+    seen, passes = [], []
+    real_source = io_tune.ParquetSource
+
+    def make(*a, **kw):
+        seen.append((a, kw))
+        src = real_source(*a, **kw)
+        real_iter = src._iter_processes
+
+        def recorded(files=None, ctl=None):
+            got = []
+            passes.append(got)
+            for b in real_iter(files, ctl):
+                got.append((b.path, _as_lists(modality, b.vectors)))   # before the slot is reused
+                yield b
+        src._iter_processes = recorded
+        return src
+    monkeypatch.setattr(io_tune, "ParquetSource", make)
+    out = tmp_path / "out"
+    assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
+                         "--out", str(out), "--prefetch", "2", "--conc", "16", "--passes", "2",
+                         "--warmup-files", "1", "--no-floor", "--extra-slots", "2"]) == 0
+    (a, kw), = seen
+    assert a[4] is None and kw["codec"] is io_tune.CODECS[modality]
+    assert kw["codec"] is {"sparse": sparse.CODEC, "multivector": multivec.CODEC}[modality]
+    assert len(passes) == 3 and len(passes[0]) == 1                 # the warm-up file, then 2 passes
+    for p in passes[1:]:
+        assert [path for path, _ in p] == sorted(want)              # every file, in order
+        for path, rows in p:
+            if modality == "sparse":
+                assert rows == [{"indices": r["indices"],
+                                 "values": pytest.approx(r["values"])} for r in want[path]]
+            else:
+                assert rows == want[path]
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert [int(r["rows"]) for r in rows] == [480, 480]             # 4 files x 120 rows
+    s = json.load(open(out / "summary.json"))
+    assert s["modality"] == modality and s["column"] == "vec"
+    # the ring: 2 in flight + 1 held + 2 overlap slots of the largest packed block
+    foot = {p: io_tune.read_footer(*io_tune.list_parquet(str(data), recursive=True)[:1], p, "vec")
+            for p in want}
+    block = max(io_tune.CODECS[modality].block_bytes(f, None) for f in foot.values())
+    assert s["sweep"][0]["ring_GB"] == pytest.approx(5 * block / 1e9)
+    assert float(rows[0]["column_bytes"]) == sum(f.column_bytes for f in foot.values())
+    txt = open(out / "summary.txt").read()
+    assert txt.startswith(f"{modality} corpus ") and "rust_fetch_columns: true" in txt
+
+
+def test_a_column_of_another_modality_is_refused(tmp_path):
+    data, _ = _codec_corpus(tmp_path, "sparse")
+    with pytest.raises(SystemExit, match="not a multivector column"):
+        io_tune.main([str(data), "--column", "vec", "--modality", "multivector", "--recursive",
+                      "--out", str(tmp_path / "o"), "--no-floor"])
+    dense = _corpus(tmp_path / "d")
+    with pytest.raises(SystemExit, match="not a sparse column"):
+        io_tune.main([str(dense), "--column", "emb", "--modality", "sparse", "--recursive",
+                      "--out", str(tmp_path / "o2"), "--no-floor"])
+
+
+def test_the_readers_decode_memory_counts_against_the_available_ram(tmp_path, monkeypatch):
+    """a codec column's readers hold the fetched chunks and the decoded table besides the ring:
+    a setting whose ring fits but whose readers do not is an error row"""
+    data, _ = _codec_corpus(tmp_path, "multivector")
+    o = tmp_path / "fits"
+    args = [str(data), "--column", "vec", "--modality", "multivector", "--recursive",
+            "--prefetch", "2", "--conc", "16", "--passes", "1", "--no-floor"]
+    assert io_tune.main(args + ["--out", str(o)]) == 0
+    ring = json.load(open(o / "summary.json"))["sweep"][0]["ring_GB"] * 1e9
+    monkeypatch.setattr(io_tune, "mem_available_bytes", lambda: int(ring / 0.8))
+    out = tmp_path / "out"
+    assert io_tune.main(args + ["--out", str(out)]) == 0
+    (r,) = list(csv.DictReader(open(out / "sweep.csv")))
+    assert "MemoryError" in r["error"] and "readers" in r["error"]
+
+
+NB_CODEC_CFG = """
+corpus: {path: ${NOVABF_CORPUS}, COLKEY: ${NOVABF_VCOL}, id_column: id}
+queries: {path: /nonexistent/q.parquet, COLKEY: vec}
+output: {path: /nonexistent/out}
+params:
+  io_workers: ${NOVABF_IO_WORKERS:-4}
+  rust_fetch_columns: true
+  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC:-512}
+  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB:-16}
+  cpu_thread_count: 2
+searches: [{name: s, vector_type: VT, metric: dot, k: 5}]
+"""
+
+
+def _nb_codec_cfg(tmp_path, vt):
+    p = tmp_path / f"nb_{vt}.yaml"
+    p.write_text(NB_CODEC_CFG.replace("COLKEY", f"{vt}_column").replace("VT", vt))
+    return p
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("modality", ["sparse", "multivector"])
+def test_novabf_reads_the_modalitys_column_through_its_own_reader(tmp_path, monkeypatch, modality):
+    """nova-bf's read pass at the setting: its configured column (and id column) through the
+    native column download, every row of every file, no fallback, no torch; the same config
+    for another modality's column is an error row, never compared"""
+    pytest.importorskip("nova_bf.compute")
+    data, _ = _codec_corpus(tmp_path, modality)
+    out = tmp_path / "out"
+    assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
+                         "--out", str(out), "--conc", "16", "--prefetch", "2", "--passes", "2",
+                         "--warmup-files", "1", "--no-floor",
+                         "--novabf-config", str(_nb_codec_cfg(tmp_path, modality))]) == 0
+    rows = [r for r in csv.DictReader(open(out / "sweep.csv")) if r["system"] == "novabf"]
+    assert len(rows) == 2 and all(
+        r["rows"] == "480" and r["fallbacks"] == "0" and r["torch_imported"] == "False"
+        and r["rust_fetch_columns"] == "True" and not r.get("error") for r in rows)
+    (t,) = json.load(open(out / "summary.json"))["novabf"]["table"]
+    assert t["io_workers"] == 2 and t["harness"]["GBps"] > 0
+    # a config searching the other modality reads another column: an error row
+    other = {"sparse": "multivector", "multivector": "sparse"}[modality]
+    out2 = tmp_path / "out2"
+    monkeypatch.setenv("NOVABF_VCOL", "id")
+    assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
+                         "--out", str(out2), "--conc", "16", "--prefetch", "2", "--passes", "1",
+                         "--warmup-files", "0", "--no-floor",
+                         "--novabf-config", str(_nb_codec_cfg(tmp_path, other))]) == 0
+    (f,) = json.load(open(out2 / "summary.json"))["novabf"]["failed"]
+    assert "not the tuned" in f["error"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("modality", ["sparse", "multivector"])
+def test_a_codec_config_with_its_native_column_read_off_is_an_error_row(tmp_path, modality):
+    """sparse / multivector go through rust_fetch_columns, not rust_fetch_dense: with the column
+    switch off (the dense one left on) the setting is an error row, never compared"""
+    pytest.importorskip("nova_bf.compute")
+    data, _ = _codec_corpus(tmp_path, modality)
+    cfg = _nb_codec_cfg(tmp_path, modality)
+    cfg.write_text(cfg.read_text().replace("rust_fetch_columns: true",
+                                           "rust_fetch_columns: false\n  rust_fetch_dense: true"))
+    out = tmp_path / "out"
+    assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
+                         "--out", str(out), "--conc", "16", "--prefetch", "2", "--passes", "1",
+                         "--warmup-files", "0", "--no-floor", "--novabf-config", str(cfg)]) == 0
+    s = json.load(open(out / "summary.json"))
+    (f,) = s["novabf"]["failed"]
+    assert s["novabf"]["table"] == [] and "rust_fetch columns False" in f["error"]
+
+
+@pytest.mark.slow
+def test_a_nova_bf_config_sets_the_modality_and_its_column(tmp_path):
+    pytest.importorskip("nova_bf.config")
+    data, _ = _codec_corpus(tmp_path, "sparse")
+    cfg = tmp_path / "nb.yaml"
+    cfg.write_text(f"""
+corpus: {{path: {data}, sparse_column: vec}}
+queries: {{path: {tmp_path}/q.parquet, sparse_column: vec}}
+output: {{path: {tmp_path}/o}}
+params: {{io_workers: 2, rust_fetch_concurrency: 16, rust_fetch_part_mib: 16}}
+searches: [{{vector_type: sparse, metric: dot, k: 5}}]
+""")
+    nb = io_tune.from_nova_bf_config(str(cfg))
+    assert (nb["modality"], nb["column"]) == ("sparse", "vec")
+    out = tmp_path / "out"
+    assert io_tune.main(["--config", str(cfg), "--out", str(out), "--prefetch", "2", "--conc",
+                         "16", "--passes", "1", "--warmup-files", "0", "--no-floor",
+                         "--novabf-points", "none"]) == 0
+    s = json.load(open(out / "summary.json"))
+    assert (s["modality"], s["column"]) == ("sparse", "vec") and s["sweep"]
+    # the header names the switch the sparse read goes through
+    txt = open(out / "summary.txt").read()
+    assert "(rust_fetch_columns True)" in txt and "rust_fetch_dense" not in txt

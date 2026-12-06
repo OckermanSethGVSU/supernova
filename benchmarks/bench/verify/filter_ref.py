@@ -29,6 +29,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -986,12 +987,18 @@ def cmd_compare(argv) -> int:
     files = args.files or (exp.get("subset") or {}).get("files")
     if not files:
         raise SystemExit("--files N is required when the experiment sets no subset.files")
+    from bench import leg
     docs = []
-    for search, fname in _filtered_searches(exp, args.search):
-        print(f"{search['name']}: comparing over {files} file(s)", file=sys.stderr, flush=True)
-        docs.append(compare_search(exp, search, fname, int(files), args.queries, args.corpus,
-                                   args.threads, args.examples,
-                                   log=lambda m: print(m, file=sys.stderr, flush=True)))
+    with tempfile.TemporaryDirectory() as tmp:
+        # the filter config as the legs read it: the ${NOVABF_*} variables a nova-bf leg sets
+        # filled in (this process has no leg environment)
+        exp = dict(exp, filter=dict(exp["filter"], config=leg.filter_config_path(exp, tmp)))
+        for search, fname in _filtered_searches(exp, args.search):
+            print(f"{search['name']}: comparing over {files} file(s)", file=sys.stderr,
+                  flush=True)
+            docs.append(compare_search(exp, search, fname, int(files), args.queries, args.corpus,
+                                       args.threads, args.examples,
+                                       log=lambda m: print(m, file=sys.stderr, flush=True)))
     report = {"experiment": exp.get("name"), "files": int(files), "searches": docs,
               "ok": all(d["ok"] for d in docs)}
     text = json.dumps(report, indent=1, default=str, ensure_ascii=False)

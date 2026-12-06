@@ -138,13 +138,30 @@ def test_io_todos_are_what_it_tunes_other_todos_and_modalities_are_refused():
     assert _tail(tail, "--prefetch") == ["4", "8", "16", "32"] and "--point" not in tail
     p = bench("tune", E.path_of("dense_coyo"), "--dry-run", "--set", "queries.nq=TODO")
     assert p.returncode == 2 and "queries.nq" in p.stderr
-    for name, sweep in (("sparse_fineweb", "sparse_io.yaml"), ("multivector_pubmed", "mv_io.yaml"),
-                        ("filtered_structured", "filter_threads")):
-        p = bench("tune", E.path_of(name), "--dry-run",
-                  *(["--set", "corpus.path=s3://DUMMY/c/"] if name == "sparse_fineweb" else []))
-        assert p.returncode == 2 and "not tuned here" in p.stderr and sweep in p.stderr, (name, p.stderr)
+    # filtered is still refused, with the io sweep to run instead
+    p = bench("tune", E.path_of("filtered_structured"), "--dry-run")
+    assert p.returncode == 2 and "not tuned here" in p.stderr and "filter_threads" in p.stderr, p.stderr
     p = bench("tune", os.path.join(FIX, "sweep_sparse.yaml"), "--dry-run")
     assert p.returncode == 2 and "sweep file" in p.stderr
+
+
+def test_sparse_and_multivector_are_tuned_on_their_own_read_path():
+    """no longer refused: io_tune reads the experiment's modality (its harness legs' codec) and
+    times nova-bf with the system's own config; multivector's grid stops at 4 files in flight,
+    sparse keeps the dense grid; the experiment's own point is kept"""
+    for name, grid in (("sparse_fineweb", ["4", "8", "16", "32"]),
+                       ("multivector_pubmed", ["2", "4"])):
+        exp = E.load(E.path_of(name))
+        tail = _dry(E.path_of(name), "--set", "corpus.path=s3://DUMMY/c/")
+        assert _tail(tail, "--modality") == [exp["modality"]], name
+        assert _tail(tail, "--column") == [exp["corpus"]["column"]], name
+        assert _tail(tail, "--prefetch") == grid and _tail(tail, "--point") == ["4", "512", "16"]
+        assert _tail(tail, "--novabf-config")[0].endswith(
+            os.path.basename(exp["systems"]["novabf"]["knobs"]["config"])), name
+    # bench run's io placeholder hint now offers the tune for these too, never for filtered
+    from bench import runner
+    for m, offered in (("sparse", True), ("multivector", True), ("dense", True), ("filtered", False)):
+        assert ("bench tune EXPERIMENT" in runner.io_hint({"modality": m}, ["io.gets"])) is offered
 
 
 def test_bench_run_points_dense_io_placeholders_at_tune(tmp_path):
@@ -269,7 +286,7 @@ def test_tune_json_records_what_io_tune_ran_and_its_warnings(tmp_path, monkeypat
     assert t["novabf_system"] == "novabf" and t["novabf"]["table"][0]["below"]
     out = capsys.readouterr().out
     assert ("nova-bf (novabf) own reader at io_workers 2 (window 4), 64 GETs, 16 MiB: 500 MB/s "
-            "= 50% of the harness's 1000 MB/s (2 ring slots, passes interleaved)  BELOW THE "
+            "= 50% of the harness's 1000 MB/s (2 ring slots, run just before it)  BELOW THE "
             "HARNESS (read alone: an upper bound of its read speed inside a search)") in out
 
 
@@ -333,3 +350,32 @@ def test_novabf_is_timed_with_the_config_and_variables_its_leg_uses(tmp_path):
     # no nova-bf system: nothing to time
     del exp["systems"]["novabf"]
     assert T.novabf_tune_config(exp, str(tmp_path / "o3")) is None
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("modality", ["sparse", "multivector"])
+def test_io_tune_on_cpu_for_sparse_and_multivector(tmp_path, modality):
+    """the dense procedure on the local fixtures: network ceiling, the harness read of the
+    modality's column at each setting, nova-bf's own read pass at the recommendation, and the
+    same tables in tune.md, labelled with the modality"""
+    import csv
+    f = os.path.join(FIX, f"{modality}.yaml")
+    p = bench("tune", f, "--max-files", "4", "--rounds", "2", "--results", str(tmp_path), "--",
+              "--prefetch", "1", "2", "--conc", "8", "--part-mib", "1", "--warmup-files", "1",
+              "--seed", "3")
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]
+    run, = glob.glob(str(tmp_path / "tune" / f"s4_{modality}" / "*"))
+    rec = json.load(open(os.path.join(run, "tune.json")))
+    assert rec["modality"] == modality and rec["ceiling_GBps"] > 0 and rec["recommended"]
+    exp = E.load(f)
+    assert rec["cmd"][rec["cmd"].index("--modality") + 1] == modality
+    assert rec["cmd"][rec["cmd"].index("--column") + 1] == exp["corpus"]["column"]
+    md = open(os.path.join(run, "tune.md")).read()
+    assert md.startswith(f"# bench tune s4_{modality} ({modality}: read-only I/O tune")
+    for col in ("network ceiling", "ring slots", "% ceiling", "RECOMMENDED: ",
+                "rust_fetch_columns: true", "nova-bf io_workers", "YAML change"):
+        assert col in md, col
+    rows = list(csv.DictReader(open(os.path.join(run, "sweep.csv"))))
+    n = {r["rows"] for r in rows}
+    assert len(n) == 1 and {r["system"] for r in rows} == {"harness", "harness_paired", "novabf"}
+    assert all(r["fallbacks"] == "0" and not r.get("error") for r in rows)

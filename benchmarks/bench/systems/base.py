@@ -20,6 +20,7 @@ class Knob:
     help: str
     choices: tuple | None = None
     flag_when: str | None = None   # a str knob that is a bare flag: passed (alone) iff value == this
+    positive: bool = False         # an int / float knob that must be > 0
 
 
 @dataclass(frozen=True)
@@ -197,6 +198,10 @@ _add(SystemSpec("novabf", "novabf", None, ("dense", "sparse", "multivector", "fi
     "config": Knob(None, str, False, "the nova-bf config file (relative to the experiment file)"),
     # set through $NOVABF_MV_BUDGET_MIB (the multivector config: ${NOVABF_MV_BUDGET_MIB:-648.5})
     "mv_budget_mib": Knob(None, float, True, "multivector_budget_mib via $NOVABF_MV_BUDGET_MIB"),
+    # set through $NOVABF_SPARSE_BATCH (the sparse configs: ${NOVABF_SPARSE_BATCH:-<default>});
+    # unset = the config's fallback
+    "sparse_batch": Knob(None, int, True, "sparse_batch_size (rows per GPU batch) via "
+                         "$NOVABF_SPARSE_BATCH", positive=True),
     # merged into the config's params block (the base config has none), e.g. {"io_workers": N}
     "params": Knob(None, dict, False, "params merged into the generated config (e.g. io_workers)"),
 }, {"stock": {}}, cpu_ok=True, doc="nova-bf at its own defaults, 1-file warmup"))
@@ -326,6 +331,8 @@ def check_knob(spec: SystemSpec, k: str, v, where: str):
             raise SystemError_(f"{where}: a mapping, not {v!r}")
     elif not isinstance(v, str):
         raise SystemError_(f"{where}: a string, not {v!r}")
+    if kn.positive and not v > 0:
+        raise SystemError_(f"{where}: a positive {kn.type.__name__}, not {v!r}")
     if kn.choices and v not in kn.choices:
         raise SystemError_(f"{where}: {v!r} not in {list(kn.choices)}")
     return v

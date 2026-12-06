@@ -101,3 +101,24 @@ def test_a_prep_arg_naming_a_staged_file_is_written_under_the_launchs_stage(name
     words = line.split()
     for p in named:
         assert f"$W/{p}" in words and p not in words, line
+
+
+def test_copy_corpus_subset_copies_the_files_the_legs_read(tmp_path, monkeypatch, capsys):
+    """bench.prep.copy_corpus_subset: the first N files of the listing, same names and bytes,
+    so the local listing has them in the same order; a stray file sorting into the subset is
+    refused; a second run copies nothing."""
+    from bench.data.sources import list_parquet
+    from bench.prep import copy_corpus_subset as CC
+    monkeypatch.chdir(CB)   # the fixture corpus path is relative to the benchmarks root
+    sweep = os.path.join(EXP, "sweep_sparse.yaml")   # subset.files 2
+    dest = tmp_path / "local"
+    assert CC.main([sweep, str(dest)]) == 0
+    _, src = list_parquet(os.path.join(CB, "tests", "fixtures", "novabf", "sparse", "corpus") + "/")
+    _, got = list_parquet(str(dest) + "/", recursive=True)
+    assert [os.path.basename(r.path) for r in got] == [os.path.basename(r.path) for r in src[:2]]
+    for a, b in zip(src, got):
+        assert open(a.path, "rb").read() == open(b.path, "rb").read()
+    assert CC.main([sweep, str(dest)]) == 0
+    assert "(2 files already there)" in capsys.readouterr().out
+    (dest / "0000_stray.parquet").write_bytes(b"x")
+    assert CC.main([sweep, str(dest)]) == 1

@@ -11,8 +11,12 @@ automatically):
 `--config` loads corpus paths, include/exclude patterns, column names, and
 I/O settings from a nova-bf config. Configured I/O settings are included
 in the sweep, and CLI flags override them. Side-column sizes are obtained
-from Parquet footers. Sparse and multivector configs measure only the
-network ceiling.
+from Parquet footers. A config whose searches are all sparse (or all
+multivector) sets the modality and its column.
+
+`--modality` (dense, sparse, multivector) picks the read path the harness
+legs of that modality use; see `CODECS` for where each one's timed read
+ends.
 
 Measurements (settings run in seeded random order):
 
@@ -33,9 +37,11 @@ Measurements (settings run in seeded random order):
    Measure `nova_bf.compute.read_corpus` in a separate process using its
    actual reader configuration. Test the recommended setting by default,
    or every setting with `--novabf-points all`.
-   Harness and nova-bf warm up on the same files and alternate timed passes
-   to reduce the impact of network variability. Compare nova-bf against
-   these paired harness measurements, not the original sweep measurements.
+   At each compared setting the harness runs again (warm-up and timed
+   passes), its readers and ring are released, and only then does nova-bf
+   start, warm up on the same files and run its timed passes: the two never
+   hold memory at the same time. Compare nova-bf against these paired harness
+   measurements, not the original sweep measurements.
 
 4. Recommendation:
    Select the least resource-intensive setting (files in flight, GETs,
@@ -67,7 +73,8 @@ Equivalent I/O settings (R readers, W slots per reader, C GETs, M MiB):
         io_workers: R
         rust_fetch_concurrency: C
         rust_fetch_part_mib: M
-        rust_fetch_dense: true
+        rust_fetch_dense: true      (dense)
+        rust_fetch_columns: true    (sparse, multivector)
 
 Harness prefetch must be divisible by the reader count to represent it
 in an experiment config. nova-bf always uses a window of 2 * io_workers,
@@ -82,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import glob
 import itertools
 import json
 import os
@@ -101,7 +109,20 @@ if not __package__:  # run as a plain script: put the repo root on sys.path so `
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bench.data import sources
+from bench.data.formats import multivector as multivec
+from bench.data.formats import sparse
 from bench.data.sources import ParquetSource, list_parquet, native_import, native_url, read_footer
+
+# Measure each modality's actual harness read path, from download through
+# decoding into the shared-memory ring. The consumer discards each file.
+#   dense: rust_fetch decodes directly into an (n, d) array.
+#   sparse: rust_fetch downloads, PyArrow decodes, and SparseCodec packs CSR.
+#   multivector: rust_fetch downloads, PyArrow decodes, and MultiVectorCodec
+#     packs ragged document vectors.
+# Query-vocabulary projection is excluded from both harness and nova-bf timings.
+CODECS = {"dense": None, "sparse": sparse.CODEC, "multivector": multivec.CODEC}
+# the nova-bf rust_fetch switch each modality's read goes through (its resolved value must be on)
+NOVABF_NATIVE_KEY = {"dense": "dense", "sparse": "columns", "multivector": "columns"}
 
 LINE_RATE_GBPS = {"g5.8xlarge": 3.125, "g5.16xlarge": 3.125, "g5.12xlarge": 5.0,
                   "g5.24xlarge": 6.25, "g5.48xlarge": 12.5, "g5.xlarge": 1.25,
@@ -231,10 +252,14 @@ def from_nova_bf_config(path):
             for cond in (*f.must, *f.should, *f.must_not):
                 side.add(cond.field)
     kinds = sorted({spec.vector_type for spec in cfg.searches})
-    return {"corpus": c.path, "column": c.dense_column, "include": c.include,
+    modality = kinds[0] if len(kinds) == 1 else "dense"
+    column = {"dense": c.dense_column, "sparse": c.sparse_column,
+              "multivector": c.multivector_column}[modality]
+    return {"corpus": c.path, "column": column, "modality": modality, "include": c.include,
             "exclude": c.exclude, "side_columns": sorted(side), "vector_types": kinds,
             "io_workers": p.io_workers, "conc": p.rust_fetch_concurrency,
-            "part_mib": p.rust_fetch_part_mib, "rust_fetch_dense": p.rust_fetch_dense}
+            "part_mib": p.rust_fetch_part_mib, "rust_fetch_dense": p.rust_fetch_dense,
+            "rust_fetch_columns": p.rust_fetch_columns}
 
 
 def filter_files(files, include, exclude):
@@ -392,7 +417,7 @@ def drain(source, files, n_files=None, first=None):
         for b in it:
             if first is not None and not first:
                 first.append(time.perf_counter() - t0)
-            rows += b.vectors.shape[0]
+            rows += source._rows(b.vectors)   # a packed sparse / multivector block counts its rows
             del b  # releases the ring slot
     finally:
         close = getattr(it, "close", None)
@@ -407,10 +432,32 @@ def ring_bytes(src, n_files):
     return (min(src.window, n_files) + 1 + src.extra_slots) * src.max_block_bytes()
 
 
-def sweep_one(cfg, args, fs, files, footers, iface, system="harness", after_pass=None):
+def reader_transient_bytes(src, footers):
+    """What the reader processes hold besides the ring: nothing for dense (decoded straight into
+    the slot); for a codec column each download holds its fetched column chunks and pyarrow's
+    decoded table while it packs the block, about the compressed column plus the block."""
+    if src.codec is None:
+        return 0
+    biggest = max(f.column_bytes for f in footers.values())
+    return src.downloads * (biggest + src.max_block_bytes())
+
+
+def release(src):
+    """Close `src` and return what it still holds afterwards: live reader processes and
+    shared-memory ring segments (empty when everything is released)."""
+    procs = [e[0] for e in (src._procs.procs if src._procs is not None else ()) if e is not None]
+    prefix = src.shm_prefix
+    src.close()
+    left = [f"reader pid {p.pid}" for p in procs if p.is_alive()]
+    if prefix:
+        left += sorted(glob.glob(sources._shm_path(glob.escape(prefix) + "*")))
+    return left
+
+
+def sweep_one(cfg, args, fs, files, footers, iface, system="harness"):
     """Time one I/O setting: warm up, then `args.passes` passes. A failure becomes an error row.
-    `after_pass(p)`, when given, runs after each timed pass (the paired nova-bf pass); the rows
-    are tagged `system`."""
+    The rows are tagged `system`. The source is released on return; a reader or ring segment
+    that outlives it becomes an error row marked `unreleased`."""
     # as a GPU leg builds it: the stored dtype (the GPU legs widen on the device), the
     # experiment's GET scope, and the ring slots its overlapped copies hold
     src = ParquetSource(args.corpus, args.column, cfg["prefetch"], cfg["workers"], None,
@@ -418,7 +465,8 @@ def sweep_one(cfg, args, fs, files, footers, iface, system="harness", after_pass
                         range_concurrency=cfg["conc"], range_scope=args.range_scope,
                         range_bytes=cfg["part_mib"] << 20,
                         pa_cpu_threads=args.cpu_thread_count, pa_io_threads=args.io_thread_count,
-                        reader_pool=args.reader_pool, extra_slots=args.extra_slots)
+                        reader_pool=args.reader_pool, extra_slots=args.extra_slots,
+                        codec=CODECS[args.modality])
     src.footers.update(footers)
     out = []
     base_gb, _ = mem_used_gb()
@@ -427,10 +475,14 @@ def sweep_one(cfg, args, fs, files, footers, iface, system="harness", after_pass
         ring = ring_bytes(src, len(files))
         ring_gb = ring / 1e9
         # the ring lives in /dev/shm and is pre-faulted, so it takes RAM, not only tmpfs room:
-        # a setting whose ring would not fit is an error row, never an out-of-memory kill
+        # a setting whose ring (plus what the readers hold while decoding) would not fit is an
+        # error row, never an out-of-memory kill. Only the harness is counted: a paired nova-bf
+        # pass (compare_one) starts after this source's memory is released
+        need = ring + reader_transient_bytes(src, footers)
         avail = mem_available_bytes()
-        if avail is not None and ring > (1 - args.mem_margin) * avail:
-            raise MemoryError(f"ring {ring / 2**30:.1f} GiB > {1 - args.mem_margin:.0%} of "
+        if avail is not None and need > (1 - args.mem_margin) * avail:
+            raise MemoryError(f"ring {ring / 2**30:.1f} GiB + readers "
+                              f"{(need - ring) / 2**30:.1f} GiB > {1 - args.mem_margin:.0%} of "
                               f"MemAvailable ({avail / 2**30:.1f} GiB)")
         t0 = time.perf_counter()
         src.start()  # spawn readers, ring (untimed)
@@ -462,15 +514,16 @@ def sweep_one(cfg, args, fs, files, footers, iface, system="harness", after_pass
                   f"{out[-1]['files_per_s']:6.1f} files/s  reader cores "
                   f"{out[-1]['reader_cores'] or 0:4.1f}  mem peak {mp.peak or 0:5.1f} GB",
                   flush=True)
-            if after_pass is not None:
-                after_pass(p, out[-1])
     except Exception as e:  # one bad setting (e.g. out of memory) must not end the sweep
         print(f"  prefetch {cfg['prefetch']} workers {cfg['workers']} conc {cfg['conc']} "
               f"part {cfg['part_mib']}: FAILED {type(e).__name__}: {e}", flush=True)
         out.append({**cfg, "system": system, "error": f"{type(e).__name__}: {e}"})
     finally:
         mp.__exit__(None, None, None)
-        src.close()
+        left = release(src)
+    if left:
+        out.append({**cfg, "system": system, "unreleased": True,
+                    "error": f"RuntimeError: still held after close: {', '.join(left)}"})
     return out
 
 
@@ -552,10 +605,16 @@ class NovabfChild:
             rf = self.got.get("rust_fetch") or {}
             have = {"readers": self.got.get("io_workers_resolved"), "conc": rf.get("concurrency"),
                     "part_mib": rf.get("part_mib")}
-            if have != self.pt or rf.get("dense") is not True:
+            key = NOVABF_NATIVE_KEY[a.modality]
+            if self.got.get("column") != a.column:
+                raise ValueError(f"nova-bf reads column {self.got.get('column')!r} "
+                                 f"(vector types {self.got.get('vector_types')}), not the tuned "
+                                 f"{a.modality} column {a.column!r}: its config ({a.novabf_config}) "
+                                 "searches another column or modality")
+            if have != self.pt or rf.get(key) is not True:
                 raise ValueError(
-                    f"nova-bf resolved {have} (rust_fetch dense {rf.get('dense')}), not the "
-                    f"setting {self.pt} with the native dense read: its config "
+                    f"nova-bf resolved {have} (rust_fetch {key} {rf.get(key)}), not the "
+                    f"setting {self.pt} with the native {key} read: its config "
                     f"({a.novabf_config}) does not take "
                     + "/".join("${%s}" % v for v in NOVABF_IO_VARS)
                     + ", or a NOVA_BF_RUST_FETCH_* variable overrides it")
@@ -612,7 +671,8 @@ class NovabfChild:
                 "nic_rx_GBps": (rx - rx0) / wall / 1e9, "files_per_s": rec["files"] / wall,
                 "process_cores": rec["cpu_s"] / wall, "first_block_s": rec["first_block_s"],
                 "fallbacks": rec["fallbacks"], "mem_base_GB": base_gb, "mem_peak_GB": mp.peak,
-                "rust_fetch_dense": rf.get("dense"), "rust_fetch_threads": rf.get("threads"),
+                "rust_fetch_dense": rf.get("dense"), "rust_fetch_columns": rf.get("columns"),
+                "rust_fetch_threads": rf.get("threads"),
                 "rust_fetch_chunks": rf.get("chunks"), "rust_fetch_staging_mib": rf.get("staging_mib"),
                 "pa_io_threads": self.got.get("io_thread_count"),
                 "pa_cpu_threads": self.got.get("cpu_thread_count")})
@@ -654,13 +714,24 @@ class NovabfChild:
 
 
 def compare_one(cfg, a, fs, files, footers, iface):
-    """The harness and nova-bf at one setting, their timed passes interleaved (harness, nova-bf,
-    harness, ...) after both warm up, so a drift in the network falls on both alike. Returns
-    (harness rows, nova-bf rows); the harness rows are tagged harness_paired."""
+    """Measure the harness and nova-bf sequentially at the same setting.
+
+        Each runs its own warm-up and timed passes without sharing memory
+        or I/O resources. If the harness fails to release its memory,
+        record an error instead of running nova-bf.
+
+        Returns (harness rows, nova-bf rows), tagging harness rows as
+        `harness_paired`.
+    """
+    h = sweep_one(cfg, a, fs, files, footers, iface, system="harness_paired")
+    if any(r.get("unreleased") for r in h):
+        return h, [{**cfg, "system": "novabf",
+                    "error": "RuntimeError: not started: the harness's memory was not released"}]
+    by_pass = {r["pass"]: r for r in h if "error" not in r}
     nb = NovabfChild(cfg, a, files, footers, iface)
     try:
-        h = sweep_one(cfg, a, fs, files, footers, iface, system="harness_paired",
-                      after_pass=nb.one_pass)
+        for p in range(a.passes):
+            nb.one_pass(p, by_pass.get(p))
     finally:
         n = nb.close(a.passes)
     return h, n
@@ -679,7 +750,7 @@ def novabf_settings(mode, settings, rec):
 
 def novabf_table(nb_rows, paired_rows, ceiling, within):
     """One row per compared setting (failed ones left out): nova-bf's median beside the median
-    of the harness passes it was interleaved with, at exactly that setting. `below`: nova-bf is
+    of the harness passes run just before it, at exactly that setting. `below`: nova-bf is
     more than `within` under that harness median."""
     harness = {tuple(t[k] for k in SETTING_KEYS): t for t in summarise(paired_rows, SETTING_KEYS)}
     out = []
@@ -728,7 +799,7 @@ def novabf_warnings(nbt, within):
     return [f"nova-bf's reader is {1 - t['pct_of_harness']:.0%} below the harness at "
             f"{t['prefetch']} ring slots / {t['workers']} readers / {t['conc']} GETs / "
             f"{t['part_mib']} MiB ({1000 * t['GBps']:.0f} vs {1000 * t['harness']['GBps']:.0f} "
-            f"MB/s, passes interleaved; more than --within {within:.0%}; read alone, an upper "
+            f"MB/s, harness then nova-bf, never together; more than --within {within:.0%}; read alone, an upper "
             "bound of its in-search read speed)"
             for t in nbt if t["below"]]
 
@@ -781,7 +852,7 @@ def experiment_knobs(t):
             "window_per_reader": slots // readers if slots % readers == 0 else None}
 
 
-def knob_lines(t, range_scope):
+def knob_lines(t, range_scope, modality="dense"):
     """The recommendation in each system's own knobs (see the module docstring)."""
     k = experiment_knobs(t)
     r, s, w, c, m = k["files_in_flight"], k["slots"], k["window_per_reader"], t["conc"], t["part_mib"]
@@ -792,7 +863,7 @@ def knob_lines(t, range_scope):
     return [exp,
             f"  harness: --read-mode native --prefetch {s} --workers {r} "
             f"--range-concurrency {c} --range-scope {range_scope} --range-mib {m}",
-            f"  nova-bf params: io_workers: {r}, rust_fetch_dense: true, "
+            f"  nova-bf params: io_workers: {r}, rust_fetch_{NOVABF_NATIVE_KEY[modality]}: true, "
             f"rust_fetch_concurrency: {c}, rust_fetch_part_mib: {m} (nova-bf's own window is "
             f"2 x io_workers = {2 * r} files, not the {s} ring slots measured here)"]
 
@@ -898,6 +969,9 @@ def build_parser():
                     help="a nova-bf YAML: corpus path, include/exclude, dense_column, side "
                          "columns and its I/O params (flags override it)")
     ap.add_argument("--column", default=None, help="the vector column (default: embedding)")
+    ap.add_argument("--modality", choices=sorted(CODECS), default=None,
+                    help="the read path timed: the harness legs' for this modality (default: "
+                         "the --config's searches' if they are all one vector type, else dense)")
     ap.add_argument("--recursive", action="store_true",
                     help="list *.parquet recursively (always on with --config, as nova-bf)")
     ap.add_argument("--include", default=None, help="regex the full path must match")
@@ -987,6 +1061,7 @@ def main(argv=None):
     if nb:
         a.corpus = a.corpus or nb["corpus"]
         a.column = a.column or nb["column"]
+        a.modality = a.modality or nb["modality"]
         a.include = a.include if a.include is not None else nb["include"]
         a.exclude = a.exclude if a.exclude is not None else nb["exclude"]
         a.recursive = True
@@ -997,6 +1072,7 @@ def main(argv=None):
     if not a.corpus:
         ap.error("give a corpus or --config")
     a.column = a.column or "embedding"
+    a.modality = a.modality or "dense"
 
     # the settings: the grid, plus the extra points; run in a seeded random order (floor too),
     # so a drift in the network over the tune does not always land on the same settings
@@ -1032,8 +1108,13 @@ def main(argv=None):
                            ex.map(lambda r: read_footer(fs, r.path, a.column), files)))
     f0 = footers[files[0].path]
     total = sum(r.size for r in files)
-    head = (f"corpus {a.corpus}: {len(files)} files, {total / 1e9:.2f} GB, column "
-            f"{a.column!r} d={f0.dim}, {f0.num_rows} rows / {f0.num_row_groups} row group(s) in "
+    if a.modality != "dense" and CODECS[a.modality].block_bytes(f0, None) is None:
+        raise SystemExit(f"--modality {a.modality}: {files[0].path}: column {a.column!r} is not "
+                         f"a {a.modality} column ({f0.value_type})")
+    shape = {"dense": f"d={f0.dim}", "sparse": f"<= {f0.sparse_nnz} nonzeros",
+             "multivector": f"<= {f0.mv_values} token values"}[a.modality]
+    head = (f"{a.modality} corpus {a.corpus}: {len(files)} files, {total / 1e9:.2f} GB, column "
+            f"{a.column!r} {shape}, {f0.num_rows} rows / {f0.num_row_groups} row group(s) in "
             f"the first file; footers {time.perf_counter() - t0:.1f} s; host {itype or '?'} "
             f"({os.cpu_count()} CPUs{f', NIC {line} GB/s' if line else ''}; "
             f"OMP_NUM_THREADS {os.environ.get('OMP_NUM_THREADS', 'unset')})")
@@ -1042,13 +1123,13 @@ def main(argv=None):
              f"\n  order: seed {a.seed}; floor files in flight {floor_files}; settings "
              + ", ".join(f"{t['prefetch']}/{t['conc']}/{t['part_mib']}" for t in settings))
     if nb:
+        native = f"rust_fetch_{NOVABF_NATIVE_KEY[a.modality]}"  # the tuned modality's switch
         head += (f"\n  config {a.config}: searches {', '.join(nb['vector_types'])}; config I/O "
                  f"io_workers {nb['io_workers']}, rust_fetch {nb['conc']} GETs / "
-                 f"{nb['part_mib']} MiB parts (rust_fetch_dense {nb['rust_fetch_dense']})")
-        if nb["vector_types"] != ["dense"]:
-            head += ("\n  NOTE: the pipeline sweep reads the dense path only; for "
-                     f"{'/'.join(v for v in nb['vector_types'] if v != 'dense')} only the "
-                     "network ceiling applies")
+                 f"{nb['part_mib']} MiB parts ({native} {nb[native]})")
+        if len(nb["vector_types"]) > 1:
+            head += (f"\n  NOTE: the config searches {'/'.join(nb['vector_types'])}; the sweep "
+                     f"reads the {a.modality} column {a.column!r} only")
         if nb["side_columns"]:
             side = side_column_bytes(fs, files, nb["side_columns"])
             col = sum(footers[r.path].column_bytes for r in files)
@@ -1097,8 +1178,9 @@ def main(argv=None):
     if a.novabf_config and a.novabf_points != "none":
         cmp = novabf_settings(a.novabf_points, settings, rec)
         if cmp:
-            print("harness vs nova-bf's own reader (read_corpus, consumer does nothing), passes "
-                  "interleaved:", flush=True)
+            print("harness vs nova-bf's own reader (read_corpus, consumer does nothing), the "
+                  "harness first, then nova-bf once the harness's memory is released:",
+                  flush=True)
         for cfg in cmp:
             h, n = compare_one(cfg, a, fs, files, footers, iface)
             paired_rows += h
@@ -1162,7 +1244,7 @@ def main(argv=None):
             f"RECOMMENDED: {rec['readers']} readers, {rec['prefetch']} ring slots, "
             f"{rec['conc']} GETs, {rec['part_mib']} MiB parts -> {1000 * rec['GBps']:.0f} MB/s "
             f"({rec['ring_GB']:.1f} GB ring, peak {rec['mem_peak_GB']:.1f} GB used)",
-            *knob_lines(rec, a.range_scope)]
+            *knob_lines(rec, a.range_scope, a.modality)]
     if nb and rec:
         base = next((t for t in table if (t["prefetch"], t["conc"], t["part_mib"]) ==
                      (nb["io_workers"], nb["conc"], nb["part_mib"])
@@ -1175,7 +1257,8 @@ def main(argv=None):
         lines += ["", "nova-bf's own reader (nova_bf.compute.read_corpus in its own process: "
                   "io_workers threads sharing one rust_fetch client, a window of 2 x io_workers "
                   "files, each file taken in order and dropped; no GPU) beside the harness at the "
-                  "same setting, their timed passes interleaved (harness, nova-bf, ...); MB/s "
+                  "same setting, run after the harness's passes once its readers and ring are released "
+                  "(never both at once); MB/s "
                   "median [min, max]. Read alone, with no GPU dispatch or exchange threads "
                   "competing, this is an upper bound of nova-bf's read speed inside a search, so "
                   "a BELOW THE HARNESS here is conservative:"]
@@ -1189,7 +1272,8 @@ def main(argv=None):
     txt = "\n".join(lines)
     print("\n" + txt, flush=True)
     open(os.path.join(a.out, "summary.txt"), "w").write(txt + "\n")
-    json.dump({"corpus": a.corpus, "nova_bf_config": nb, "files": len(files), "bytes": total, "instance": itype,
+    json.dump({"corpus": a.corpus, "modality": a.modality, "column": a.column,
+               "nova_bf_config": nb, "files": len(files), "bytes": total, "instance": itype,
                "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
                "nic_GBps": line, "floor": ftable, "sweep": table, "gpu_rate_GBps": gpu_rate,
                "ceiling_GBps": ceiling, "target_GBps": target, "basis": basis,

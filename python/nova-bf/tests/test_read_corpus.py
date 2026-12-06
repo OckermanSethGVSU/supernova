@@ -152,11 +152,60 @@ def test_a_reader_failure_is_raised(tmp_path):
         list(compute.read_corpus(_cfg(root)))
 
 
-def test_dense_unfiltered_only(tmp_path):
+def test_unfiltered_only(tmp_path):
     root = _corpus(tmp_path / "c")
     cfg = _cfg(root, filter={"must": [{"field": "x", "match": "a"}]})
-    with pytest.raises(ValueError, match="dense, unfiltered"):
+    with pytest.raises(ValueError, match="unfiltered configs only"):
         compute.read_corpus(cfg)
+
+
+def _sparse_mv_corpus(root, sizes=SIZES):
+    """Files with a sparse struct<indices, values> column and a multivector list<list<float>>
+    column, rows of varying length (empty ones included)."""
+    rng = np.random.default_rng(3)
+    root.mkdir(exist_ok=True)
+    for i, n in enumerate(sizes):
+        nnz = rng.integers(0, 6, n)
+        sp = [{"indices": sorted(rng.choice(1000, k, replace=False).tolist()),
+               "values": rng.random(k, dtype=np.float32).tolist()} for k in nnz]
+        ntok = rng.integers(0, 4, n)
+        mv = [rng.standard_normal((t, 4), dtype=np.float32).tolist() for t in ntok]
+        pq.write_table(pa.table({
+            "sp": pa.array(sp, pa.struct([("indices", pa.list_(pa.int32())),
+                                          ("values", pa.list_(pa.float32()))])),
+            "mv": pa.array(mv, pa.list_(pa.list_(pa.float32())))}),
+            str(root / f"f{i:02d}.parquet"), row_group_size=10)
+    return root
+
+
+def _vt_cfg(root, vt):
+    col = {"sparse": "sparse_column", "multivector": "multivector_column"}[vt]
+    name = {"sparse": "sp", "multivector": "mv"}[vt]
+    return BruteForceConfig.model_validate({
+        "corpus": {"path": str(root), col: name},
+        "queries": {"path": str(root.parent / "q.parquet"), col: name},
+        "output": {"path": str(root / "out")},
+        "params": {"io_workers": 2, "rust_fetch_concurrency": 24, "rust_fetch_part_mib": 2},
+        "searches": [{"name": "s", "vector_type": vt, "metric": "dot", "k": 3}]})
+
+
+@pytest.mark.parametrize("vt,col", [("sparse", "sp"), ("multivector", "mv")])
+def test_sparse_and_multivector_read_their_column_as_the_scan_does(tmp_path, monkeypatch, vt, col):
+    """only the search's vector column, through the native column fetch, decoded by the scan's
+    own decoder (the sparse one without the query-vocabulary projection: no queries here)"""
+    root = _sparse_mv_corpus(tmp_path / "c")
+    fetched, decoded = [], []
+    real_fetch = nio.Store.read_columns_fetched
+    monkeypatch.setattr(nio.Store, "read_columns_fetched",
+                        lambda self, p, cols, **kw: fetched.append(cols) or real_fetch(self, p, cols, **kw))
+    dec = {"sparse": "sparse_to_coo_parts", "multivector": "multivector_to_ragged"}[vt]
+    real_dec = getattr(compute, dec)
+    monkeypatch.setattr(compute, dec, lambda c, *a, **kw: decoded.append(len(c)) or real_dec(c, *a, **kw))
+    monkeypatch.setattr(compute, "_remap_sparse_file",
+                        lambda *a, **kw: pytest.fail("projected without a query vocabulary"))
+    got = list(compute.read_corpus(_vt_cfg(root, vt)))
+    assert [n for _g, _f, n in got] == SIZES
+    assert fetched == [[col]] * len(SIZES) and sorted(decoded) == sorted(SIZES)
 
 
 def test_needs_no_torch(tmp_path):
@@ -200,3 +249,16 @@ def test_sizes_the_pyarrow_pools_from_params(tmp_path):
     finally:
         pa.set_cpu_count(cpu)
         pa.set_io_thread_count(io_)
+
+
+@pytest.mark.parametrize("vt", ["sparse", "multivector"])
+def test_sparse_and_multivector_need_no_torch(tmp_path, vt):
+    root = _sparse_mv_corpus(tmp_path / "c")
+    code = ("import sys; sys.modules['torch'] = None; sys.modules['triton'] = None\n"
+            "from nova_bf.compute import read_corpus\n"
+            "from nova_bf.config import BruteForceConfig\n"
+            f"cfg = BruteForceConfig.model_validate({_vt_cfg(root, vt).model_dump(mode='json')!r})\n"
+            "print(sum(n for _g, _f, n in read_corpus(cfg)))\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.stdout.split()[-1] == str(sum(SIZES))

@@ -249,8 +249,8 @@ def test_an_io_placeholder_points_at_the_io_sweeps(name):
     e = E.load(E.path_of(name))
     hint = runner.io_hint(e, ["io.files_in_flight = 'TODO'"])
     assert "an io sweep over io.*" in hint and "--pick" in hint
-    # the read-only I/O tune is offered for dense only (it refuses the other modalities)
-    assert ("`bench tune EXPERIMENT`" in hint) is (e["modality"] == "dense")
+    # the read-only I/O tune is offered for every modality it does not refuse (filtered)
+    assert ("`bench tune EXPERIMENT`" in hint) is (e["modality"] != "filtered")
     assert runner.io_hint(e, ["queries.nq = 'TODO'"]) == ""
 
 

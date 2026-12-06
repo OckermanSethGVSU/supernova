@@ -19,7 +19,8 @@ params:
   io_ranged_get: false
   io_thread_count: 128
   cpu_thread_count: 32
-  sparse_batch_size: ${NOVABF_SPARSE_BATCH:-4096}
+  # set by the novabf knob sparse_batch; unset = nova-bf's own default
+  sparse_batch_size: ${NOVABF_SPARSE_BATCH:-8192}
   allow_tf32: false
   tiebreak: ordinal
 

@@ -38,7 +38,20 @@ NOVABF_CONFIG_ENV = {
     "NOVABF_RUST_FETCH_CONC": lambda e, k, io: io and io["gets"],
     "NOVABF_RUST_FETCH_PART_MIB": lambda e, k, io: io and io["part_mib"],
     "NOVABF_MV_BUDGET_MIB": lambda e, k, io: k.get("mv_budget_mib"),
+    "NOVABF_SPARSE_BATCH": lambda e, k, io: k.get("sparse_batch"),
 }
+
+
+def novabf_config_env(exp: dict, knobs: dict, io: dict | None, text: str) -> dict:
+    """The NOVABF_CONFIG_ENV values a nova-bf leg sets for a config whose text is `text`: only
+    the variables it references, and only those with a value."""
+    env = {}
+    for var, get in NOVABF_CONFIG_ENV.items():
+        if "${" + var in text:
+            v = get(exp, knobs, io)
+            if v is not None:
+                env[var] = systems_base._fmt(_x(v))
+    return env
 
 
 def leg_io(exp: dict, sysr: dict) -> dict | None:
@@ -125,13 +138,28 @@ def harness_args(exp: dict, search: dict, sysr: dict, run_dir: str, tg: str) -> 
     return a
 
 
+def filter_config_text(exp: dict) -> str:
+    """Resolve filter config variables as the experiment's nova-bf leg would.
+
+    Use the nova-bf system's I/O settings, or the experiment defaults if absent.
+    This allows harness legs and verification tools to load the config without
+    the nova-bf leg's environment.
+    """
+    text = open(exp["filter"]["config"]).read()
+    systems = exp.get("systems") or {}
+    nb = next((s for s in systems.values() if s.get("kind") == "novabf"), None)
+    env = (novabf_config_env(exp, nb["knobs"], leg_io(exp, nb), text) if nb is not None
+           else novabf_config_env(exp, {}, exp.get("io"), text))
+    return re.sub(r"\$\{(\w+)(?::-[^}]*)?\}", lambda m: env.get(m.group(1), m.group(0)), text)
+
+
 def filter_config_path(exp: dict, run_dir: str) -> str:
-    """The harness's --filter-config: the experiment's filter config with corpus.path set to
-    the experiment's corpus, written once per run."""
+    """The harness's --filter-config: the experiment's filter config (filter_config_text) with
+    corpus.path set to the experiment's corpus, written once per run."""
     out = os.path.join(run_dir, "configs", "filter.yaml")
     if not os.path.exists(out):
         import yaml
-        c = yaml.safe_load(open(exp["filter"]["config"]))
+        c = yaml.safe_load(filter_config_text(exp))
         c["corpus"]["path"] = paths.expand(exp["corpus"]["path"])
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "w") as f:
@@ -222,12 +250,7 @@ def plan(exp: dict, search_name: str | None, system: str, rnd: int | None, run_d
         cfg = novabf_config(exp, search, sysr, run_dir, tg, out, e2e=e2e)
         text = open(cfg).read()
         env_add["NOVA_BF_DEVICE"] = timing.DEV_NOVABF_DEVICE if dev else timing.NOVABF_DEVICE
-        io = leg_io(exp, sysr)
-        for var, get in NOVABF_CONFIG_ENV.items():
-            if "${" + var in text:
-                v = get(exp, sysr["knobs"], io)
-                if v is not None:
-                    env_add[var] = systems_base._fmt(_x(v))
+        env_add.update(novabf_config_env(exp, sysr["knobs"], leg_io(exp, sysr), text))
         if "${NOVABF_OUT" in text:
             env_add["NOVABF_OUT"] = out
         if exp.get("subset"):

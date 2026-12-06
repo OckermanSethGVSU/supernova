@@ -9,6 +9,12 @@ Uses nova-bf's config loader, environment overrides, and actual reader
 pipeline (`nova_bf.compute.read_corpus`). Reads files in the supplied
 JSON list in order and discards decoded data.
 
+Dense columns go through rust_fetch's native dense read; sparse and
+multivector columns through rust_fetch's column download and pyarrow
+decode (`rust_fetch_columns`), then nova-bf's own decode, as the scan
+reads them. Sparse files are not projected into the query vocabulary
+(no queries are loaded).
+
 Runs an untimed warm-up followed by timed passes. In stepped mode,
 each `pass` command on stdin triggers one timed pass until `end`,
 allowing io_tune to alternate nova-bf and harness measurements.
@@ -33,19 +39,33 @@ def emit(rec):
 
 
 def count_fallbacks():
-    """Count dense reads that fell back from rust_fetch to pyarrow (the Store method returns
-    None then); returns the live counter."""
+    """Count native reads that fell back from rust_fetch to pyarrow: the dense read and the
+    column download (sparse, multivector and side columns) both return None then. Returns the
+    live counter."""
     from nova_bf import io as nio
     n = {"fallbacks": 0}
-    real = nio.Store.read_dense_versioned
 
-    def wrapped(self, *a, **kw):
-        r = real(self, *a, **kw)
-        if r is None:
-            n["fallbacks"] += 1
-        return r
-    nio.Store.read_dense_versioned = wrapped
+    def wrap(name):
+        real = getattr(nio.Store, name)
+
+        def wrapped(self, *a, **kw):
+            r = real(self, *a, **kw)
+            if r is None:
+                n["fallbacks"] += 1
+            return r
+        setattr(nio.Store, name, wrapped)
+    wrap("read_dense_versioned")
+    wrap("read_columns_fetched")
     return n
+
+
+def vector_column(cfg):
+    """(vector types, the corpus column the searches read): one vector type per tune."""
+    vts = sorted({s.vector_type for s in cfg.searches})
+    c = cfg.corpus
+    col = {"dense": c.dense_column, "sparse": c.sparse_column,
+           "multivector": c.multivector_column}.get(vts[0]) if len(vts) == 1 else None
+    return vts, col
 
 
 def one_pass(cfg, files):
@@ -84,6 +104,7 @@ def main(argv=None):
     print(f"novabf_read: {a.config}: {len(files)} files, the first {files[0] if files else None}",
           file=sys.stderr, flush=True)
     fb = count_fallbacks()
+    vts, col = vector_column(cfg)
 
     def settings():
         # after a read: read_corpus applies the config's rust_fetch and pyarrow settings
@@ -94,7 +115,7 @@ def main(argv=None):
               "conc": p.rust_fetch_concurrency, "part_mib": p.rust_fetch_part_mib,
               "rust_fetch": nio.rust_fetch_settings(), "rust_fetch_dense": p.rust_fetch_dense,
               "io_thread_count": pa.io_thread_count(), "cpu_thread_count": pa.cpu_count(),
-              "corpus": cfg.corpus.path, "column": cfg.corpus.dense_column,
+              "corpus": cfg.corpus.path, "vector_types": vts, "column": col,
               "id_column": cfg.corpus.id_column,
               "io_workers_resolved": nio._NATIVE_READERS["io_workers"]})
     # untimed: connections, client, pools (with no warm-up files it still applies the settings)

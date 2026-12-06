@@ -1,5 +1,9 @@
 # FineWeb-100M sparse (gte), exact top-1000 dot: nova-bf vs cuVS (patched sparse) vs SPARe.
-# The few-file studies (sparemodes, batchtune, events, project) are sweep files:
+# Tuned in order (outcomes in ../../SWEEPS.md): 1 `bench tune` on this file (I/O; sparse_io =
+# optional end-to-end cross-check); 2 sparse_fineweb_events / sparse_events (GPU events);
+# 3a sparse_spare_released (batched vs released SPARe, reported); 3b sparse_modes (SPARe mode +
+# projection); 4a sparse_cuvs (cuVS projection + batch sizes); 4b sparse_batchtune (nova-bf and
+# SPARe batch sizes); 5 sparse_fineweb_confirm (S3 vs local).
 
 name: sparse_fineweb
 modality: sparse
@@ -33,12 +37,14 @@ systems:             # round-1 order: novabf, cuvs, spare, then the +proj lines
   novabf:
     system: novabf
     # stock nova-bf: no NOVABF_RANGED_CONC override
-    # (its own defaults)
+    # (its own defaults). sparse_batch (sweeps/sparse_batchtune) goes here with chosen_from.
     config: ../novabf/fineweb_100m_sparse_k1000.yaml
   # cuVS's stock sparse batch sizes until tuned (no cuvs_sparse_batches knob set).
-  # A chosen value goes here with chosen_from (sweeps/sparse_batchtune).
+  # sparse_project and cuvs_sparse_batches (sweeps/sparse_cuvs) go here with chosen_from.
   cuvs: {system: cuvs, preset: stock}
-  # our batched SPARe, dot mode, at its default memory budget (spare_max_mib unset)
+  # our batched SPARe, dot mode, at its default memory budget (spare_max_mib unset).
+  # spare_mode / preset and sparse_project (sweeps/sparse_modes), then spare_max_mib
+  # (sweeps/sparse_batchtune) go here with chosen_from.
   spare: {system: spare, preset: batched_dot}
   # cuVS and SPARe also run with nova-bf's query-vocabulary projection (nova-bf always projects
   # inside its timed scan), so the comparison covers both: the cuvs / spare lines plus

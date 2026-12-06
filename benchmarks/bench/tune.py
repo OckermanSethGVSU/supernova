@@ -8,8 +8,9 @@ Measures corpus reads without GPU search using bench/data/io_tune.py:
 - Reader pipeline: measure the harness's actual download, decode, and
   shared-memory buffering pipeline.
 
-Default sweep: 4/8/16/32 files in flight, 512/1024 concurrent GETs,
-and 16 MiB parts, plus the experiment's existing `io:` settings.
+Default sweep: 4/8/16/32 files in flight (multivector: 2/4, see
+IOTUNE_PREFETCH_BY_MODALITY), 512/1024 concurrent GETs, and 16 MiB parts,
+plus the experiment's existing `io:` settings.
 Arguments after `--` override the sweep grid. Settings run in seeded
 random order with three timed passes each by default.
 
@@ -28,9 +29,10 @@ with a short `bench run` for each system.
 
 nova-bf's actual reader pipeline is also measured at the recommended
 setting (`-- --novabf-points all` tests every setting; `none` disables it).
-Its timed passes alternate with fresh harness passes to account for
-network variability. A warning is issued if nova-bf falls more than
-`--within` below the paired harness median. These read-only measurements
+At each compared setting the harness runs again first; once its readers
+and ring are released, nova-bf starts and runs its passes, so the two
+never hold memory or read at the same time. A warning is issued if
+nova-bf falls more than `--within` below the paired harness median. These read-only measurements
 represent an upper bound on throughput during search.
 
 Outputs: results/tune/<exp>/<UTC>_<sha>/, containing tune.md, tune.json,
@@ -41,8 +43,9 @@ the experiment.
 Remote execution: `bench launch EXPERIMENT --job tune`, using
 `--tune-args="..."` for tuning arguments and `--set` for config overrides.
 
-Dense experiments only. Sparse, multivector, and filtered experiments
-require separate I/O sweeps to account for additional decoding or filtering.
+Dense, sparse and multivector experiments: each times the read path its
+own harness legs use (io_tune's CODECS) and nova-bf's read of that column.
+Filtered experiments are refused (see IO_TUNE_WHY).
 """
 
 from __future__ import annotations
@@ -59,18 +62,21 @@ CB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # benchmarks
 RESULTS = os.path.join(CB, "results")
 # the default grid; the experiment's own io point is added to it
 IOTUNE_PREFETCH = (4, 8, 16, 32)
+# Files in flight per modality where the default grid does not fit. A decoded PubMed multivector
+# file is several GB, and each file in flight holds its ring slot plus, in its reader, the
+# fetched chunks and pyarrow's decoded table: 16 or 32 in flight would not fit in a g5.8xlarge's
+# 128 GB, and 8 is marginal (two ring slots plus a reader's transient memory per file), so the
+# grid stops at 4 (the experiment's own point, and any `-- --prefetch` given, still run). io_tune
+# also refuses, as an error row, a setting whose ring plus reader memory exceeds what is free.
+IOTUNE_PREFETCH_BY_MODALITY = {"multivector": (2, 4)}
 IOTUNE_CONC = (512, 1024)
 IOTUNE_PART_MIB = (16,)
 TUNE_PASSES_DEFAULT = 3       # timed passes per setting, floor included; the median counts
 MIN_PASS_S = 20               # default file count: a pass lasts at least this long at line rate
 WITHIN_DEFAULT = 0.03         # "within a few percent" of the ceiling (or of the best)
 # the modalities the I/O tune refuses, why, and the io sweep to run instead
-IO_TUNE_REFUSED = {"sparse": "experiments/sweeps/sparse_io.yaml",
-                   "multivector": "experiments/sweeps/mv_io.yaml",
-                   "filtered": "an io sweep over io.files_in_flight x filter_threads"}
-IO_TUNE_WHY = {"sparse": "io_tune times the dense read path only",
-               "multivector": "io_tune times the dense read path only",
-               "filtered": "io_tune times the vector reads alone, without the filter evaluation "
+IO_TUNE_REFUSED = {"filtered": "an io sweep over io.files_in_flight x filter_threads"}
+IO_TUNE_WHY = {"filtered": "io_tune times the vector reads alone, without the filter evaluation "
                            "a filtered reader also does"}
 
 
@@ -108,8 +114,9 @@ def _own_point(exp: dict) -> tuple | None:
 
 
 def grid_args(exp: dict) -> list[str]:
-    """io_tune's default grid flags."""
-    return (["--prefetch", *map(str, IOTUNE_PREFETCH), "--conc", *map(str, IOTUNE_CONC),
+    """io_tune's default grid flags for the experiment's modality."""
+    pf = IOTUNE_PREFETCH_BY_MODALITY.get(exp["modality"], IOTUNE_PREFETCH)
+    return (["--prefetch", *map(str, pf), "--conc", *map(str, IOTUNE_CONC),
              "--part-mib", *map(str, IOTUNE_PART_MIB)])
 
 
@@ -138,7 +145,6 @@ def novabf_tune_config(exp: dict, out: str, write: bool = True) -> tuple[str, st
     ${NOVABF_*} values its leg sets, but for the io ones (no io given here), which io_tune sets
     per setting. None without a nova-bf system."""
     from bench import leg
-    from bench.systems import base as systems_base
     name = novabf_system(exp)
     if name is None:
         return None
@@ -146,13 +152,7 @@ def novabf_tune_config(exp: dict, out: str, write: bool = True) -> tuple[str, st
     cfg = (leg.novabf_config(exp, None, sysr, out, "novabf_tune", os.path.join(out, "novabf_out"))
            if write else sysr["knobs"]["config"])
     text = open(cfg).read()
-    env = {}
-    for var, get in leg.NOVABF_CONFIG_ENV.items():
-        if "${" + var not in text:
-            continue
-        v = get(exp, sysr["knobs"], None)
-        if v is not None:
-            env[var] = systems_base._fmt(leg._x(v))
+    env = leg.novabf_config_env(exp, sysr["knobs"], None, text)
     if "${NOVABF_OUT" in text:
         env["NOVABF_OUT"] = os.path.join(out, "novabf_out")   # read_corpus writes nothing
     return name, cfg, env
@@ -164,7 +164,7 @@ def io_tune_argv(exp: dict, out: str, max_files: int | None, passes: int, within
     """The io_tune argv. `extra` (after `--`) comes last, so its flags override the defaults
     here (a `--prefetch` there replaces the grid's); the experiment's own point stays."""
     c, io = exp["corpus"], exp.get("io") or {}
-    a = [corpus_url(exp), "--column", c["column"]]
+    a = [corpus_url(exp), "--column", c["column"], "--modality", exp["modality"]]
     if c.get("recursive"):
         a.append("--recursive")
     a += (["--max-files", str(max_files)] if max_files else ["--min-pass-s", str(MIN_PASS_S)])
@@ -297,7 +297,7 @@ def cmd_io(a, exp) -> int:
         open(txt_path, "w").write(txt)
     change = yaml_change(exp, rec, rel) if rec else None
     with open(os.path.join(out, "tune.json"), "w") as f:
-        json.dump(_scrub({"experiment": exp["name"],
+        json.dump(_scrub({"experiment": exp["name"], "modality": exp["modality"],
                           "experiment_file": exp_file(exp),
                           "cmd": cmd, "exit": rc, "recommended": rec, "basis": s.get("basis"),
                           "ceiling_GBps": s.get("ceiling_GBps"), "target_GBps": s.get("target_GBps"),
@@ -313,7 +313,8 @@ def cmd_io(a, exp) -> int:
         print(f"bench tune: io_tune exit {rc}, no recommendation ({log})", file=sys.stderr)
         return rc or 1
     with open(os.path.join(out, "tune.md"), "w") as f:
-        f.write(f"# bench tune {exp['name']} (read-only I/O tune, no GPU)\n\n```\n{txt}```\n\n"
+        f.write(f"# bench tune {exp['name']} ({exp['modality']}: read-only I/O tune, no GPU)\n\n"
+                f"```\n{txt}```\n\n"
                 f"```\n{change}\n```\n")
     print("\n" + change)
     for t in ((s.get("novabf") or {}).get("table") or []):
@@ -322,7 +323,7 @@ def cmd_io(a, exp) -> int:
               f"{t['novabf_window']}), {t['conc']} GETs, {t['part_mib']} MiB: "
               f"{1000 * t['GBps']:.0f} MB/s"
               + (f" = {t['pct_of_harness']:.0%} of the harness's {1000 * h['GBps']:.0f} MB/s "
-                 f"({t['prefetch']} ring slots, passes interleaved)" if h else "")
+                 f"({t['prefetch']} ring slots, run just before it)" if h else "")
               + ("  BELOW THE HARNESS" if t.get("below") else "")
               + " (read alone: an upper bound of its read speed inside a search)")
     print(f"bench tune: results in {out} (no experiment file was edited)")

@@ -567,8 +567,10 @@ def io_hint(exp: dict, ph: list[str]) -> str:
     """The pointer to the io sweep, for a refusal that lists io placeholders."""
     if not any(p.startswith("io.") for p in ph):
         return ""
-    tune = ("; or, dense, with the read-only I/O tune: `bench tune EXPERIMENT` prints the "
-            "YAML change" if exp.get("modality") == "dense" else "")
+    from bench import tune as tune_mod
+    m = exp.get("modality")
+    tune = (f"; or, {m}, with the read-only I/O tune: `bench tune EXPERIMENT` prints the "
+            "YAML change" if m not in tune_mod.IO_TUNE_REFUSED else "")
     return ("; pick the io values with an io sweep over io.* (a sweep file): "
             "`bench sweep FILE`, then `bench sweep RUN_DIR --pick` prints the YAML change" + tune)
 

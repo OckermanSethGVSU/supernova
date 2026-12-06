@@ -843,3 +843,28 @@ def test_window_per_reader_is_validated(tmp_path):
         SB.resolve("nb", {"system": "novabf", "config": "x.yaml", "io": {"window_per_reader": 2}})
     r = SB.resolve("f", {"system": "faiss", "io": {"window_per_reader": 2}})
     assert r["io"] == {"window_per_reader": 2}
+
+
+def test_the_novabf_sparse_batch_knob_reaches_its_config_variable(tmp_path):
+    """sparse_batch -> $NOVABF_SPARSE_BATCH (the sparse config's sparse_batch_size), set only
+    when the knob is; a non-positive or non-integer value is refused."""
+    sweep = tmp_path / "sw" / "nb_batch.yaml"
+    sweep.parent.mkdir()
+    sweep.write_text(f"name: nb_batch\nbase: {os.path.join(EXP, 'sparse', 'fineweb.yaml')}\n"
+                     "sweep:\n  system: novabf\n  grid: {sparse_batch: [2048, 16384]}\n"
+                     "subset: {files: 1}\n")
+    e, variants, _ = E.load_sweep(str(sweep))
+    s = e["searches"][0]["name"]
+    nb = [v for v in variants if v["base_system"] == "novabf"]
+    assert [v["setting"]["sparse_batch"] for v in nb] == [2048, 16384]
+    for v in nb:
+        spec = L.plan(e, s, v["variant"], 1, str(tmp_path / "run"), dev=True)
+        assert spec["env_add"]["NOVABF_SPARSE_BATCH"] == str(v["setting"]["sparse_batch"])
+    base = _exp("sparse_fineweb")
+    spec = L.plan(base, base["searches"][0]["name"], "novabf", 1, str(tmp_path / "base"), dev=True)
+    assert "NOVABF_SPARSE_BATCH" not in spec["env_add"]
+    cfg = os.path.join(EXP, "novabf", "fineweb_100m_sparse_k1000.yaml")
+    assert "${NOVABF_SPARSE_BATCH" in open(cfg).read()
+    for bad in (0, -4096, 1.5, True, "4096"):
+        with pytest.raises(SB.SystemError_):
+            SB.resolve("novabf", {"system": "novabf", "config": cfg, "sparse_batch": bad})

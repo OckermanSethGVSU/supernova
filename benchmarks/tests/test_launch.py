@@ -188,7 +188,7 @@ def test_a_tune_launches_with_job_tune_and_io_todos_allowed(tmp_path):
     rel = os.path.relpath(E.path_of("dense_pubmed"), CB)
     assert (f" python -m bench tune {rel} --launch-id {rec['launch_id']} --results ~/res"
             in rec["run_line"])
-    for args, want in (([E.path_of("sparse_pubmed")], "not tuned here"),
+    for args, want in (([E.path_of("filtered_structured")], "not tuned here"),
                        ([E.path_of("dense_coyo"), "--set", "queries.nq=TODO"], "queries.nq"),
                        ([os.path.join(EXP, "sweeps", "filtered_structured_io.yaml")], "--job sweep")):
         p = bench("launch", *args, "--job", "tune", "--dry-run", "--allow-dirty",

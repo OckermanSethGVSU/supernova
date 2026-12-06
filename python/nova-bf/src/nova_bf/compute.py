@@ -7557,9 +7557,12 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
         if rt is not None:
             rt["sparse_gate"] = time.perf_counter() - ts
             ts = time.perf_counter()
-        sp_offsets, sp_idx, sp_val = _remap_sparse_file(
-            sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
-        )
+        # The scan always has a query vocabulary; `read_corpus` (no queries) has none
+        # and stops at the decoded file.
+        if query_vocab is not None:
+            sp_offsets, sp_idx, sp_val = _remap_sparse_file(
+                sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
+            )
         arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
         if rt is not None:
             rt["sparse_remap"] = time.perf_counter() - ts
@@ -7632,13 +7635,16 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
     before each yield.
 
     `files` overrides the corpus listing; `max_files` limits file count.
-    Supports unfiltered dense configs only. Closing the iterator stops
-    readers after their current reads finish.
+    Supports unfiltered configs only. Closing the iterator stops readers
+    after their current reads finish.
+
+    Sparse files are fetched, decoded and checked as the scan does, but not
+    projected into the query vocabulary: that step needs the queries, and
+    it is per-file compute rather than reading.
     """
     vts_needed = sorted({s.vector_type for s in cfg.searches})
-    if vts_needed != ["dense"] or any(s.filter is not None for s in cfg.searches):
-        raise ValueError("read_corpus reads dense, unfiltered configs only; this one has "
-                         f"vector types {vts_needed} and "
+    if any(s.filter is not None for s in cfg.searches):
+        raise ValueError("read_corpus reads unfiltered configs only; this one has "
                          f"{sum(s.filter is not None for s in cfg.searches)} filtered search(es)")
     io_workers = max(1, io_workers if io_workers is not None else cfg.params.io_workers)
     _configure_rust_fetch(cfg, io_workers)
@@ -7653,11 +7659,12 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
     if max_files is not None:
         mine = mine[:max_files]
     dense_col, id_col = cfg.corpus.dense_column, cfg.corpus.id_column
+    sparse_col, multivector_col = cfg.corpus.sparse_column, cfg.corpus.multivector_column
     read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups = (
-        _corpus_read_columns(vts_needed, dense_col, None, None, id_col, []))
+        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col, []))
     rd = _CorpusRead(
-        cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=None,
-        multivector_col=None, id_col=id_col, filter_cols=[], filter_users={},
+        cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=sparse_col,
+        multivector_col=multivector_col, id_col=id_col, filter_cols=[], filter_users={},
         read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
         use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
         corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
