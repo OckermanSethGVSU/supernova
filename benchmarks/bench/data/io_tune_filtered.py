@@ -7,7 +7,10 @@ and mask publication.
 
 Harness tuning:
 - One sweep per search and filter mode (bitmap, bitmap + union, or gather).
-- Varies files in flight and DuckDB threads per reader.
+- Varies files in flight and DuckDB threads per reader. A thread count is an
+  integer or relative to the harness default at that setting: `auto`,
+  `auto/N` (at least 1) or `auto*N`; reports and recommendations give the
+  resolved integer.
 - Keeps concurrent GETs and part size fixed.
 
 nova-bf tuning:
@@ -60,7 +63,11 @@ from bench.data.filters import reader as filtered
 from bench.data.filters import setup as filter_setup
 from bench.data.sources import ParquetSource, list_parquet, native_import, native_url, read_footer
 
-FILTER_THREADS_GRID = ("auto", "1", "2", "4", "8")
+FILTER_THREADS_GRID = ("auto/2", "auto", "auto*2")
+# files in flight swept by default (an unfiltered tune keeps io_tune's grid)
+PREFETCH_GRID = [4, 8, 16]
+# a relative --filter-threads token: `auto`, `auto/N` or `auto*N`, N a positive integer
+THREADS_REL = re.compile(r"auto(?:([/*])([1-9][0-9]*))?")
 # the settings of one variant, and the key of a summarised setting
 KEYS = io_tune.SETTING_KEYS + ["filter_threads"]
 # the first argument of a setting's child process (main runs one setting, see run_setting)
@@ -208,16 +215,19 @@ def ring_bytes(src, vs: VariantSetup, n_files: int) -> int:
 
 
 def threads_for(token: str, cfg: dict, n_files: int) -> int:
-    """A --filter-threads value at an io setting: an integer, or `auto` = the harness default
-    for its downloads."""
-    if token == "auto":
-        return filter_setup.reader_threads(None, cfg["prefetch"], cfg["workers"], n_files)
-    return int(token)
+    """A --filter-threads value at an io setting: an integer, or relative to `auto` = the harness
+    default for its downloads (`auto/N` = auto // N but at least 1, `auto*N` = auto x N)."""
+    m = THREADS_REL.fullmatch(token)
+    if not m:
+        return int(token)
+    auto = filter_setup.reader_threads(None, cfg["prefetch"], cfg["workers"], n_files)
+    op, n = m.group(1), int(m.group(2) or 1)
+    return max(1, auto // n) if op == "/" else auto * n
 
 
 def settings_for(io_settings, tokens, n_files):
-    """Each io setting x each DuckDB thread count, `auto` resolved and duplicates dropped
-    (`threads_auto` marks the harness default)."""
+    """Each io setting x each DuckDB thread count, `auto` tokens resolved and duplicates dropped
+    (`threads_auto` marks the harness default, and only when plain `auto` was given)."""
     out = []
     for cfg in io_settings:
         seen = {}
@@ -688,9 +698,11 @@ def novabf_report(nb, ceiling, within, mem_cap, results):
 
 
 def threads_token(tok: str) -> str:
-    """A --filter-threads value: `auto` or a positive integer (argparse type)."""
-    if tok != "auto" and not (tok.isdigit() and int(tok) >= 1):
-        raise argparse.ArgumentTypeError(f"{tok!r}: `auto` or a positive integer")
+    """A --filter-threads value: `auto`, `auto/N`, `auto*N` or a positive integer, N a positive
+    integer (argparse type)."""
+    if not THREADS_REL.fullmatch(tok) and not (tok.isdigit() and int(tok) >= 1):
+        raise argparse.ArgumentTypeError(
+            f"{tok!r}: `auto`, `auto/N`, `auto*N` (N a positive integer) or a positive integer")
     return tok
 
 
@@ -702,6 +714,10 @@ def build_parser():
             act.choices, act.default = ["sweep", "none"], "sweep"
             act.help = ("sweep = nova-bf's own read over the io settings, per search with a "
                         "--novabf-search-config, with its own recommendation; none = skip it")
+        if act.dest == "prefetch":
+            act.default = list(PREFETCH_GRID)
+            act.help = ((act.help or "") + " (filtered default: "
+                        + " ".join(map(str, PREFETCH_GRID)) + ")")
         if act.dest == "mem_margin":
             act.help = ("the fraction of RAM a setting's memory cap keeps free (cap = "
                         "MemAvailable at the start less this, at least 4 GiB); also: never "
@@ -718,8 +734,10 @@ def build_parser():
                     help="a reader filter-work variant to tune (repeatable)")
     fl.add_argument("--filter-threads", nargs="+", default=list(FILTER_THREADS_GRID),
                     type=threads_token,
-                    help="DuckDB threads per reader to sweep; `auto` = the harness default "
-                         "(usable CPUs // concurrent downloads)")
+                    help="DuckDB threads per reader to sweep: integers, or relative to `auto` = "
+                         "the harness default at each setting (usable CPUs // concurrent "
+                         "downloads): `auto`, `auto/N` (at least 1), `auto*N` (default: "
+                         + " ".join(FILTER_THREADS_GRID) + ")")
     fl.add_argument("--novabf-search-config", action="append", default=[],
                     metavar="SEARCH=PATH",
                     help="the nova-bf config its leg runs for SEARCH (repeatable): nova-bf's "

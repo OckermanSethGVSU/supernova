@@ -115,6 +115,65 @@ def test_auto_threads_are_the_harness_default_and_duplicates_are_dropped(monkeyp
         (8, 2, True), (8, 1, False), (8, 4, False)]   # 4 files: 4 downloads, 8 // 4 = 2
 
 
+def test_relative_thread_tokens_parse_and_bad_ones_are_refused(data, tmp_path):
+    """auto, auto/N, auto*N (N a positive integer) and positive integers; anything else is a
+    usage error"""
+    for ok in ("auto", "auto/2", "auto*2", "auto/16", "auto*3", "1", "12"):
+        assert F.threads_token(ok) == ok
+    for bad in ("auto/0", "auto*0", "auto*x", "auto/", "auto*", "2/auto", "auto/2/2", "auto+1",
+                "auto*-1", "auto/02", "0", "-1", "x", "", " auto"):
+        with pytest.raises(F.argparse.ArgumentTypeError):
+            F.threads_token(bad)
+    a = F.parse(_args(data, tmp_path, "--variant", "pq:bitmap"))
+    assert a.filter_threads == ["auto/2", "auto", "auto*2"] and a.prefetch == [4, 8, 16]
+    with pytest.raises(SystemExit):
+        F.parse(_args(data, tmp_path, "--variant", "pq:bitmap", "--filter-threads", "auto/0"))
+
+
+def test_relative_thread_tokens_resolve_per_setting(monkeypatch):
+    """auto/N = max(1, auto // N), auto*N = auto x N, each from that setting's auto; a count two
+    tokens share runs once, and only plain `auto` marks the harness default"""
+    monkeypatch.setattr(filter_setup, "usable_cpu_count", lambda: 8)
+    io = [{"prefetch": p, "workers": p, "conc": 16, "part_mib": 1} for p in (1, 2, 4, 8, 16)]
+    got = F.settings_for(io, ["auto/2", "auto", "auto*2"], n_files=16)
+    assert [(s["prefetch"], s["filter_threads"], s["threads_auto"]) for s in got] == [
+        (1, 4, False), (1, 8, True), (1, 16, False),      # auto = 8 // 1
+        (2, 2, False), (2, 4, True), (2, 8, False),
+        (4, 1, False), (4, 2, True), (4, 4, False),
+        (8, 1, True), (8, 2, False),                      # auto = 1: auto/2 = 1 = auto
+        (16, 1, True), (16, 2, False)]                    # auto = max(1, 8 // 16)
+    assert all(type(s["filter_threads"]) is int for s in got)
+    # without plain `auto`, nothing is marked, even where a relative token equals it
+    got = F.settings_for(io[3:4], ["auto/2", "auto*1", "3"], n_files=16)
+    assert [(s["filter_threads"], s["threads_auto"]) for s in got] == [(1, False), (3, False)]
+    got = F.settings_for(io[:1], ["auto/4", "2", "auto*1", "auto"], n_files=16)
+    assert [(s["filter_threads"], s["threads_auto"]) for s in got] == [(2, False), (8, True)]
+
+
+def test_relative_thread_tokens_record_and_recommend_the_resolved_count(data, tmp_path,
+                                                                        monkeypatch):
+    """the sweep, the summary, the recommendation and its knob lines carry the integer a token
+    resolved to, never the token"""
+    monkeypatch.setattr(filter_setup, "usable_cpu_count", lambda: 4)
+    out = tmp_path / "out"
+    assert F.main(_args(data, out, "--prefetch", "1", "--filter-threads", "auto/2", "auto*2",
+                        "--variant", "pq:bitmap", "--novabf-points", "none", "--seed", "1")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert not [r for r in rows if r.get("error")]
+    assert sorted(int(r["filter_threads"]) for r in rows) == [2, 8]    # auto = 4 // 1
+    s = json.load(open(out / "summary.json"))
+    (v,) = s["variants"]
+    assert sorted(t["filter_threads"] for t in v["sweep"]) == [2, 8]
+    assert not any(t["threads_auto"] for t in v["sweep"])
+    rec = v["recommended"]["filter_threads"]
+    assert type(rec) is int and rec in (2, 8)
+    assert sorted(x[-1] for x in s["sweep_order"]) == [2, 8]
+    assert s["filter_threads_grid"] == ["auto/2", "auto*2"]
+    txt = open(out / "summary.txt").read()
+    assert f"--filter-threads {rec}" in txt and f"filter_threads: {rec} (not the" in txt
+    assert "threads auto" not in txt and "tauto" not in txt
+
+
 def test_the_tune_builds_the_filter_job_the_harness_builds(data):
     """same filter, same selected query rows (selection, then --nq), same filter values, same
     DuckDB threads and engine options: bench/data/filters/setup.py is the one builder"""

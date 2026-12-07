@@ -9,13 +9,14 @@ Dense, sparse, and multivector experiments:
 - Sweep the harness's download, decode, and shared-memory buffering pipeline.
 - Measure nova-bf's reader separately to avoid resource contention.
 
-The default sweep varies files in flight (4/8/16/32, or 2/4 for multivector)
+The default sweep varies files in flight (4/8/16/32, 2/4 for multivector)
 and concurrent GETs (512/1024), using 16 MiB parts. Existing experiment
 settings are also tested. Arguments after `--` override the sweep grid.
 
 Filtered experiments:
-- Sweep files in flight and DuckDB threads for each filter-work variant
-  (bitmap, bitmap + union compaction, or gather).
+- Sweep files in flight (4/8/16) and DuckDB threads per reader (auto/2, auto,
+  auto*2, auto = the harness default at each setting) for each filter-work
+  variant (bitmap, bitmap + union compaction, or gather).
 - Measure the full filtered reader pipeline, including filter evaluation,
   compaction, and mask publication.
 - Tune nova-bf's reader separately for each search, without filter evaluation.
@@ -46,6 +47,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -61,7 +63,9 @@ IOTUNE_PREFETCH = (4, 8, 16, 32)
 # 128 GB, and 8 is marginal (two ring slots plus a reader's transient memory per file), so the
 # grid stops at 4 (the experiment's own point, and any `-- --prefetch` given, still run). io_tune
 # also refuses, as an error row, a setting whose ring plus reader memory exceeds what is free.
-IOTUNE_PREFETCH_BY_MODALITY = {"multivector": (2, 4)}
+# Filtered: each file in flight also runs a DuckDB filter in its reader, and the threads grid
+# multiplies the settings, so the grid stops at 16.
+IOTUNE_PREFETCH_BY_MODALITY = {"multivector": (2, 4), "filtered": (4, 8, 16)}
 IOTUNE_CONC = (512, 1024)
 IOTUNE_PART_MIB = (16,)
 TUNE_PASSES_DEFAULT = 3       # timed passes per setting, floor included; the median counts
@@ -70,10 +74,10 @@ WITHIN_DEFAULT = 0.03         # "within a few percent" of the ceiling (or of the
 # the modalities the I/O tune refuses, why, and the io sweep to run instead (none today)
 IO_TUNE_REFUSED: dict[str, str] = {}
 IO_TUNE_WHY: dict[str, str] = {}
-# filtered: DuckDB threads per reader swept at each files in flight (`auto` = the harness
-# default, the usable CPUs split across the concurrent downloads), and the GETs / part size
-# used.
-FILTER_THREADS_GRID = ("auto", 1, 2, 4, 8)
+# filtered: DuckDB threads per reader swept at each files in flight, relative to `auto` = the
+# harness default (the usable CPUs split across the concurrent downloads), resolved per setting
+# by io_tune_filtered; and the GETs / part size used.
+FILTER_THREADS_GRID = ("auto/2", "auto", "auto*2")
 FILTERED_CONC = max(IOTUNE_CONC)
 FILTERED_PART_MIB = IOTUNE_PART_MIB[0]
 
@@ -359,7 +363,7 @@ def cmd_io(a, exp) -> int:
     if os.path.exists("/usr/bin/time"):
         cmd = ["/usr/bin/time", "-v", *cmd]   # peak memory and wall time in the log
     if a.dry_run:
-        print("bench tune --dry-run: would run (cwd " + CB + "):\n  " + " ".join(cmd))
+        print("bench tune --dry-run: would run (cwd " + CB + "):\n  " + shlex.join(cmd))
         if is_filtered:
             print("  " + filtered_size_line(argv))
         return 0
@@ -670,7 +674,7 @@ def filtered_args_problem(exp: dict, extra: list[str]) -> str | None:
 
 def filtered_size_line(argv: list[str]) -> str:
     """The size of a filtered tune's grid from its argv (bench tune --dry-run): the settings
-    per variant (an upper bound: `auto` threads can equal a given count and run once) and the
+    per variant (an upper bound: thread tokens that resolve to the same count run once) and the
     nova-bf settings per search."""
     from bench.data import io_tune_filtered as F
     t = F.parse(argv)

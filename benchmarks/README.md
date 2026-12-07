@@ -16,12 +16,14 @@ bench sweep experiments/sweeps/<name>.yaml --pick
 bench tune experiments/<name>.yaml
 
 # Tune files in flight and DuckDB threads for each filtered search variant.
+# Default grid: files in flight 4/8/16 x DuckDB threads auto/2, auto, auto*2, where auto
+# is the harness default at each setting; integers also work. Quote `auto*N` in a shell.
 # Measures reading, filter evaluation, compaction, and mask generation.
 # nova-bf tunes read concurrency separately without filter evaluation.
 # Reports per-stage timings, memory failures, and recommended per_search settings.
 bench tune experiments/filtered/text.yaml
 bench tune experiments/filtered/structured.yaml -- --variant structured_fixed:gather \
-    --filter-threads auto 2 4
+    --filter-threads auto 'auto*2' 2
     
 # Run an experiment on SkyPilot
 bench launch experiments/<name>.yaml

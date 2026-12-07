@@ -4,6 +4,7 @@ import glob
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,7 @@ def _dry(path, *extra):
     p = bench("tune", path, "--dry-run", *extra)
     assert p.returncode == 0, p.stderr
     # the command line (a filtered dry run adds its size line after it)
-    line = next(x for x in p.stdout.splitlines() if " -m bench.data.io_tune" in x).split()
+    line = shlex.split(next(x for x in p.stdout.splitlines() if " -m bench.data.io_tune" in x))
     i = next(i for i, x in enumerate(line) if x in ("bench.data.io_tune",
                                                     "bench.data.io_tune_filtered"))
     return line[i + 1:]
@@ -186,10 +187,10 @@ def test_filtered_is_tuned_per_reader_filter_work_variant(tmp_path):
                                     "faiss_gather@structured_fixed"]}
     variants = [tail[i + 1] for i, x in enumerate(tail) if x == "--variant"]
     assert variants == list(T.filter_variants(exp))
-    assert _tail(tail, "--prefetch") == ["4", "8", "16", "32"] and "--point" not in tail
+    assert _tail(tail, "--prefetch") == ["4", "8", "16"] and "--point" not in tail
     assert _tail(tail, "--conc") == [str(T.FILTERED_CONC)]
     assert _tail(tail, "--part-mib") == [str(T.FILTERED_PART_MIB)]
-    assert _tail(tail, "--filter-threads") == [str(x) for x in T.FILTER_THREADS_GRID]
+    assert _tail(tail, "--filter-threads") == ["auto/2", "auto", "auto*2"]
     assert _tail(tail, "--filter-config")[0].endswith(os.path.join("configs", "filter.yaml"))
     assert _tail(tail, "--query-file") == [L._x(exp["queries"]["path"])]
     cfgs = [tail[i + 1] for i, x in enumerate(tail) if x == "--novabf-search-config"]
@@ -208,6 +209,10 @@ def test_filtered_is_tuned_per_reader_filter_work_variant(tmp_path):
     rel = os.path.relpath(path, CB)
     exp_d = E.load(path)
     assert T.launch_args_refusal(rel, ["--", "--filter-threads", "auto", "2"], exp_d) is None
+    assert T.launch_args_refusal(rel, ["--", "--filter-threads", "auto/4", "auto*3"],
+                                 exp_d) is None
+    for bad in ("auto/0", "auto*x", "2/auto"):
+        assert "not valid" in T.launch_args_refusal(rel, ["--", "--filter-threads", bad], exp_d)
     assert "not valid flags" in T.launch_args_refusal(rel, ["--", "--filter-threads", "2"])
     for bad, want in ((["--variant", "nope:bitmap"],
                        "no harness system of this experiment runs filter search 'nope'"),
@@ -240,7 +245,7 @@ def test_filtered_is_tuned_per_reader_filter_work_variant(tmp_path):
     p = bench("tune", path, "--dry-run", *dummy, "--results", str(tmp_path), "--", "--nq", "5")
     assert p.returncode == 2 and "takes --nq from queries.nq" in p.stderr
     # the dry run sizes the grid up front
-    assert "size: 4 variant(s) x up to 20 settings = up to 80 harness settings, + up to 8 " \
+    assert "size: 4 variant(s) x up to 9 settings = up to 36 harness settings, + up to 6 " \
         "nova-bf settings" in bench("tune", path, "--dry-run", *dummy, "--results",
                                     str(tmp_path)).stdout
 
