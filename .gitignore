@@ -54,3 +54,6 @@ claude_only/
 # local-only: the archived old benchmark tree and the AWS cost ledger
 /archive/
 /benchmarks/COST_LEDGER.md
+
+# local helper scripts (not tracked)
+scripts/

@@ -124,7 +124,7 @@ test-bf-fast:
 # See python/nova-bf/tests/parity/README.md
 parity:
 	uv run --directory python/nova-bf --extra dev --with qdrant-client \
-		bash ../../scripts/parity.sh
+		bash tests/parity/run.sh
 
 clean:
 	cargo clean

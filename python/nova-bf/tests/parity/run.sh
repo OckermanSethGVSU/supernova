@@ -6,15 +6,15 @@
 # On a GPU box this is the same command — the suite picks the GPU up on its
 # own; see python/nova-bf/tests/parity/README.md.
 #
-#   scripts/parity.sh                  # everything
-#   scripts/parity.sh -k sparse        # extra args go straight to pytest
+#   tests/parity/run.sh                # everything (from python/nova-bf; or `make parity`)
+#   tests/parity/run.sh -k sparse      # extra args go straight to pytest
 #
 # Env:
 #   QDRANT_URL              use an existing server instead of starting one
 #   NOVA_BF_PARITY_DEVICES  cpu / cuda / cpu,cuda  (default: what's available)
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."   # python/nova-bf
 PORT="${PARITY_QDRANT_PORT:-6333}"
 CONTAINER="nova-bf-parity-qdrant"
 started=""
@@ -44,7 +44,6 @@ if [[ -n "$started" ]]; then
 fi
 
 echo "QDRANT_URL=$QDRANT_URL  devices=${NOVA_BF_PARITY_DEVICES:-auto}"
-cd python/nova-bf
 status=0
 python -m pytest tests/parity -q "$@" || status=$?
 exit "$status"
