@@ -21,12 +21,11 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::schema::types::Type as SchemaType;
 
 use crate::dense::{
-    self, level_width, page_cap, parse_page_header, unpack, Codec, DResult, DenseError, Hybrid, Run,
+    self, level_width, page_cap, parse_page_header, unpack, Codec, DResult, DenseError, Hybrid, Run, run_units,
     ENC_PLAIN, ENC_PLAIN_DICTIONARY, ENC_RLE, ENC_RLE_DICTIONARY, PAGE_DATA, PAGE_DATA_V2, PAGE_DICT,
     PAGE_INDEX,
 };
-use crate::core::{Dest, FetchError, Fetcher, ReadOpts, Span};
-use tokio::task::JoinSet;
+use crate::core::{Dest, FetchError, Fetcher};
 
 fn unsupported<T>(msg: impl Into<String>) -> DResult<T> {
     Err(DenseError::Unsupported(msg.into()))
@@ -1064,19 +1063,12 @@ pub struct CsrDest {
     pub values: Dest,
 }
 
-/// Fetch every column chunk of `plan` (ETag-pinned) and decode it into
-/// `dest`. Each chunk is a unit of work: it downloads into a staging buffer
-/// and decodes into its own slot of the output on tokio's blocking pool as
-/// soon as its bytes land, while later chunks are still downloading. Up to
-/// `in_flight` chunks are fetched or decoded at once, in file order (a row
-/// group's indices chunk, then its values chunk). Once every chunk is
-/// decoded, the row offsets are written and the nonzeros packed (`finish`),
-/// so the result is the same as `decode_sparse` on the whole file.
+/// Fetch ETag-pinned column chunks and decode directly into `dest`,
+/// overlapping downloads and decoding with up to `in_flight` concurrent
+/// downloads. Finalize row offsets and compact nonzeros after decoding.
 ///
-/// Every task is joined before this returns -- on error too: tasks are never
-/// aborted (an aborted task could leave a blocking decode still writing into
-/// `dest`); a shared flag stops new work instead. On error the outputs are
-/// unspecified.
+/// On error, stop scheduling new work and wait for all active tasks to
+/// finish before returning. Output contents are unspecified on failure.
 pub async fn read_sparse(
     f: Arc<Fetcher>,
     plan: Arc<SparsePlan>,
@@ -1086,81 +1078,43 @@ pub async fn read_sparse(
 ) -> DResult<SparseResult> {
     check_outputs(&plan, dest.indptr_len as u64, dest.indices.len, dest.values.len)?;
     let n_units = 2 * plan.row_groups.len();
-    let in_flight = in_flight.max(1);
+    let units: Vec<(u64, u64)> = (0..n_units)
+        .map(|u| {
+            let c = unit_chunk(&plan, u);
+            (c.offset, c.len)
+        })
+        .collect();
 
     let mut results: Vec<Option<LeafResult>> = (0..n_units).map(|_| None).collect();
     // (unit, error) of every real error; the lowest unit's is reported, so
     // the error does not depend on which chunk happened to finish first.
     let mut errors: Vec<(usize, DenseError)> = Vec::new();
-    let mut set: JoinSet<(usize, DResult<Option<LeafResult>>)> = JoinSet::new();
-    let mut next = 0usize;
-    loop {
-        while errors.is_empty() && !stop.load(Ordering::Relaxed) && set.len() < in_flight && next < n_units {
-            let u = next;
-            next += 1;
-            let (f, plan, stop) = (f.clone(), plan.clone(), stop.clone());
-            set.spawn(async move {
-                if stop.load(Ordering::Relaxed) {
-                    return (u, Ok(None));
-                }
-                let c = unit_chunk(&plan, u);
-                let clen = c.len as usize;
-                // A reused staging buffer: only [0, clen) is decoded, after a
-                // successful fetch has overwritten it.
-                let mut buf = f.staging.take(clen);
-                let staged = Dest { addr: buf.as_mut_ptr() as usize, len: buf.len() as u64 };
-                let opts = ReadOpts { stop: stop.clone(), if_match: plan.etag.clone() };
-                let fetched =
-                    f.read_spans_opts(&plan.url, &[Span { src: c.offset, len: c.len, dst: 0 }], staged, opts).await;
-                if let Err(e) = fetched {
-                    f.staging.give(buf);
-                    return (u, Err(e.into()));
-                }
-                if stop.load(Ordering::Relaxed) {
-                    f.staging.give(buf);
-                    return (u, Ok(None));
-                }
-                let (off, len) = unit_slot(&plan, u);
-                let base = if u % 2 == 0 { dest.indices.addr } else { dest.values.addr };
-                let (plan2, f2) = (plan.clone(), f.clone());
-                // Awaited to completion (never aborted), so the blocking
-                // closure is finished before this task -- and read_sparse -- end.
-                let r = tokio::task::spawn_blocking(move || {
-                    // SAFETY: unit slots are disjoint and lie inside the
-                    // output buffers (check_outputs: both hold capacity()
-                    // entries, and the slots partition [0, capacity())), and
-                    // only this unit writes this slot.
-                    let out = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u8, len) };
-                    let r = decode_unit(&plan2, u, &buf[..clen], out);
-                    // Back to the pool only once decoding is done with it.
-                    f2.staging.give(buf);
-                    r
-                })
-                .await
-                .map_err(|e| DenseError::Corrupt(format!("decode task failed: {e}")))
-                .and_then(|r| r);
-                (u, r.map(Some))
-            });
-        }
-        match set.join_next().await {
-            None => break,
-            Some(Ok((u, Ok(Some(r))))) => results[u] = Some(r),
-            Some(Ok((_, Ok(None)))) => {}
-            Some(Ok((u, Err(e)))) => {
-                // One flag for the whole read: an error in any chunk (or the
-                // caller) stops new chunks AND the parts already downloading.
-                stop.store(true, Ordering::Relaxed);
-                // A Cancelled part only echoes another error or the caller's stop.
-                if !matches!(e, DenseError::Fetch(FetchError::Cancelled)) {
-                    errors.push((u, e));
-                }
-            }
-            Some(Err(e)) => {
-                stop.store(true, Ordering::Relaxed);
-                errors.push((usize::MAX, DenseError::Corrupt(format!("chunk task failed: {e}"))));
+    let p = plan.clone();
+    let decode = move |u: usize, buf: &[u8], _scratch: &mut Vec<u8>| {
+        let (off, len) = unit_slot(&p, u);
+        let base = if u % 2 == 0 { dest.indices.addr } else { dest.values.addr };
+        // SAFETY: unit slots are disjoint and lie inside the output buffers
+        // (check_outputs: both hold capacity() entries, and the slots
+        // partition [0, capacity())), only this unit writes this slot, and
+        // every decode is joined before read_sparse returns.
+        let out = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u8, len) };
+        decode_unit(&p, u, buf, out)
+    };
+    run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, decode, |u, r| match r {
+        Ok(Some(r)) => results[u] = Some(r),
+        Ok(None) => {}
+        Err(e) => {
+            // One flag for the whole read: an error in any chunk (or the
+            // caller) stops new chunks AND the parts already downloading.
+            stop.store(true, Ordering::Relaxed);
+            // A Cancelled part only echoes another error or the caller's stop.
+            if !matches!(e, DenseError::Fetch(FetchError::Cancelled)) {
+                errors.push((u, e));
             }
         }
-    }
+    })
+    .await;
+
     if let Some(i) = (0..errors.len()).min_by_key(|&i| errors[i].0) {
         return Err(errors.swap_remove(i).1);
     }

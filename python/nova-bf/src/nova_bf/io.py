@@ -109,7 +109,8 @@ def _copy_range(dst: np.ndarray, buf) -> None:
 # Settings come from run params and NOVA_BF_RUST_FETCH_* overrides.
 # None selects automatic staging capacity or thread count.
 _NATIVE_DEFAULTS = {"dense": True, "sparse": True, "columns": True, "concurrency": 128,
-                    "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None}
+                    "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None,
+                    "decode_threads": None, "backlog_mib": 1024}
 _NATIVE_CFG = dict(_NATIVE_DEFAULTS)
 
 # Reader concurrency used to size the staging pool automatically.
@@ -118,18 +119,37 @@ _NATIVE_READERS: dict = {"io_workers": None}
 # Cap automatic Tokio workers to limit contention with compute threads.
 _NATIVE_THREADS_MAX = 16
 
+# rust_fetch.Client's limit on decode_threads (params.rust_fetch_decode_threads
+# has the same bound).
+_DECODE_THREADS_MAX = 1024
+
 def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
                          concurrency: int | None = None, part_mib: int | None = None,
                          chunks: int | None = None, staging_mib: int | None = None,
                          threads: int | None = None, io_workers: int | None = None,
-                         sparse: bool | None = None) -> None:
+                         sparse: bool | None = None, decode_threads: int | None = None,
+                         backlog_mib: int | None = None) -> None:
     """Set the run's rust_fetch settings (None = built-in default; for
-    `staging_mib` and `threads` that is auto). `io_workers` is the scan's
-    reader count, which sizes the auto staging cap.
+    `staging_mib`, `threads` and `decode_threads` that is auto). `io_workers`
+    is the scan's reader count, which sizes the auto staging cap.
     NOVA_BF_RUST_FETCH_* environment variables still take precedence."""
+    # Refuse a bad decode override now, as a bad config value is, rather than
+    # at the first read -- and before anything is applied, so a refused call
+    # leaves the previous settings in place.
+    for key, hi in (("decode_threads", _DECODE_THREADS_MAX), ("backlog_mib", None)):
+        env = _NATIVE_ENV[key]
+        raw = os.environ.get(env, "").strip()
+        if raw:
+            try:
+                ok = int(raw) >= 1 and (hi is None or int(raw) <= hi)
+            except ValueError:
+                ok = False
+            if not ok:
+                want = f"an integer in [1, {hi}]" if hi else "a positive integer"
+                raise ValueError(f"{env}={raw!r}: expected {want}")
     given = {"dense": dense, "sparse": sparse, "columns": columns, "concurrency": concurrency,
              "part_mib": part_mib, "chunks": chunks, "staging_mib": staging_mib,
-             "threads": threads}
+             "threads": threads, "decode_threads": decode_threads, "backlog_mib": backlog_mib}
     for k, v in given.items():
         _NATIVE_CFG[k] = _NATIVE_DEFAULTS[k] if v is None else v
     _NATIVE_READERS["io_workers"] = io_workers
@@ -139,7 +159,9 @@ _NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "sparse": "NOVA_BF_RUST_FETC
                "columns": "NOVA_BF_RUST_FETCH_COLUMNS",
                "concurrency": "NOVA_BF_RUST_FETCH_CONC", "part_mib": "NOVA_BF_RUST_FETCH_PART_MIB",
                "chunks": "NOVA_BF_RUST_FETCH_CHUNKS", "staging_mib": "NOVA_BF_RUST_FETCH_STAGING_MIB",
-               "threads": "NOVA_BF_RUST_FETCH_THREADS"}
+               "threads": "NOVA_BF_RUST_FETCH_THREADS",
+               "decode_threads": "NOVA_BF_RUST_FETCH_DECODE_THREADS",
+               "backlog_mib": "NOVA_BF_RUST_FETCH_BACKLOG_MIB"}
 
 
 def _usable_cpus() -> int:
@@ -154,6 +176,24 @@ def _native_threads() -> int:
     params.rust_fetch_threads, else min(usable CPUs, _NATIVE_THREADS_MAX)."""
     auto = min(_usable_cpus(), _NATIVE_THREADS_MAX)
     return _env_int(_NATIVE_ENV["threads"], _NATIVE_CFG["threads"] or auto)
+
+
+def _native_decode_threads() -> int:
+    """Column-chunk decodes the Client runs at once (all readers together):
+    NOVA_BF_RUST_FETCH_DECODE_THREADS, else params.rust_fetch_decode_threads,
+    else the usable CPUs minus the tokio workers, but at least half of them
+    (the workers mostly wait on sockets)."""
+    cpus = _usable_cpus()
+    auto = min(max(1, cpus - _native_threads(), cpus // 2), _DECODE_THREADS_MAX)
+    return _env_int(_NATIVE_ENV["decode_threads"], _NATIVE_CFG["decode_threads"] or auto,
+                    hi=_DECODE_THREADS_MAX)
+
+
+def _backlog_mib() -> int:
+    """MiB of column chunks downloaded but not yet decoded the Client holds
+    before further downloads wait: NOVA_BF_RUST_FETCH_BACKLOG_MIB, else
+    params.rust_fetch_backlog_mib."""
+    return _env_int(_NATIVE_ENV["backlog_mib"], _NATIVE_CFG["backlog_mib"])
 
 
 def _staging_mib() -> int | None:
@@ -175,12 +215,24 @@ def _staging_mib() -> int | None:
 def _staging_cap_bytes(max_chunk_bytes: int, n_chunks: int, in_flight: int) -> int | None:
     """Size the staging pool to peak concurrent chunk memory across readers.
 
+    A column chunk holds its staging buffer while it downloads (up to
+    `in_flight` per read; a landed one keeps its slot until it has backlog
+    room), while it waits for a decode thread (the backlog, shared by all
+    readers: at most its bytes, or one chunk larger than it) and while it
+    decodes (decode_threads chunks, shared). Never more than every reader's
+    whole file.
+
     Returns None if the cap is explicit or reader concurrency is unknown.
     The cap affects buffer reuse, not read or decode results.
     """
-    if _staging_mib() is not None or not _NATIVE_READERS["io_workers"]:
+    readers = _NATIVE_READERS["io_workers"]
+    if _staging_mib() is not None or not readers:
         return None
-    return _NATIVE_READERS["io_workers"] * min(in_flight, n_chunks) * max_chunk_bytes
+    every_chunk = readers * n_chunks * max_chunk_bytes
+    downloading = readers * min(in_flight, n_chunks) * max_chunk_bytes
+    waiting = max(_backlog_mib() << 20, max_chunk_bytes)
+    decoding = min(_native_decode_threads(), readers * n_chunks) * max_chunk_bytes
+    return min(every_chunk, downloading + waiting + decoding)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -201,11 +253,29 @@ def rust_fetch_settings() -> dict:
         env = _NATIVE_ENV[k]
         if k == "threads":
             out[k] = _native_threads()
+        elif k == "decode_threads":
+            out[k] = _native_decode_threads()
         elif k == "staging_mib":
             mib = _staging_mib()
             out[k] = "auto" if mib is None else mib
         else:
             out[k] = _env_bool(env, v) if isinstance(v, bool) else _env_int(env, v)
+    return out
+
+
+def rust_fetch_decode_stats() -> dict:
+    """This process's rust_fetch decode counters (`Client.decode_stats`), summed
+    over its clients (peaks: the largest), cumulative since each was made.
+    Empty when no client exists or the build has no counters."""
+    with _NATIVE_LOCK:
+        clients = list(_NATIVE["clients"].values()) if _NATIVE["pid"] == os.getpid() else []
+    out: dict = {}
+    for c in clients:
+        get = getattr(c, "decode_stats", None)
+        if get is None:
+            continue
+        for k, v in get().items():
+            out[k] = max(out.get(k, 0), v) if k.startswith("peak_") else out.get(k, 0) + v
     return out
 
 
@@ -428,16 +498,17 @@ def rust_fetch_sparse_enabled() -> bool:
     return _env_bool("NOVA_BF_RUST_FETCH_SPARSE", _NATIVE_CFG["sparse"])
 
 
-def _env_int(name: str, default: int, lo: int = 1) -> int:
+def _env_int(name: str, default: int, lo: int = 1, hi: int | None = None) -> int:
     raw = os.environ.get(name, "").strip()
     try:
         v = int(raw) if raw else default
-        if v < lo:
+        if v < lo or (hi is not None and v > hi):
             raise ValueError(v)
         return v
     except ValueError:
-        _warn_once(f"env:{name}:{raw}", "%s=%r is not %s; using %s", name, raw,
-                   "a positive integer" if lo == 1 else f"an integer >= {lo}", default)
+        what = (f"an integer in [{lo}, {hi}]" if hi is not None
+                else "a positive integer" if lo == 1 else f"an integer >= {lo}")
+        _warn_once(f"env:{name}:{raw}", "%s=%r is not %s; using %s", name, raw, what, default)
         return default
 
 
@@ -498,6 +569,8 @@ def _native_client(region: str | None, s3=None):
     conc = _env_int("NOVA_BF_RUST_FETCH_CONC", _NATIVE_CFG["concurrency"])
     part = _env_int("NOVA_BF_RUST_FETCH_PART_MIB", _NATIVE_CFG["part_mib"]) << 20
     threads = _native_threads()
+    decode = {"decode_threads": _native_decode_threads(),
+              "decode_backlog_bytes": _backlog_mib() << 20}
     # Auto starts with an empty pool and grows based on chunk sizes.
     # Outside configured runs, use rust_fetch's default cap.
     # Keep client modes separate in the cache to preserve explicit caps.
@@ -513,7 +586,7 @@ def _native_client(region: str | None, s3=None):
     # And by auth: an anonymous corpus client must never serve a signed
     # output read, nor one set of keys another's.
     auth = _auth_kwargs(s3)
-    key = (region, conc, part, threads, mode, tuple(sorted(auth.items())))
+    key = (region, conc, part, threads, tuple(decode.values()), mode, tuple(sorted(auth.items())))
     unsupported = None
     with _NATIVE_LOCK:
         if _NATIVE["pid"] != os.getpid():
@@ -526,8 +599,17 @@ def _native_client(region: str | None, s3=None):
         if client is None:
             try:
                 client = rust_fetch.Client(region=region, concurrency=conc,
-                                           part_size=part, threads=threads, **staging, **auth)
+                                           part_size=part, threads=threads, **decode, **staging,
+                                           **auth)
             except TypeError as e:
+                # The decode kwargs come before the auth ones, so a build
+                # without them names one of them here whatever else it lacks.
+                if any(k in str(e) for k in decode):
+                    raise RuntimeError(
+                        "the installed rust_fetch predates the decode_threads / "
+                        "decode_backlog_bytes settings; rebuild python/nova-bf/rust_io "
+                        "(`make bf`), or set params.rust_fetch_dense, rust_fetch_sparse "
+                        f"and rust_fetch_columns to false ({e})") from e
                 if not auth:
                     raise
                 # An older rust_fetch build without per-location auth: it would

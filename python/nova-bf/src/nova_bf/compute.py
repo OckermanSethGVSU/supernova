@@ -64,7 +64,8 @@ from nova_bf.dates import convert_table_date_columns, normalize_date_fields
 from nova_bf.ids import make_point_id
 from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
-    rust_fetch_columns_enabled, rust_fetch_settings, rust_fetch_sparse_enabled,
+    rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_settings,
+    rust_fetch_sparse_enabled,
     sparse_to_coo_parts, check_finite,
 )
 from nova_bf.results import (
@@ -7654,6 +7655,8 @@ def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
         concurrency=cfg.params.rust_fetch_concurrency,
         part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
         staging_mib=cfg.params.rust_fetch_staging_mib, threads=cfg.params.rust_fetch_threads,
+        decode_threads=cfg.params.rust_fetch_decode_threads,
+        backlog_mib=cfg.params.rust_fetch_backlog_mib,
         # the scan's reader count, resolved as the scan resolves it
         io_workers=max(1, io_workers if io_workers is not None else cfg.params.io_workers))
 
@@ -10391,9 +10394,11 @@ def run_compute(
         # RESOLVED pass-one pipelining (NOVA_BF_PIPELINE_PASS_ONE over the
         # config); `kernels.twopass.pipeline_*` says what it actually did.
         "pipeline_pass_one": twopass.pipeline_pass_one(),
-        # RESOLVED native I/O settings (NOVA_BF_RUST_FETCH_* over the config).
+        # RESOLVED native I/O settings (NOVA_BF_RUST_FETCH_* over the config),
+        # and `decode_stats`: the process's rust_fetch decode counters at the
+        # end of the run (cumulative per client; see rust_fetch_decode_stats).
         # Per-file fallbacks to pyarrow are logged, not counted here.
-        "rust_fetch": rust_fetch_settings(),
+        "rust_fetch": {**rust_fetch_settings(), "decode_stats": rust_fetch_decode_stats()},
         # Per-query text combine: lazy `TextPart` combined on the device
         # (permitted unless NOVA_BF_NO_GPU_COMBO) and what actually ran.
         "text_filter_combine": {**filters_mod.combo_usage(), "permitted": use_combo},

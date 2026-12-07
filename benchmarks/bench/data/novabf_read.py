@@ -127,11 +127,21 @@ def main(argv=None):
     one_pass(cfg, files[:a.warmup_files])
     settings()
 
+    def decode_stats():
+        get = getattr(nio, "rust_fetch_decode_stats", None)
+        return get() if get is not None else {}
+
     def timed(i):
         fb["fallbacks"] = 0
+        before = decode_stats()
         rows, n, first, wall, cpu = one_pass(cfg, files)
+        # rust_fetch's decode counters over this pass; its peaks are since the client was
+        # made (the warm-up and earlier passes included)
+        after = decode_stats()
+        stats = {k: v if k.startswith("peak_") else v - before.get(k, 0) for k, v in after.items()}
         emit({"kind": "pass", "pass": i, "rows": rows, "files": n, "first_block_s": first,
-              "wall_s": wall, "cpu_s": cpu, "fallbacks": fb["fallbacks"]})
+              "wall_s": wall, "cpu_s": cpu, "fallbacks": fb["fallbacks"],
+              "decode_stats": stats})
     if a.stepped:
         i = 0
         for line in sys.stdin:

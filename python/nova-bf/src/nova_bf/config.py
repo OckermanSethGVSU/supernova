@@ -352,6 +352,18 @@ class ParamsConfig(BaseModel):
     # Tokio worker threads shared by all readers. Auto = min(usable CPUs, 16).
     # Override: NOVA_BF_RUST_FETCH_THREADS.
     rust_fetch_threads: int | None = Field(default=None, ge=1, le=1024, strict=True)
+
+    # Column chunks decoded at once, shared by all readers. A chunk decodes as
+    # soon as its download lands, while later chunks keep downloading. Auto =
+    # usable CPUs minus rust_fetch_threads, but at least half the CPUs.
+    # Override: NOVA_BF_RUST_FETCH_DECODE_THREADS.
+    rust_fetch_decode_threads: int | None = Field(default=None, ge=1, le=1024, strict=True)
+
+    # MiB of downloaded column chunks waiting for a decode thread; while it is
+    # full, further downloads wait, so memory stays bounded when decoding falls
+    # behind (chunks being decoded are bounded by the decode threads instead).
+    # Does not affect results. Override: NOVA_BF_RUST_FETCH_BACKLOG_MIB.
+    rust_fetch_backlog_mib: int = Field(default=1024, ge=1, strict=True)
     
     # Maximum rows scored per GPU batch for dense / sparse searches to limit
     # memory usage. Shared across searches of this vector type. None processes

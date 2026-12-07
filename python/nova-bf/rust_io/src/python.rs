@@ -158,7 +158,7 @@ fn writable_dest(obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<u8>, Dest)> {
 /// Client(region=None, concurrency=64, part_size=16 MiB, connect_timeout_s=5,
 ///        part_timeout_s=60, retries=5, endpoint=None, allow_http=None, threads=None,
 ///        anonymous=False, access_key_id=None, secret_access_key=None, session_token=None,
-///        staging_pool_bytes=1 GiB)
+///        staging_pool_bytes=1 GiB, decode_threads=None, decode_backlog_bytes=1 GiB)
 ///
 /// Uses standard AWS environment and instance credentials unless overridden.
 /// Explicit credentials replace environment credentials entirely.
@@ -167,6 +167,12 @@ fn writable_dest(obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<u8>, Dest)> {
 ///
 /// `concurrency` limits concurrent GETs across all client calls.
 /// `staging_pool_bytes` caps retained staging memory (0 disables reuse).
+/// `decode_threads` caps column-chunk decodes running at once across all
+/// calls (None: the usable CPUs minus `threads`, but at least half of them;
+/// a process sharing the machine with other readers should pass its share).
+/// `decode_backlog_bytes` caps chunk bytes downloaded but not yet being
+/// decoded; while it is full, further downloads wait (chunks being decoded
+/// are bounded by `decode_threads` instead).
 #[pyclass(frozen, module = "rust_fetch")]
 struct Client {
     // ManuallyDrop: see `Drop for Client`.
@@ -305,7 +311,8 @@ impl Client {
     #[pyo3(signature = (region=None, concurrency=64, part_size=16<<20, connect_timeout_s=5.0,
                         part_timeout_s=60.0, retries=5, endpoint=None, allow_http=None, threads=None,
                         anonymous=false, access_key_id=None, secret_access_key=None, session_token=None,
-                        staging_pool_bytes=crate::core::DEFAULT_STAGING_POOL_BYTES))]
+                        staging_pool_bytes=crate::core::DEFAULT_STAGING_POOL_BYTES, decode_threads=None,
+                        decode_backlog_bytes=crate::core::DEFAULT_DECODE_BACKLOG_BYTES))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         region: Option<String>,
@@ -322,6 +329,8 @@ impl Client {
         secret_access_key: Option<String>,
         session_token: Option<String>,
         staging_pool_bytes: u64,
+        decode_threads: Option<usize>,
+        decode_backlog_bytes: u64,
     ) -> PyResult<Self> {
         let auth = S3Auth::from_args(anonymous, access_key_id, secret_access_key, session_token)
             .map_err(PyValueError::new_err)?;
@@ -347,6 +356,10 @@ impl Client {
         if !(1..=1024).contains(&threads) {
             return Err(PyValueError::new_err(format!("threads must be in [1, 1024], got {threads}")));
         }
+        let decode_threads = decode_threads.unwrap_or_else(|| crate::core::default_decode_threads(Some(threads)));
+        if !(1..=1024).contains(&decode_threads) {
+            return Err(PyValueError::new_err(format!("decode_threads must be in [1, 1024], got {decode_threads}")));
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name("rust-fetch")
@@ -360,6 +373,8 @@ impl Client {
             part_timeout,
             connect_timeout,
             staging_pool_bytes,
+            decode_threads,
+            decode_backlog_bytes,
             ..Default::default()
         };
         let f = Fetcher::new(cfg, S3Settings { region, endpoint, allow_http, auth }).map_err(to_py)?;
@@ -498,8 +513,10 @@ impl Client {
     /// Fetch `plan`'s column chunks and decode them into `dest` as a
     /// row-major [n_rows, dim] array of plan.dtype (dest: writable byte
     /// buffer of at least plan.nbytes bytes, e.g. arr.reshape(-1).view(np.uint8)).
-    /// Up to `chunks_in_flight` row groups download/decode at once. Returns
-    /// bytes written. On any error dest contents are unspecified.
+    /// Up to `chunks_in_flight` row groups download at once; each decodes as
+    /// soon as it has landed (within the client's decode_threads and
+    /// decode_backlog_bytes). Returns bytes written. On any error dest
+    /// contents are unspecified.
     #[pyo3(signature = (plan, dest, chunks_in_flight=8))]
     fn read_dense_into(
         &self,
@@ -550,7 +567,7 @@ impl Client {
     /// byte buffers of at least plan.capacity entries (4 bytes; the size of
     /// plan.value_dtype). Each chunk decodes as soon as it has downloaded,
     /// while later ones are still downloading; up to `chunks_in_flight`
-    /// chunks at once. Nonzeros are packed from the start. Raises
+    /// chunks download at once. Nonzeros are packed from the start. Raises
     /// InvalidData for refused data, UnsupportedLayout / CorruptParquet for
     /// a file the decoder does not reproduce or that contradicts its footer
     /// (and UnsupportedLayout if the object changed since the plan); on any
@@ -595,6 +612,16 @@ impl Client {
         self.f.staging.cap()
     }
 
+    #[getter]
+    fn decode_threads(&self) -> usize {
+        self.f.cfg.decode_threads
+    }
+
+    #[getter]
+    fn decode_backlog_bytes(&self) -> u64 {
+        self.f.cfg.decode_backlog_bytes
+    }
+
     /// Raise `staging_pool_bytes` to at least `n` (never lowers it), for a
     /// caller that sizes the pool from the chunks it reads; returns the cap.
     fn raise_staging_pool_bytes(&self, n: u64) -> u64 {
@@ -604,6 +631,17 @@ impl Client {
     /// (buffers, bytes) of idle staging buffers this client is holding.
     fn staging_retained(&self) -> (usize, u64) {
         self.f.staging.retained()
+    }
+
+    /// Cumulative decode counters of this client, by name: dense data pages
+    /// decompressed straight into the output (`pages_in_place`), through a
+    /// scratch buffer (`pages_via_scratch`) or read from an uncompressed chunk
+    /// (`pages_uncompressed`); dense dictionary-encoded pages and their values
+    /// (`dict_pages`, `dict_values`); the most chunk decodes ever running at
+    /// once (`peak_decodes`, dense and sparse); and the most backlog bytes
+    /// ever reserved by landed chunks waiting to decode (`peak_backlog_bytes`).
+    fn decode_stats(&self) -> std::collections::HashMap<&'static str, u64> {
+        self.f.stats.snapshot().into_iter().collect()
     }
 
     fn __repr__(&self) -> String {

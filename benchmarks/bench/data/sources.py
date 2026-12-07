@@ -17,6 +17,7 @@ import errno
 import fcntl
 import functools
 import glob
+import math
 import mmap
 import multiprocessing as mp
 import multiprocessing.connection as mpc
@@ -111,6 +112,8 @@ class Footer:
     # empty list's placeholder) and the values' float width
     mv_values: int | None = None
     mv_value_bits: int | None = None
+    # the largest row group's total_compressed_size of the column (all its leaves)
+    max_chunk_bytes: int | None = None
 
 
 def _cgroup_cpu_quota():
@@ -205,14 +208,17 @@ def footer_from_metadata(md, path, column):
     mv = _mv_value_type(schema.field(column).type) \
         if schema.get_field_index(column) >= 0 else None
     mv_values = 0 if mv is not None else None
+    max_chunk = 0
     for i in range(md.num_row_groups):
         rg = md.row_group(i)
+        rg_bytes = 0
         for j in range(rg.num_columns):
             cc = rg.column(j)
             if cc.path_in_schema.split(".")[0] != column:
                 continue
             leaves.add(cc.path_in_schema)
             col_bytes += cc.total_compressed_size
+            rg_bytes += cc.total_compressed_size
             codec = codec or cc.compression
             if sparse and cc.path_in_schema.split(".")[1:2] == ["indices"]:
                 sparse_nnz += cc.num_values
@@ -221,6 +227,7 @@ def footer_from_metadata(md, path, column):
             # list<float> with no nulls: leaf values = rows * d
             if dim is None and rg.num_rows and cc.num_values % rg.num_rows == 0:
                 dim = cc.num_values // rg.num_rows
+        max_chunk = max(max_chunk, rg_bytes)
     if not leaves:
         raise KeyError(f"{path}: no column {column!r}")
     if len(leaves) > 1:
@@ -237,7 +244,7 @@ def footer_from_metadata(md, path, column):
         dim = None  # per token, not per row: the decode finds it
     return Footer(md.num_rows, md.num_row_groups, col_bytes, dim, str(vtyp), bits,
                   rg_rows, kind, codec, sparse_nnz, sparse_bits, mv_values,
-                  mv.bit_width if mv is not None else None)
+                  mv.bit_width if mv is not None else None, max_chunk)
 
 
 def _mv_value_type(typ):
@@ -752,6 +759,75 @@ READER_CLIENT_THREADS_ENV = "BENCH_READER_CLIENT_THREADS"
 # None uses rust_fetch's default for inline reads and network tuning.
 _CLIENT_THREADS = None
 
+# rust_fetch's per-process cap on landed column chunks waiting for a decode thread
+# (its own default). Chunks being decoded are bounded by decode_threads instead, so
+# the backlog only has to let a landed chunk give its download slot back while the
+# decoders are busy: reader processes split it between them, but never below one
+# large column chunk's worth.
+NATIVE_BACKLOG_BYTES = 1 << 30
+NATIVE_BACKLOG_MIN_BYTES = 256 << 20
+# --read-mode native: the decode scratch one decode thread holds besides its
+# chunk's staging buffer: a decompressed page (plus the chunk's dictionary),
+# about the chunk's decoded rows at most (a v1 page also carries its level
+# bytes, so a single-page chunk's scratch is slightly more). rust_fetch keeps at most one
+# scratch buffer per decode thread and drops any grown past this size, so it
+# is the allowance per decode thread (a page larger than it is not expected
+# from Parquet writers, whose pages are about a MiB).
+NATIVE_DECODE_SCRATCH_BYTES = 64 << 20
+
+# Process-specific Client decode settings ({"decode_threads", "decode_backlog_bytes"}),
+# set by _reader_main; empty uses rust_fetch's defaults (sized for a process that
+# reads alone).
+_CLIENT_DECODE = {}
+
+
+def reader_decode_settings(decode_threads, readers):
+    """Client decode settings for one of ``readers`` reader processes whose decode
+    share is ``decode_threads`` (its Arrow decode pool: the usable CPUs split across
+    the readers by ``reader_pool_threads``). rust_fetch's own default assumes one
+    process owns the machine, so many readers left at it would each decode on
+    nearly every core at once."""
+    return {"decode_threads": max(1, int(decode_threads)),
+            "decode_backlog_bytes": max(NATIVE_BACKLOG_MIN_BYTES,
+                                        NATIVE_BACKLOG_BYTES // max(1, readers))}
+
+
+def native_dense_read_transient(footer, decode=None):
+    """Estimate host memory used by a native dense read, excluding its output.
+
+    Accounts for staging buffers during downloads, queued and active decodes,
+    and per-thread decoder scratch space. Uses the client's decode settings
+    or standalone reader defaults.
+
+    Staging memory is estimated using the largest column chunk, bounded by
+    download concurrency, backlog capacity, decode threads, and chunk count.
+    The backlog estimate assumes uniformly sized row groups except the last.
+
+    Staging buffers may be retained across files. The estimate is based on
+    the reader's implementation rather than measured memory usage.
+    """
+    if decode is None:
+        decode = {"decode_threads": usable_cpu_count(),
+                  "decode_backlog_bytes": NATIVE_BACKLOG_BYTES}
+    groups = max(1, footer.num_row_groups)
+    rg_rows = footer.max_rg_rows or footer.num_rows
+    chunk = footer.max_chunk_bytes or math.ceil(
+        footer.column_bytes * rg_rows / max(1, footer.num_rows))
+    decoding = min(groups, decode["decode_threads"])
+    # the backlog: whole chunks, plus the smaller last row group's if it fits beside them
+    backlog = decode["decode_backlog_bytes"]
+    fit = max(1, backlog // chunk)
+    last = max(0, footer.column_bytes - (groups - 1) * chunk)
+    waiting = fit * chunk + (last if 0 < last < chunk and fit * chunk + last <= backlog else 0)
+    held = min(groups * chunk,
+               (min(groups, NATIVE_CHUNKS_IN_FLIGHT) + decoding) * chunk + waiting)
+    # an uncompressed chunk's pages are read in place: no scratch
+    if (footer.compression or "").upper() == "UNCOMPRESSED":
+        return held
+    decoded = (rg_rows * footer.dim * footer.value_bits // 8
+               if footer.dim and footer.value_bits else chunk)
+    return held + decoding * min(decoded, NATIVE_DECODE_SCRATCH_BYTES)
+
 
 def reader_client_threads():
     """Tokio threads for each reader process's Client: READER_CLIENT_THREADS, or
@@ -779,17 +855,17 @@ def native_client(region, concurrency, part_bytes):
     spawned, so each simply makes its own, with ``reader_client_threads()``
     runtime threads."""
     rust_fetch = native_import()
-    threads = _CLIENT_THREADS
+    threads, decode = _CLIENT_THREADS, dict(_CLIENT_DECODE)
     with _NATIVE_LOCK:
         if _NATIVE["pid"] != os.getpid():
             _NATIVE["orphans"].append(_NATIVE["clients"])
             _NATIVE["pid"], _NATIVE["clients"] = os.getpid(), {}
-        key = (region, int(concurrency), int(part_bytes), threads)
+        key = (region, int(concurrency), int(part_bytes), threads, tuple(sorted(decode.items())))
         client = _NATIVE["clients"].get(key)
         if client is None:
             client = rust_fetch.Client(region=region, concurrency=int(concurrency),
                                        part_size=int(part_bytes),
-                                       **({"threads": threads} if threads else {}))
+                                       **({"threads": threads} if threads else {}), **decode)
             _NATIVE["clients"][key] = client
         return client
 
@@ -1707,12 +1783,14 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
     the shared-memory segments and exit.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    global _CLIENT_THREADS
+    global _CLIENT_THREADS, _CLIENT_DECODE
     _CLIENT_THREADS = reader_client_threads()
     ppid = os.getppid()
     if not io_threads:  # its share of Arrow's default IO pool, as this fresh process sees it
         io_threads = split_threads(pa.io_thread_count(), readers)[index]
-    configure_arrow_pools(cpu_threads, io_threads)
+    decode_share, _ = configure_arrow_pools(cpu_threads, io_threads)
+    # native decodes get the same per-process CPU share as Arrow's decode pool
+    _CLIENT_DECODE = reader_decode_settings(decode_share, readers)
     _warm_up_reads()
     if files:
         _warm_up_fs(fs, files[0][0])

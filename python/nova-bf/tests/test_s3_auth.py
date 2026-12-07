@@ -238,30 +238,61 @@ def test_auth_kwargs_mapping_is_exact():
         access_key_id=KEY, secret_access_key=SECRET))["session_token"] is None
 
 
-def test_old_rust_fetch_build_never_signs_with_env(monkeypatch):
-    """An old rust_fetch without auth kwargs must make the store fall back to
-    pyarrow, never construct an env-signed client for an s3: location."""
+def _old_build(monkeypatch, client_cls):
     import sys
     import types
 
-    built = []
-
-    class OldClient:  # `threads` predates the auth kwargs
-        def __init__(self, region=None, concurrency=64, part_size=16 << 20, threads=None):
-            built.append(region)
-
-    monkeypatch.setitem(sys.modules, "rust_fetch", types.SimpleNamespace(Client=OldClient))
+    monkeypatch.setitem(sys.modules, "rust_fetch", types.SimpleNamespace(Client=client_cls))
     monkeypatch.setitem(nio._NATIVE, "clients", {})
     # not a configured run (an earlier run in this process may have left one)
     monkeypatch.setitem(nio._NATIVE_READERS, "io_workers", None)
     monkeypatch.setitem(nio._NATIVE_CFG, "staging_mib", None)
     monkeypatch.setitem(nio._NATIVE, "warned", set())
+
+
+def test_old_rust_fetch_build_never_signs_with_env(monkeypatch):
+    """An old rust_fetch without auth kwargs (but with every other kwarg nova-bf
+    passes) must make the store fall back to pyarrow, never construct an
+    env-signed client for an s3: location."""
+    built = []
+
+    class OldClient:  # every kwarg nova-bf passes except the auth ones
+        def __init__(self, region=None, concurrency=64, part_size=16 << 20, threads=None,
+                     decode_threads=None, decode_backlog_bytes=None):
+            built.append(region)
+
+    _old_build(monkeypatch, OldClient)
     for auth in (S3AccessConfig(anonymous=True),
                  S3AccessConfig(access_key_id=KEY, secret_access_key=SECRET)):
         assert nio._native_client("us-east-1", auth) is None
     assert built == []
     assert nio._native_client("us-east-1", None) is not None  # default path unchanged
     assert built == ["us-east-1"]
+
+
+@pytest.mark.parametrize("with_auth", [True, False])
+def test_rust_fetch_build_without_decode_kwargs_asks_for_a_rebuild(monkeypatch, with_auth):
+    """A build that predates the decode kwargs (with or without the auth ones) is
+    refused with a rebuild message on every path: never mistaken for a build
+    without auth support, never a silent fallback to pyarrow."""
+    built = []
+
+    class AuthOnly:  # has the auth kwargs, not the decode ones
+        def __init__(self, region=None, concurrency=64, part_size=16 << 20, threads=None,
+                     staging_pool_bytes=None, anonymous=False, access_key_id=None,
+                     secret_access_key=None, session_token=None):
+            built.append(region)
+
+    class Older:  # `threads` predates both the auth and the decode kwargs
+        def __init__(self, region=None, concurrency=64, part_size=16 << 20, threads=None):
+            built.append(region)
+
+    _old_build(monkeypatch, AuthOnly if with_auth else Older)
+    for auth in (None, S3AccessConfig(anonymous=True),
+                 S3AccessConfig(access_key_id=KEY, secret_access_key=SECRET)):
+        with pytest.raises(RuntimeError, match=r"decode_threads.*rebuild python/nova-bf/rust_io"):
+            nio._native_client("us-east-1", auth)
+    assert built == []
 
 
 def test_store_native_reads_use_the_store_auth(monkeypatch):

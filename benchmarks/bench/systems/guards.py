@@ -13,8 +13,10 @@ import sys
 import numpy as np
 
 from bench.record import schema
-from bench.data.sources import (NATIVE_CHUNKS_IN_FLIGHT, PRELOAD_BUFFER_BYTES, preload_batch_rows,
-                          preload_workers, reader_layout, usable_cpu_count)
+from bench.data.sources import (PRELOAD_BUFFER_BYTES,
+                          native_dense_read_transient, preload_batch_rows, preload_workers,
+                          reader_decode_settings, reader_layout, reader_pool_threads,
+                          usable_cpu_count)
 from bench.systems import cuvs_engine, pylate_engine, spare_engine
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
@@ -107,39 +109,22 @@ CUDA_HOST_ALLOWANCE = 2 * 2**30
 # a g5.8xlarge (MemAvailable 117.65 GiB) verifies at most 22 Pes2o-VE files with native
 # reads
 VERIFY_SAFETY = 1.25
-# --read-mode native: per column chunk in flight, its staging buffer (the
-# compressed chunk) plus the decoder's scratch (up to a decompressed page,
-# never more than the chunk's decoded rows): an allowance of 3x the chunk.
-# The staging buffers are not freed after each file: a reader's rust_fetch
-# Client keeps them (up to its staging_pool_bytes cap) for its lifetime and
-# reuses them, which this allowance already covers.
-NATIVE_STAGING_FACTOR = 3
+def native_read_transient(files, footers, decode=None):
+    """Host bytes rust_fetch's dense read holds beside the block, largest file,
+    by a process whose Client has the ``decode`` settings (None: rust_fetch's
+    defaults, as an inline read's Client): ``native_dense_read_transient``.
+
+    Dense only: the sparse --verify guard charges its read in sparse_verify_need."""
+    return max(native_dense_read_transient(footers[r.path], decode) for r in files)
 
 
-def native_read_transient(files, footers):
-    """Host bytes rust_fetch's dense read holds beside the block, largest file.
-
-    Dense only: the sparse --verify guard charges its read in sparse_verify_need.
-
-    Up to NATIVE_CHUNKS_IN_FLIGHT column chunks at once, each charged at
-    NATIVE_STAGING_FACTOR x the chunk. The staging part stays allocated
-    between files (the Client keeps its buffers for reuse, up to its cap). An allowance from the decoder's
-    structure (dense.rs read_dense), not a measured fit."""
-    best = 0
-    for r in files:
-        f = footers[r.path]
-        chunk = math.ceil(f.column_bytes * (f.max_rg_rows or f.num_rows) / f.num_rows)
-        best = max(best, NATIVE_STAGING_FACTOR * min(f.num_row_groups,
-                                                     NATIVE_CHUNKS_IN_FLIGHT) * chunk)
-    return best
-
-
-def native_read_bytes(files, footers, d, itemsize, slot=False):
+def native_read_bytes(files, footers, d, itemsize, slot=False, decode=None):
     """Host bytes one native read holds, for the largest file:
-    ``native_read_transient`` plus the block itself unless ``slot`` (a reader
-    process decoding into its ring slot: the block is the ring's)."""
+    ``native_read_transient`` (with the reading process's Client ``decode``
+    settings) plus the block itself unless ``slot`` (a reader process decoding
+    into its ring slot: the block is the ring's)."""
     block = 0 if slot else max(footers[r.path].num_rows for r in files) * d * itemsize
-    return native_read_transient(files, footers) + block
+    return native_read_transient(files, footers, decode) + block
 
 
 def preload_transient(files, footers, d, itemsize, threads=None):
@@ -187,10 +172,15 @@ def verify_memory_guard(args, files, footers, d, nq, host_dtype):
         # filtered reads split each file's download from its filter: more files in
         # flight (ParquetSource's window) and more reader processes, the same reads
         # at once (downloads)
-        _, processes, window = reader_layout(
+        downloads, processes, window = reader_layout(
             args.prefetch, args.workers, len(files),
             split=bool(getattr(args, "filter_config", None))
             and not getattr(args, "no_reader_split", False))
+        # each reader process's Client decode settings (its share of the decode
+        # threads and of the backlog), at the largest share
+        cpu, _ = reader_pool_threads(getattr(args, "cpu_thread_count", 0) or 0, 0, downloads,
+                                     getattr(args, "reader_pool", "split") or "split")
+        decode = reader_decode_settings(max(cpu), downloads)
         widened = values * held if held != stored else 0
         # --h2d-overlap / --d2h-overlap: one more slot each (the consumer
         # also holds the block uploading ahead / whose copy back is in
@@ -202,7 +192,8 @@ def verify_memory_guard(args, files, footers, d, nq, host_dtype):
         # that read's buffers in its own pools until the readers are closed: so
         # every process counts, not only the ones downloading at once
         reader_bytes = processes * (native_read_bytes(files, footers, d, stored,
-                                                      slot=not widened) + widened)
+                                                      slot=not widened, decode=decode)
+                                    + widened)
     context = CUDA_HOST_ALLOWANCE if args.backend in ("gpu", "cuvs") else 0
     cosine = getattr(args, "metric", "ip") == "cosine"
     # the backend's host cosine scratch (NormScratch): an fp32 buffer of the

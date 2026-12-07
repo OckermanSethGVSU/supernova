@@ -7,7 +7,7 @@ A Rust-based I/O extension for nova-bf, built using `pyo3`, `object_store`, and 
 - **Concurrent reads:** Downloads data from S3 or local storage directly into caller-provided buffers, with support for retries, timeouts, cancellation, and object version consistency.
 - **Dense decoding:** Decodes FP16 and FP32 Parquet vector columns directly into row-major arrays.
 - **Sparse decoding:** Decodes sparse Parquet columns containing integer indices and FP16 or FP32 values directly into CSR arrays.
-- **Pipelined execution:** Overlaps column-chunk downloads and decoding.
+- **Pipelined execution:** Overlaps column-chunk downloads and decoding: a chunk frees its download slot as soon as its bytes land, and decodes run under their own per-process bound.
 - **Buffer reuse:** Retains staging buffers across reads to reduce allocation overhead.
 - **Automatic fallback:** Falls back to PyArrow when the extension is unavailable or a Parquet layout is unsupported.
 
@@ -22,13 +22,15 @@ Native downloading and decoding are enabled by default in nova-bf. Settings are 
 | `rust_fetch_columns` | `NOVA_BF_RUST_FETCH_COLUMNS` | `true` | Native downloading of other columns, decoded by PyArrow. |
 | `rust_fetch_concurrency` | `NOVA_BF_RUST_FETCH_CONC` | `128` | Concurrent ranged reads per process. |
 | `rust_fetch_part_mib` | `NOVA_BF_RUST_FETCH_PART_MIB` | `16` | Ranged read size in MiB. |
-| `rust_fetch_chunks` | `NOVA_BF_RUST_FETCH_CHUNKS` | `8` | Concurrent column chunks per file. |
+| `rust_fetch_chunks` | `NOVA_BF_RUST_FETCH_CHUNKS` | `8` | Column chunks downloading at once per file. |
+| `rust_fetch_decode_threads` | `NOVA_BF_RUST_FETCH_DECODE_THREADS` | `auto` | Column chunks decoded at once per process (usable CPUs minus tokio workers, at least half the CPUs). |
+| `rust_fetch_backlog_mib` | `NOVA_BF_RUST_FETCH_BACKLOG_MIB` | `1024` | Downloaded chunk bytes per process waiting for a decode thread; downloads wait while it is full. Chunks being decoded are bounded by the decode threads instead. |
 | `rust_fetch_staging_mib` | `NOVA_BF_RUST_FETCH_STAGING_MIB` | `auto` | Retained staging memory in MiB. |
 | `rust_fetch_threads` | `NOVA_BF_RUST_FETCH_THREADS` | `auto` | Tokio worker threads (capped at 16 by default). |
 
-Staging memory is automatically sized based on read concurrency and observed column-chunk sizes. Setting `rust_fetch_staging_mib` to `0` disables buffer retention.
+Staging memory is automatically sized from the chunks that can hold a buffer at once (downloading, waiting in the backlog, decoding) and the observed column-chunk sizes. Setting `rust_fetch_staging_mib` to `0` disables buffer retention.
 
-Resolved settings are recorded under `rust_fetch` in the nova-bf run record.
+Resolved settings are recorded under `rust_fetch` in the nova-bf run record, with the client's decode counters (`Client.decode_stats()`: pages decompressed in place, through scratch or read uncompressed; dictionary pages and values; peak concurrent decodes; peak backlog bytes) under `rust_fetch.decode_stats`.
 
 ## API
 

@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from bench.data import io_tune
+from bench.data import io_tune, sources
 from bench.data.sources import FileRef
 
 pytest.importorskip("rust_fetch")
@@ -660,6 +660,11 @@ def test_novabf_reads_the_same_files_through_its_own_reader(tmp_path):
     nb = by["novabf"]
     assert all(r["rows"] == "1200" and r["fallbacks"] == "0" and r["torch_imported"] == "False"
                and float(r["first_block_s"]) > 0 for r in nb)
+    # rust_fetch's decode counters for each pass: every pass decoded pages of its own
+    pages = ("rust_fetch_pages_in_place", "rust_fetch_pages_via_scratch",
+             "rust_fetch_pages_uncompressed")
+    assert all(sum(int(r[k]) for k in pages) > 0 and int(r["rust_fetch_peak_decodes"]) >= 1
+               for r in nb)
     # per setting: the harness's passes, then nova-bf's (pass start times)
     for key in {(r["prefetch"], r["workers"]) for r in nb}:
         seq = sorted((float(r["started"]), r["system"], r["pass"])
@@ -989,6 +994,44 @@ def test_a_column_of_another_modality_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="not a sparse column"):
         io_tune.main([str(dense), "--column", "emb", "--modality", "sparse", "--recursive",
                       "--out", str(tmp_path / "o2"), "--no-floor"])
+
+
+def _dense_src(prefetch, pool, cpus=32):
+    """A dense ParquetSource's reader layout (process readers) without starting it."""
+    from types import SimpleNamespace
+    downloads, readers, window = sources.reader_layout(prefetch, prefetch, 100)
+    cpu, io = sources.reader_pool_threads(cpus, 0, downloads, pool)
+    block = 1_200_000 * 1024 * 2
+    return SimpleNamespace(codec=None, reader="process", readers=readers, downloads=downloads,
+                           window=window, extra_slots=0, reader_pa_threads=(cpu, io),
+                           max_block_bytes=lambda: block)
+
+
+def test_dense_readers_memory_accepts_and_refuses(monkeypatch):
+    """a synthetic, realistically sized dense corpus (1.2M rows of 1024-D fp16 per file in 12
+    Snappy row groups of 200 MB) on 100 GB of MemAvailable, 15 % kept free: 16 readers
+    splitting 32 CPUs fit; 16 readers that may each decode on all 32 do not. Each reader
+    process holds 8 chunks downloading, one waiting (its 256 MiB backlog share), its decoding
+    ones, and 64 MiB of scratch per decoding chunk."""
+    big = sources.Footer(1_200_000, 12, 12 * 200_000_000, 1024, "halffloat", 16, 100_000,
+                         "list", "SNAPPY")
+    footers = {"a": big, "b": sources.Footer(100, 1, 400_000, 1024, "halffloat", 16, 100,
+                                             "list", "SNAPPY")}
+    c, scratch, ring = 200_000_000, 64 << 20, 17 * 1_200_000 * 1024 * 2
+    room = 0.85 * 100e9
+    split, full = _dense_src(16, "split"), _dense_src(16, "full")
+    # split: 2 decode threads each
+    assert io_tune.reader_transient_bytes(split, footers) == 16 * ((8 + 1 + 2) * c + 2 * scratch)
+    assert io_tune.ring_bytes(split, 100) == ring
+    assert ring + io_tune.reader_transient_bytes(split, footers) <= room
+    # full: every chunk of the file may decode at once
+    assert io_tune.reader_transient_bytes(full, footers) == 16 * (12 * c + 12 * scratch)
+    assert ring + io_tune.reader_transient_bytes(full, footers) > room
+    # the inline reader: rust_fetch's defaults (a decode thread per usable CPU)
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 4)
+    inline = _dense_src(16, "split")
+    inline.reader = "inline"
+    assert io_tune.reader_transient_bytes(inline, footers) == 12 * c + 4 * scratch
 
 
 def test_the_readers_decode_memory_counts_against_the_available_ram(tmp_path, monkeypatch):

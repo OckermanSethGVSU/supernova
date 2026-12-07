@@ -10,6 +10,7 @@ vector type riding along on the pyarrow side.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -75,7 +76,7 @@ def test_read_dense_matches_dense_to_2d(tmp_path, native_on, np_type, kind, comp
 def fresh_rust_fetch_cfg(monkeypatch):
     """Built-in defaults, no env overrides, restored afterwards."""
     for k in ("DENSE", "SPARSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS", "STAGING_MIB",
-              "THREADS"):
+              "THREADS", "DECODE_THREADS", "BACKLOG_MIB"):
         monkeypatch.delenv(f"NOVA_BF_RUST_FETCH_{k}", raising=False)
     monkeypatch.setattr(nio, "_NATIVE_CFG", dict(nio._NATIVE_DEFAULTS))
     monkeypatch.setattr(nio, "_NATIVE_READERS", {"io_workers": None})
@@ -818,8 +819,9 @@ def test_plan_max_chunk_bytes_is_the_largest_column_chunk(tmp_path, fresh_rust_f
 
 def test_auto_staging_cap_is_io_workers_times_the_largest_chunk(tmp_path, fresh_rust_fetch_cfg,
                                                                 client_spy, monkeypatch):
-    """io_workers x min(chunks in flight, chunks in the plan) x the largest chunk: the
-    buffers in flight at peak"""
+    """the largest chunk times the chunks that can hold a buffer at once: io_workers x
+    min(chunks in flight, chunks in the plan) downloading, the backlog's worth waiting
+    and decode_threads decoding, but never more than every reader's whole file"""
     one, one_chunk = _row_group_file(tmp_path, row_group_size=300)   # one row group
     p, biggest = _row_group_file(tmp_path)                           # five
     nio.configure_rust_fetch(io_workers=3)
@@ -834,10 +836,21 @@ def test_auto_staging_cap_is_io_workers_times_the_largest_chunk(tmp_path, fresh_
     n, held = c.staging_retained()
     assert n >= 1 and 0 < held <= 15 * biggest
     assert nio.rust_fetch_settings()["staging_mib"] == "auto"
-    # fewer in flight than chunks: that many per reader (a fresh client, the cap only rises)
+    # fewer in flight than chunks: that many per reader downloading, plus the backlog
+    # (or one chunk, if larger) waiting and one chunk per decode thread (a fresh client,
+    # the cap only rises)
     monkeypatch.setitem(nio._NATIVE, "clients", {})
-    nio.configure_rust_fetch(io_workers=3, chunks=2)
-    assert _read(tmp_path, p).staging_pool_bytes == 3 * 2 * biggest
+    nio.configure_rust_fetch(io_workers=3, chunks=2, decode_threads=1)
+    # (these chunks are tiny: a backlog under one of them, so it holds one chunk)
+    backlog_mib = nio._backlog_mib
+    monkeypatch.setattr(nio, "_backlog_mib", lambda: 0)
+    assert _read(tmp_path, p).staging_pool_bytes == 3 * 2 * biggest + biggest + 1 * biggest
+    # a backlog of many chunks: capped at every reader's whole file
+    monkeypatch.setattr(nio, "_backlog_mib", backlog_mib)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    nio.configure_rust_fetch(io_workers=3, chunks=2, decode_threads=1, backlog_mib=1)
+    assert 3 * 2 * biggest + (1 << 20) + biggest > 15 * biggest
+    assert _read(tmp_path, p).staging_pool_bytes == 15 * biggest
 
 
 def test_explicit_staging_cap_overrides_auto(tmp_path, fresh_rust_fetch_cfg, client_spy,
@@ -895,8 +908,89 @@ def test_params_reach_the_reader_and_outputs_do_not_change(tmp_path, fresh_rust_
     assert auto and auto == zero
 
 
+def test_client_decode_settings_auto_config_and_env(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                                    monkeypatch):
+    """decode threads: usable CPUs minus the tokio workers, at least half the CPUs;
+    params and then env override it (and the backlog) and reach the Client"""
+    p, _ = _row_group_file(tmp_path)  # every _read checks the bytes against pyarrow
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 32)
+    c = _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 16 == c.decode_threads  # 32 - 16 workers
+    assert client_spy[-1]["decode_backlog_bytes"] == 1024 << 20 == c.decode_backlog_bytes
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 48)
+    _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 32  # 48 - 16
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 6)
+    _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 3  # 6 - 6 workers, floored at half
+    nio.configure_rust_fetch(decode_threads=1, backlog_mib=1)
+    c = _read(tmp_path, p)
+    assert (c.decode_threads, c.decode_backlog_bytes) == (1, 1 << 20)
+    assert nio.rust_fetch_settings()["decode_threads"] == 1
+    assert nio.rust_fetch_settings()["backlog_mib"] == 1
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "2")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "3")
+    c = _read(tmp_path, p)
+    assert (c.decode_threads, c.decode_backlog_bytes) == (2, 3 << 20)
+    assert nio.rust_fetch_settings()["decode_threads"] == 2
+
+
+@pytest.mark.parametrize("env,raw", [("DECODE_THREADS", "0"), ("DECODE_THREADS", "1025"),
+                                     ("DECODE_THREADS", "many"), ("DECODE_THREADS", "-3"),
+                                     ("BACKLOG_MIB", "0"), ("BACKLOG_MIB", "-1"),
+                                     ("BACKLOG_MIB", "lots")])
+def test_bad_decode_env_is_refused_at_configure_time(fresh_rust_fetch_cfg, monkeypatch, env, raw):
+    """like a bad params value: refused when the run is configured, not at its first read,
+    and before anything is applied (the previous run's settings stay)"""
+    nio.configure_rust_fetch(io_workers=3, decode_threads=5, backlog_mib=7)
+    before = (dict(nio._NATIVE_CFG), dict(nio._NATIVE_READERS))
+    name = f"NOVA_BF_RUST_FETCH_{env}"
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match=name):
+        nio.configure_rust_fetch(io_workers=2, decode_threads=9, backlog_mib=11)
+    assert (nio._NATIVE_CFG, nio._NATIVE_READERS) == before
+
+
+def test_bad_decode_env_outside_a_configured_run_falls_back(fresh_rust_fetch_cfg, monkeypatch):
+    """with no configure_rust_fetch call (fresh defaults, no io_workers), a bad value is
+    ignored with a warning and never reaches a Client"""
+    assert nio._NATIVE_READERS["io_workers"] is None
+    monkeypatch.setitem(nio._NATIVE, "warned", set())
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "1025")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "0")
+    got = nio.rust_fetch_settings()
+    assert 1 <= got["decode_threads"] <= 1024 and got["backlog_mib"] == 1024
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "1024")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "3")
+    nio.configure_rust_fetch(io_workers=2)
+    got = nio.rust_fetch_settings()
+    assert (got["decode_threads"], got["backlog_mib"]) == (1024, 3)
+
+
+def test_decode_stats_count_the_reads(tmp_path, fresh_rust_fetch_cfg):
+    """the process's client decode counters, summed (peaks: the largest); empty before
+    any client exists"""
+    monkeypatch_clients = dict(nio._NATIVE["clients"])
+    nio._NATIVE["clients"].clear()
+    try:
+        assert nio.rust_fetch_decode_stats() == {}
+        p, _ = _row_group_file(tmp_path)
+        c = _read(tmp_path, p)
+        st = nio.rust_fetch_decode_stats()
+        assert st == c.decode_stats()
+        pages = st["pages_in_place"] + st["pages_via_scratch"] + st["pages_uncompressed"]
+        assert pages >= pq.read_metadata(str(p)).num_row_groups
+        assert st["peak_decodes"] >= 1
+        assert st["dict_pages"] <= pages
+    finally:
+        nio._NATIVE["clients"].clear()
+        nio._NATIVE["clients"].update(monkeypatch_clients)
+
+
 @pytest.mark.parametrize("kw", [{"rust_fetch_staging_mib": -1}, {"rust_fetch_threads": 0},
-                                {"rust_fetch_threads": 1025}, {"rust_fetch_staging_mib": "8"}])
+                                {"rust_fetch_threads": 1025}, {"rust_fetch_staging_mib": "8"},
+                                {"rust_fetch_decode_threads": 0}, {"rust_fetch_decode_threads": 1025},
+                                {"rust_fetch_backlog_mib": 0}])
 def test_bad_staging_and_thread_params_are_refused(kw):
     with pytest.raises(ValueError):
         ParamsConfig(**kw)
@@ -931,3 +1025,9 @@ def test_run_compute_sizes_the_auto_cap_by_its_io_workers_argument(tmp_path, fre
         searches=SEARCHES["dense_only"],
     ), io_workers=5)
     assert nio._NATIVE_READERS["io_workers"] == 5
+    # the manifest records the decode counters next to the resolved settings
+    doc = json.loads(next(out.glob("*manifest*.json")).read_text())
+    rf = doc["params"]["rust_fetch"]
+    assert rf["decode_threads"] >= 1 and rf["decode_stats"]["peak_decodes"] >= 1
+    assert sum(rf["decode_stats"][k] for k in
+               ("pages_in_place", "pages_via_scratch", "pages_uncompressed")) > 0

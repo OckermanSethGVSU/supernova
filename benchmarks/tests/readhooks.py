@@ -92,11 +92,16 @@ def warm_probe(fs, path, *a, **kw):
 
 def client_threads_probe(fs, path, *a, **kw):
     """``read_file``, plus the runtime threads this (reader) process makes its
-    rust_fetch Clients with, in ``rec["client_threads"]``."""
+    rust_fetch Clients with, in ``rec["client_threads"]``, its Client decode
+    settings in ``rec["client_decode"]`` and its Arrow decode pool in
+    ``rec["pa_cpu"]``."""
+    import pyarrow as pa
     x = sources.read_file(fs, path, *a, **kw)
     rec = kw.get("rec")
     if rec is not None:
         rec["client_threads"] = sources._CLIENT_THREADS
+        rec["client_decode"] = dict(sources._CLIENT_DECODE)
+        rec["pa_cpu"] = pa.cpu_count()
     return x
 
 

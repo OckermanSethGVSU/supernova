@@ -202,6 +202,11 @@ pub struct FetchConfig {
     /// Most bytes of idle staging buffers the fetcher keeps between reads
     /// (see `StagingPool`); 0 keeps none.
     pub staging_pool_bytes: u64,
+    /// Maximum concurrent column-chunk decodes across all reads.
+    pub decode_threads: usize,
+    /// Maximum downloaded bytes awaiting decoding across all reads.
+    /// Downloads wait when this limit is reached.
+    pub decode_backlog_bytes: u64,
 }
 
 impl Default for FetchConfig {
@@ -215,12 +220,27 @@ impl Default for FetchConfig {
             backoff_base: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
             staging_pool_bytes: DEFAULT_STAGING_POOL_BYTES,
+            decode_threads: default_decode_threads(None),
+            decode_backlog_bytes: DEFAULT_DECODE_BACKLOG_BYTES,
         }
     }
 }
 
 /// Default cap on retained staging buffers (1 GiB).
 pub const DEFAULT_STAGING_POOL_BYTES: u64 = 1 << 30;
+
+/// Default cap on downloaded-but-not-yet-decoded chunk bytes (1 GiB).
+pub const DEFAULT_DECODE_BACKLOG_BYTES: u64 = 1 << 30;
+
+/// Decode threads for a standalone reader: usable CPUs minus network
+/// threads, with a minimum of half the usable CPUs.
+pub fn default_decode_threads(net_threads: Option<usize>) -> usize {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    cpus.saturating_sub(net_threads.unwrap_or(0)).max(cpus / 2).max(1)
+}
+
+/// Backlog accounting is in KiB so a chunk's share fits one `acquire_many`.
+const BACKLOG_UNIT: u64 = 1 << 10;
 
 /// Reusable download buffers that avoid repeated allocation and page faults.
 ///
@@ -625,6 +645,61 @@ pub struct Fetcher {
     stores: Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
     /// Staging buffers reused across this fetcher's dense reads.
     pub staging: StagingPool,
+    /// `cfg.decode_threads` permits: one per running chunk decode.
+    pub(crate) decode: Arc<Semaphore>,
+    /// `cfg.decode_backlog_bytes` in KiB permits (see `backlog_units`).
+    pub(crate) backlog: Arc<Semaphore>,
+    backlog_cap: u32,
+    /// Decompression scratch buffers reused by chunk decodes (at most one per
+    /// decode thread is kept), so pages do not each allocate and fault in
+    /// fresh memory.
+    scratch: Mutex<Vec<Vec<u8>>>,
+    /// Running counters of this fetcher's decode work.
+    pub stats: DecodeStats,
+}
+
+/// Cumulative counters of a fetcher's decode work, for diagnostics (relaxed
+/// atomics: cheap, and only ever read as a snapshot).
+#[derive(Debug, Default)]
+pub struct DecodeStats {
+    /// Dense data pages whose PLAIN values were decompressed straight into
+    /// the output.
+    pub pages_in_place: AtomicU64,
+    /// Dense data pages decompressed into a scratch buffer first.
+    pub pages_via_scratch: AtomicU64,
+    /// Dense data pages of an uncompressed chunk, read straight from its bytes.
+    pub pages_uncompressed: AtomicU64,
+    /// Dense dictionary-encoded data pages, and the values in them.
+    pub dict_pages: AtomicU64,
+    pub dict_values: AtomicU64,
+    /// Chunk decodes running now, and the most ever running at once.
+    pub(crate) decodes_running: AtomicU64,
+    pub peak_decodes: AtomicU64,
+    /// Most backlog bytes (landed chunks waiting to start decoding) ever
+    /// reserved at once.
+    pub peak_backlog_bytes: AtomicU64,
+}
+
+impl DecodeStats {
+    /// Add `n` to counter `c`.
+    #[inline]
+    pub(crate) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Every counter by name.
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        vec![
+            ("pages_in_place", g(&self.pages_in_place)),
+            ("pages_via_scratch", g(&self.pages_via_scratch)),
+            ("pages_uncompressed", g(&self.pages_uncompressed)),
+            ("dict_pages", g(&self.dict_pages)),
+            ("dict_values", g(&self.dict_values)),
+            ("peak_decodes", g(&self.peak_decodes)),
+            ("peak_backlog_bytes", g(&self.peak_backlog_bytes)),
+        ]
+    }
 }
 
 impl Fetcher {
@@ -635,13 +710,55 @@ impl Fetcher {
         if cfg.part_size == 0 {
             return Err(FetchError::Invalid("part_size must be > 0".into()));
         }
+        if cfg.decode_threads == 0 {
+            return Err(FetchError::Invalid("decode_threads must be > 0".into()));
+        }
+        let backlog_cap = cfg.decode_backlog_bytes.div_ceil(BACKLOG_UNIT).clamp(1, u32::MAX as u64) as u32;
         Ok(Self {
             sem: Arc::new(Semaphore::new(cfg.concurrency)),
             staging: StagingPool::new(cfg.staging_pool_bytes),
+            decode: Arc::new(Semaphore::new(cfg.decode_threads)),
+            backlog: Arc::new(Semaphore::new(backlog_cap as usize)),
+            backlog_cap,
+            scratch: Mutex::new(Vec::new()),
+            stats: DecodeStats::default(),
             cfg: Arc::new(cfg),
             s3,
             stores: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Backlog permits a downloaded chunk of `len` bytes holds until it
+    /// starts decoding. A chunk larger than the whole backlog takes all of
+    /// it, so it still runs instead of waiting forever.
+    pub(crate) fn backlog_units(&self, len: u64) -> u32 {
+        len.div_ceil(BACKLOG_UNIT).min(self.backlog_cap as u64) as u32
+    }
+
+    /// Backlog permits in use right now (tests and diagnostics).
+    pub fn backlog_in_use(&self) -> u64 {
+        (self.backlog_cap as u64 - self.backlog.available_permits() as u64) * BACKLOG_UNIT
+    }
+
+    /// Tests: serve local paths from `store` instead of the filesystem.
+    #[cfg(test)]
+    pub(crate) fn set_local_store(&self, store: Arc<dyn ObjectStore>) {
+        self.stores.lock().unwrap().insert("file://".into(), store);
+    }
+
+    /// A scratch buffer for one decode; hand it back with `give_scratch`.
+    pub(crate) fn take_scratch(&self) -> Vec<u8> {
+        self.scratch.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    /// Keep `v` for the next decode, unless enough are kept already or it
+    /// grew unusually large (one odd file must not pin that memory).
+    pub(crate) fn give_scratch(&self, v: Vec<u8>) {
+        const KEEP_MAX: usize = 64 << 20;
+        let mut kept = self.scratch.lock().unwrap();
+        if kept.len() < self.cfg.decode_threads && v.capacity() <= KEEP_MAX {
+            kept.push(v);
+        }
     }
 
     fn client_options(&self) -> ClientOptions {

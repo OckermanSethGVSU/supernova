@@ -486,6 +486,17 @@ def test_reader_processes_make_their_clients_with_reader_threads(corpus):
         infos = [b.info for b in src]
     assert infos and all(i["client_threads"] == sources.READER_CLIENT_THREADS for i in infos)
     assert sources._CLIENT_THREADS is None     # the parent keeps rust_fetch's default
+    # native decodes get each reader's Arrow decode share and its share of the backlog
+    assert all(i["client_decode"] == sources.reader_decode_settings(i["pa_cpu"], 2)
+               for i in infos)
+    assert sources._CLIENT_DECODE == {}
+
+
+def test_reader_decode_settings_split_the_machine():
+    s = sources.reader_decode_settings
+    assert s(4, 8) == {"decode_threads": 4, "decode_backlog_bytes": 256 << 20}
+    assert s(16, 1) == {"decode_threads": 16, "decode_backlog_bytes": 1 << 30}
+    assert s(0, 2) == {"decode_threads": 1, "decode_backlog_bytes": 512 << 20}
 
 
 def test_reader_thread_override_reaches_reader_processes(corpus, monkeypatch):

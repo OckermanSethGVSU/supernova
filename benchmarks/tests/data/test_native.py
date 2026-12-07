@@ -208,6 +208,12 @@ def test_client_threads_follow_the_process(monkeypatch):
     monkeypatch.setattr(sources, "_CLIENT_THREADS", sources.READER_CLIENT_THREADS)
     b = sources.native_client(None, 16, 8 << 20)
     assert made[-1]["threads"] == sources.READER_CLIENT_THREADS == 2 and b is not a
+    assert "decode_threads" not in made[-1]
+    # a reader process's decode settings reach its Client (a Client of their own)
+    monkeypatch.setattr(sources, "_CLIENT_DECODE", sources.reader_decode_settings(3, 4))
+    c = sources.native_client(None, 16, 8 << 20)
+    assert (made[-1]["decode_threads"], made[-1]["decode_backlog_bytes"]) == (3, 256 << 20)
+    assert (c.decode_threads, c.decode_backlog_bytes) == (3, 256 << 20) and c is not b
 
 
 def test_concurrency_mapping(shaped):
@@ -300,11 +306,120 @@ def test_main_cuvs_native(tmp_path, monkeypatch, capsys, request):
     assert {t["read_path"] for t in trace} == {"native"}
 
 
-def test_memory_guard_models():
-    foot = sources.Footer(1000, 10, 4_000_000, 1000, "float", 32, 100, "fixed_size_list")
-    files = [sources.FileRef("a", 4_100_000)]
+def test_memory_guard_models(monkeypatch):
+    # 20 row groups of 100 rows x 1000-D fp32, Snappy: 400 kB column chunks
+    foot = sources.Footer(2000, 20, 8_000_000, 1000, "float", 32, 100, "fixed_size_list",
+                          "SNAPPY")
+    files = [sources.FileRef("a", 8_100_000)]
     footers = {"a": foot}
-    staging = guards.NATIVE_STAGING_FACTOR * 8 * 400_000
-    assert guards.native_read_transient(files, footers) == staging
-    assert guards.native_read_bytes(files, footers, 1000, 4, slot=True) == staging
-    assert guards.native_read_bytes(files, footers, 1000, 4) == staging + 1000 * 1000 * 4
+    # a decoding chunk's scratch: its decoded rows (100 x 1000 x 4 B), under the 64 MiB cap
+    c, scratch = 400_000, 400_000
+    # 8 downloading, the 3 whole chunks a 3.5-chunk backlog holds waiting, 2 decoding
+    tight = {"decode_threads": 2, "decode_backlog_bytes": 3 * c + c // 2}
+    staging = (8 + 3 + 2) * c + 2 * scratch
+    assert guards.native_read_transient(files, footers, tight) == staging
+    assert guards.native_read_bytes(files, footers, 1000, 4, slot=True, decode=tight) == staging
+    assert guards.native_read_bytes(files, footers, 1000, 4, decode=tight) == \
+        staging + 2000 * 1000 * 4
+    # a backlog smaller than a chunk still lets one chunk wait
+    small = {"decode_threads": 2, "decode_backlog_bytes": 1}
+    assert guards.native_read_transient(files, footers, small) == (8 + 1 + 2) * c + 2 * scratch
+    # rust_fetch's defaults (an inline read): a decode thread per CPU and a 1 GiB
+    # backlog, so every chunk of the file can be held at once
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 4)
+    assert guards.native_read_transient(files, footers) == 20 * c + 4 * scratch
+    # never more decoding chunks than the file has
+    one = {"a": sources.Footer(100, 1, 400_000, 1000, "float", 32, 100, "fixed_size_list",
+                               "SNAPPY")}
+    assert guards.native_read_transient(files, one, tight) == c + scratch
+    # an uncompressed column decodes in place: staging only
+    raw = {"a": sources.Footer(2000, 20, 8_000_000, 1000, "float", 32, 100, "fixed_size_list",
+                               "UNCOMPRESSED")}
+    assert guards.native_read_transient(files, raw, tight) == (8 + 3 + 2) * c
+    # a smaller last row group fits beside the whole chunks when there is room
+    last = {"a": sources.Footer(1950, 20, 7_800_000, 1000, "float", 32, 100, "fixed_size_list",
+                                "SNAPPY")}
+    assert guards.native_read_transient(files, last, tight) == \
+        (8 + 2) * c + 3 * c + 200_000 + 2 * scratch
+    # big rows: the scratch is capped at 64 MiB per decode thread
+    big = {"a": sources.Footer(2_000_000, 20, 8_000_000_000, 100_000, "float", 32, 100_000,
+                               "fixed_size_list", "SNAPPY")}
+    assert guards.native_read_transient(files, big, small) == \
+        (8 + 1 + 2) * 400_000_000 + 2 * (64 << 20)
+    # chunks are charged at the footer's largest, not the column's average
+    lumpy = {"a": sources.Footer(2000, 20, 8_000_000, 1000, "float", 32, 100,
+                                 "fixed_size_list", "SNAPPY", max_chunk_bytes=500_000)}
+    assert guards.native_read_transient(files, lumpy, small) == \
+        (8 + 1 + 2) * 500_000 + 2 * scratch
+
+
+def test_footer_carries_the_largest_chunk(tmp_path):
+    """read_footer's max_chunk_bytes: the largest row group's compressed bytes of the column
+    (Snappy chunks of different sizes, so the average would be smaller)"""
+    rng = np.random.default_rng(1)
+    v = rng.standard_normal((300, 16)).astype(np.float32)
+    v[:100] = 0  # compresses far better than the rest
+    p = tmp_path / "f.parquet"
+    pq.write_table(pa.table({"emb": pa.array(list(v), pa.list_(pa.float32())),
+                             "id": pa.array(np.arange(300))}), p, compression="snappy",
+                   row_group_size=100, use_dictionary=False)
+    md = pq.read_metadata(p)
+    sizes = [md.row_group(i).column(0).total_compressed_size for i in range(md.num_row_groups)]
+    f = sources.read_footer(pafs.LocalFileSystem(), str(p), "emb")
+    assert f.max_chunk_bytes == max(sizes) > f.column_bytes / f.num_row_groups
+
+
+def _fineweb_like_args(**kw):
+    """--verify stream run args on a 32-CPU host: reader processes take their share of the
+    decode threads (``reader_pool``: split, or every process all of them)."""
+    a = run.parse_args(["--regime", "stream", "--corpus", "x", "--backend", "gpu",
+                        "--prefetch", "16", "--workers", "16", "--verify", "--k", "100",
+                        "--nq", "10000", "--csv", "x.csv"])
+    for k, v in kw.items():
+        setattr(a, k, v)
+    return a
+
+
+# synthetic, realistically sized: 1.2M rows of 1024-D fp16 in 12 Snappy row groups of 200 MB
+_BIG = sources.Footer(1_200_000, 12, 12 * 200_000_000, 1024, "halffloat", 16, 100_000, "list",
+                      "SNAPPY")
+
+
+def test_verify_guard_accepts_and_refuses_native_reads(monkeypatch):
+    """16 reader processes that may each decode on all 32 CPUs: on 100 GiB a dozen such
+    files fit (each process holds at most its file's chunks plus a page of scratch per
+    decode thread), thirty do not"""
+    monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(guards, "mem_available_bytes", lambda: 100 * 2**30)
+    args = _fineweb_like_args(reader_pool="full")
+
+    def check(n):
+        files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(n)]
+        guards.verify_memory_guard(args, files, {r.path: _BIG for r in files}, 1024, 10000, None)
+    check(12)
+    with pytest.raises(SystemExit, match="host RAM"):
+        check(30)
+
+
+def test_filtered_verify_guard_sizes_reader_shares_by_downloads(monkeypatch):
+    """a filtered run splits each file's download from its filter: more reader processes
+    than downloads, but the decode threads and backlog are shared per DOWNLOAD (as the
+    readers make their Clients), while every process is charged"""
+    monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(guards, "mem_available_bytes", lambda: 1 << 50)
+    seen = []
+    real = guards.native_read_bytes
+
+    def spy(*a, **kw):
+        seen.append(kw.get("decode"))
+        return real(*a, **kw)
+    monkeypatch.setattr(guards, "native_read_bytes", spy)
+    args = _fineweb_like_args(prefetch=4, workers=4, filter_config="f.yaml")
+    downloads, processes, _ = sources.reader_layout(4, 4, 6, split=True)
+    assert processes > downloads
+    files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(6)]
+    guards.verify_memory_guard(args, files, {r.path: _BIG for r in files}, 1024, 10000, None)
+    assert seen == [{"decode_threads": 32 // downloads,
+                     "decode_backlog_bytes": max(256 << 20, (1 << 30) // downloads)}]

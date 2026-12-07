@@ -434,16 +434,22 @@ def ring_bytes(src, n_files):
 
 
 def reader_transient_bytes(src, footers):
-    """What the reader processes hold besides the ring: nothing for dense (decoded straight into
-    the slot). For a codec column, each download holds its compressed column chunks (sparse:
-    rust_fetch's staging buffers for the chunks in flight; multivector: the fetched column) and
-    at most a block's worth of decoded data beside the slot (a block that did not fit the slot,
-    a projected sparse file's CSR arrays, multivector's pyarrow table); charged as the whole
-    compressed column plus the block. rust_fetch's staging pool keeps idle buffers across files,
-    so a sparse reader's staging can exceed one file's column; the block allowance covers it
-    for a native read, which decodes straight into the slot."""
+    """Estimate reader memory usage outside the shared-memory ring.
+
+    Dense: staging buffers for downloads, pending and active decodes, and
+    decoder scratch space, based on the largest file and per-reader decode limits.
+
+    Sparse and multivector: compressed column data plus one decoded block.
+    For native sparse reads, the block allowance covers retained staging buffers.
+    """
     if src.codec is None:
-        return 0
+        if src.reader == "process":
+            procs, cpu = src.readers, max(src.reader_pa_threads[0])
+            decode = sources.reader_decode_settings(cpu, src.downloads)
+        else:
+            procs, decode = 1, None
+        return procs * max(sources.native_dense_read_transient(f, decode)
+                           for f in footers.values())
     biggest = max(f.column_bytes for f in footers.values())
     return src.downloads * (biggest + src.max_block_bytes())
 
@@ -682,6 +688,10 @@ class NovabfChild:
                 "rust_fetch_columns": rf.get("columns"),
                 "rust_fetch_threads": rf.get("threads"),
                 "rust_fetch_chunks": rf.get("chunks"), "rust_fetch_staging_mib": rf.get("staging_mib"),
+                "rust_fetch_decode_threads": rf.get("decode_threads"),
+                "rust_fetch_backlog_mib": rf.get("backlog_mib"),
+                # rust_fetch's decode counters over the pass (peaks: since its client was made)
+                **{f"rust_fetch_{k}": v for k, v in (rec.get("decode_stats") or {}).items()},
                 "pa_io_threads": self.got.get("io_thread_count"),
                 "pa_cpu_threads": self.got.get("cpu_thread_count")})
             r = self.rows[-1]

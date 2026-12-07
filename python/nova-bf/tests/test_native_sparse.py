@@ -262,7 +262,7 @@ def test_transport_failure_switches_the_store_to_pyarrow(tmp_path, monkeypatch):
 def test_staging_pool_sized_from_the_chunks(tmp_path, monkeypatch):
     p = tmp_path / "f.parquet"
     _write(p, _sparse_col(np.random.default_rng(6), 3000))
-    nio.configure_rust_fetch(io_workers=3, chunks=2)
+    nio.configure_rust_fetch(io_workers=3, chunks=2, decode_threads=1, backlog_mib=1)
     raised = []
     real = nio._native_client
 
@@ -275,7 +275,10 @@ def test_staging_pool_sized_from_the_chunks(tmp_path, monkeypatch):
 
         def sparse_plan(self, *a, **k):
             plan = self.c.sparse_plan(*a, **k)
-            raised.append(3 * min(2, plan.num_chunks) * plan.max_chunk_bytes)
+            c, n = plan.max_chunk_bytes, plan.num_chunks
+            # downloading, waiting (the 1 MiB backlog or one chunk) and decoding (one
+            # decode thread), at most every reader's whole file
+            raised.append(min(3 * n * c, 3 * min(2, n) * c + max(1 << 20, c) + min(1, 3 * n) * c))
             return plan
 
         def raise_staging_pool_bytes(self, n):
