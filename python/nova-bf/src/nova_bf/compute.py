@@ -7668,17 +7668,22 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
     before each yield.
 
     `files` overrides the corpus listing; `max_files` limits file count.
-    Supports unfiltered configs only. Closing the iterator stops readers
-    after their current reads finish.
+    Closing the iterator stops readers after their current reads finish.
 
     Sparse files are fetched, decoded and checked as the scan does, but not
     projected into the query vocabulary: that step needs the queries, and
     it is per-file compute rather than reading.
+
+    A filtered config also reads the corpus fields its filters use, as the
+    scan's readers do (same columns, same version as the vectors, dates
+    converted), but evaluates no filter: there are no queries, and the scan
+    evaluates filters in a separate stage after the read.
     """
     vts_needed = sorted({s.vector_type for s in cfg.searches})
-    if any(s.filter is not None for s in cfg.searches):
-        raise ValueError("read_corpus reads unfiltered configs only; this one has "
-                         f"{sum(s.filter is not None for s in cfg.searches)} filtered search(es)")
+    # the fields the scan's readers fetch for the filters (see run_compute)
+    filter_cols = sorted({c for s in cfg.searches if s.filter for c in s.filter.fields()})
+    filter_users = filters_mod.filter_field_users(
+        [(s.name, s.filter) for s in cfg.searches if s.filter is not None])
     io_workers = max(1, io_workers if io_workers is not None else cfg.params.io_workers)
     _configure_rust_fetch(cfg, io_workers)
     configure_thread_pools(cfg, io_thread_count, cpu_thread_count)
@@ -7695,10 +7700,12 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
     sparse_col, multivector_col = cfg.corpus.sparse_column, cfg.corpus.multivector_column
     (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
      read_col_groups) = (
-        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col, []))
+        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
+                             filter_cols))
     rd = _CorpusRead(
         cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=sparse_col,
-        multivector_col=multivector_col, id_col=id_col, filter_cols=[], filter_users={},
+        multivector_col=multivector_col, id_col=id_col, filter_cols=filter_cols,
+        filter_users=filter_users,
         read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
         use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
         use_native_sparse=use_native_sparse,

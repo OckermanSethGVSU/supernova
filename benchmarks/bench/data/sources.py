@@ -2338,20 +2338,17 @@ class ParquetSource:
             if self.filter_job is not None:
                 from bench.data.filters import reader as filtered
                 max_rows = max(self.footers[r.path].num_rows for r in self.files)
-                offset = filtered.aligned(slot_bytes)
                 n_masks = self.filter_job.max_masks()
-                cap = filtered.mask_capacity(n_masks, max_rows)
+                # after the vectors: every possible mask of the largest file; when the
+                # readers compact, then the kept rows' file row ids (filtered.slot_layout)
+                slot_bytes, (offset, cap), keep = filtered.slot_layout(
+                    slot_bytes, n_masks, max_rows, self.filter_compact is not None)
                 self._mask_layout = (offset, cap)
-                slot_bytes = offset + cap
                 kw.update(filter_job=self.filter_job, mask_offset=offset, mask_capacity=cap)
-                if self.filter_compact is not None:
-                    # after the masks: the kept rows' file row ids (int64),
-                    # with room for every row of the largest file
-                    k_off, k_cap = filtered.aligned(slot_bytes), max(1, max_rows * 8)
-                    self._keep_layout = (k_off, k_cap)
-                    slot_bytes = k_off + k_cap
-                    kw.update(filter_compact=self.filter_compact, keep_offset=k_off,
-                              keep_capacity=k_cap)
+                if keep is not None:
+                    self._keep_layout = keep
+                    kw.update(filter_compact=self.filter_compact, keep_offset=keep[0],
+                              keep_capacity=keep[1])
             # one slot per file in flight, one for the block the consumer holds, plus the
             # consumer's overlap slots
             n_slots = min(self.window, len(self.files)) + 1 + self.extra_slots

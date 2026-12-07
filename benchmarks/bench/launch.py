@@ -191,6 +191,12 @@ def run_line(exp_rel: str, job: str, sets: list[str], launch_id: str,
             f"2>&1 | tee {remote_run_log(launch_id)}")
 
 
+def tune_reads_queries(exp: dict) -> bool:
+    """A filtered I/O tune reads the query file: its readers evaluate the per-query filters
+    and select the query rows, as the harness legs' do. The other tunes read the corpus only."""
+    return exp["modality"] == "filtered"
+
+
 def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str,
               job_args: list[str] = ()) -> str:
     """The task's `run:` script: setup, build, prewarm, node prep, then the job command
@@ -201,8 +207,8 @@ def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str
          PATHS_LINE,
          *build_lines(exp),
          *prewarm_lines(),
-         # a tune reads the corpus only: no queries to prepare
-         *([] if job == "tune" else prep.node_prep(exp)),
+         # a tune reads the corpus only: no queries to prepare (but a filtered tune's)
+         *([] if job == "tune" and not tune_reads_queries(exp) else prep.node_prep(exp)),
          RUN_BEGIN,
          run_line(exp_rel, job, sets, launch_id, job_args),
          RUN_END]
@@ -527,7 +533,8 @@ def sweep_verdict(run_dir: str) -> list[str]:
 
 def tune_verdict(run_dir: str) -> list[str]:
     """What failed in a synced I/O tune (empty means it passed): its tune.json must say exit 0
-    with a recommendation (bench tune's own exit rule)."""
+    with a recommendation (bench tune's own exit rule; filtered: one for every harness variant
+    and nova-bf search, tune.filtered_missing)."""
     try:
         t = json.load(open(os.path.join(run_dir, "tune.json")))
     except (OSError, ValueError) as exc:
@@ -535,7 +542,10 @@ def tune_verdict(run_dir: str) -> list[str]:
     out = []
     if t.get("exit") != 0:
         out.append(f"io_tune exit {t.get('exit')}")
-    if not t.get("recommended"):
+    if "variants" in t:
+        from bench import tune as tune_mod
+        out += tune_mod.filtered_missing(t)
+    elif not t.get("recommended"):
         out.append("no recommendation")
     return out
 
@@ -723,7 +733,7 @@ def launch(a) -> int:
         why = tune_mod.refusal(exp)
         if why:
             raise LaunchError(why)
-        tune_args_problem = tune_mod.launch_args_refusal(exp_rel, a.job_args)
+        tune_args_problem = tune_mod.launch_args_refusal(exp_rel, a.job_args, exp)
         if tune_args_problem:
             raise LaunchError(f"--tune-args {a.tune_args!r}: {tune_args_problem}")
     else:
@@ -774,7 +784,9 @@ def launch(a) -> int:
         # the node runs the experiment by this path: a file neither tracked nor in LOCAL_DIRS
         # would only fail there, after the node is paid for
         raise LaunchError(f"{exp_rel}: not staged (git-ignored and outside {', '.join(LOCAL_DIRS)})")
-    plan = [] if a.job == "tune" else prep.data_plan(exp, srcs)   # a tune needs no staged data
+    # a tune needs no staged data, but a filtered tune's queries (their filter values)
+    plan = ([] if a.job == "tune" and not tune_reads_queries(exp)
+            else prep.data_plan(exp, srcs))
     data_lines = [f"data {d['path']}: WOULD {d['how']} {d['source']} (dry run: not copied)"
                   for d in plan] if a.dry_run else prep.stage_data(stage, plan)
     csha = code_sha(stage)

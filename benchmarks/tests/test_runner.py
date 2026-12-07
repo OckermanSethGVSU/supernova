@@ -114,6 +114,63 @@ def test_pick_chosen_from_is_relative_to_the_results_root_for_a_relative_dir(tmp
     assert "chosen_from: sweeps/sw/20990101T000000Z_abc}" in out, out
 
 
+def test_pick_prints_the_base_systems_per_search_overrides_for_every_search(tmp_path, capsys):
+    """a variant restricted to some searches keeps only their per_search; the printed change
+    carries the base system's overrides for the other searches too, so applying it drops none"""
+    res, d, exp, variants = _sweep_dir(tmp_path)
+    for v in ("c-x-1", "c-x-2"):
+        exp["systems"][v]["per_search"] = {"s": {"io": {"files_in_flight": 2}}}
+    json.dump(exp, open(os.path.join(d, "experiment.json"), "w"))
+    full = {"s": {"io": {"files_in_flight": 2}},
+            "other": {"io": {"files_in_flight": 8}, "chosen_from": "tune/x"}}
+    for v in variants:
+        v["base_per_search"] = full
+    sw = json.load(open(os.path.join(d, "sweep.json")))
+    json.dump({**sw, "variants": variants}, open(os.path.join(d, "sweep.json"), "w"))
+    runner.sweep_table(d, exp, variants)
+    capsys.readouterr()
+    assert runner.pick(d, res) == 0
+    out = capsys.readouterr().out
+    assert ("per_search: {other: {chosen_from: tune/x, io: {files_in_flight: 8}}, "
+            "s: {io: {files_in_flight: 2}}}") in out, out
+
+
+def test_pick_of_a_searches_limited_entry_goes_into_those_searches_only(tmp_path, capsys):
+    """a winner swept only in some searches: its io (and per-search knobs) go into per_search
+    for exactly those searches, over the base's overrides there; the system-level io and
+    chosen_from stay the base's. An unrestricted entry keeps the system-level change."""
+    res, d, exp, variants = _sweep_dir(tmp_path)
+    for v, fif in (("c-x-1", 4), ("c-x-2", 8)):
+        exp["systems"][v]["io"] = {"files_in_flight": fif, "gets": 64}
+    json.dump(exp, open(os.path.join(d, "experiment.json"), "w"))
+    base_ps = {"s": {"io": {"part_mib": 8}}, "other": {"io": {"files_in_flight": 2}}}
+    for v, fif in zip(variants, (4, 8)):
+        v.update(setting={"io.files_in_flight": fif}, searches=["s"], base_per_search=base_ps,
+                 base_values={"io.files_in_flight": 16, "chosen_from": "old/run"})
+    sw = json.load(open(os.path.join(d, "sweep.json")))
+    json.dump({**sw, "variants": variants}, open(os.path.join(d, "sweep.json"), "w"))
+    runner.sweep_table(d, exp, variants)
+    capsys.readouterr()
+    assert runner.pick(d, res) == 0
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if x.startswith("    c: {"))
+    assert "io: {files_in_flight: 16, gets: 64}" in line, line                  # the base's
+    assert ("per_search: {other: {io: {files_in_flight: 2}}, s: {chosen_from: "
+            "sweeps/sw/20990101T000000Z_abc, io: {files_in_flight: 4, part_mib: 8}}}") in line
+    assert line.endswith("chosen_from: old/run}"), line
+    # unrestricted: the system-level change, as before
+    for v in variants:
+        for k in ("searches", "base_values", "base_per_search"):
+            v.pop(k)
+    json.dump({**sw, "variants": variants}, open(os.path.join(d, "sweep.json"), "w"))
+    runner.sweep_table(d, exp, variants)
+    capsys.readouterr()
+    assert runner.pick(d, res) == 0
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("    c: {"))
+    assert "io: {files_in_flight: 4, gets: 64}" in line and "per_search" not in line
+    assert line.endswith("chosen_from: sweeps/sw/20990101T000000Z_abc}"), line
+
+
 def test_local_dirty_status_covers_novabf_and_textscan(monkeypatch):
     """the manifest's dirty check asks git about python/nova-bf (and textscan for
     filtered), not only benchmarks."""
@@ -249,8 +306,8 @@ def test_an_io_placeholder_points_at_the_io_sweeps(name):
     e = E.load(E.path_of(name))
     hint = runner.io_hint(e, ["io.files_in_flight = 'TODO'"])
     assert "an io sweep over io.*" in hint and "--pick" in hint
-    # the read-only I/O tune is offered for every modality it does not refuse (filtered)
-    assert ("`bench tune EXPERIMENT`" in hint) is (e["modality"] != "filtered")
+    # the read-only I/O tune is offered for every modality (it refuses none)
+    assert "`bench tune EXPERIMENT`" in hint
     assert runner.io_hint(e, ["queries.nq = 'TODO'"]) == ""
 
 

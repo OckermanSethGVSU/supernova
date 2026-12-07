@@ -19,8 +19,9 @@ CB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX = os.path.join(CB, "tests", "fixtures", "experiments")
 
 
-def bench(*args, timeout=900):
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "2", "HARNESS_NO_IMDS": "1"}
+def bench(*args, timeout=900, env_extra=None):
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "2", "HARNESS_NO_IMDS": "1",
+           **(env_extra or {})}
     return subprocess.run([sys.executable, "-m", "bench", *args], cwd=CB, capture_output=True,
                           text=True, timeout=timeout, env=env)
 
@@ -43,8 +44,11 @@ def _tail(line, flag):
 def _dry(path, *extra):
     p = bench("tune", path, "--dry-run", *extra)
     assert p.returncode == 0, p.stderr
-    line = p.stdout.splitlines()[-1].split()
-    return line[line.index("bench.data.io_tune") + 1:]
+    # the command line (a filtered dry run adds its size line after it)
+    line = next(x for x in p.stdout.splitlines() if " -m bench.data.io_tune" in x).split()
+    i = next(i for i, x in enumerate(line) if x in ("bench.data.io_tune",
+                                                    "bench.data.io_tune_filtered"))
+    return line[i + 1:]
 
 
 @pytest.mark.slow
@@ -138,9 +142,6 @@ def test_io_todos_are_what_it_tunes_other_todos_and_modalities_are_refused():
     assert _tail(tail, "--prefetch") == ["4", "8", "16", "32"] and "--point" not in tail
     p = bench("tune", E.path_of("dense_coyo"), "--dry-run", "--set", "queries.nq=TODO")
     assert p.returncode == 2 and "queries.nq" in p.stderr
-    # filtered is still refused, with the io sweep to run instead
-    p = bench("tune", E.path_of("filtered_structured"), "--dry-run")
-    assert p.returncode == 2 and "not tuned here" in p.stderr and "filter_threads" in p.stderr, p.stderr
     p = bench("tune", os.path.join(FIX, "sweep_sparse.yaml"), "--dry-run")
     assert p.returncode == 2 and "sweep file" in p.stderr
 
@@ -158,10 +159,229 @@ def test_sparse_and_multivector_are_tuned_on_their_own_read_path():
         assert _tail(tail, "--prefetch") == grid and _tail(tail, "--point") == ["4", "512", "16"]
         assert _tail(tail, "--novabf-config")[0].endswith(
             os.path.basename(exp["systems"]["novabf"]["knobs"]["config"])), name
-    # bench run's io placeholder hint now offers the tune for these too, never for filtered
+    # bench run's io placeholder hint offers the tune for every modality
     from bench import runner
-    for m, offered in (("sparse", True), ("multivector", True), ("dense", True), ("filtered", False)):
-        assert ("bench tune EXPERIMENT" in runner.io_hint({"modality": m}, ["io.gets"])) is offered
+    for m in ("sparse", "multivector", "dense", "filtered"):
+        assert "bench tune EXPERIMENT" in runner.io_hint({"modality": m}, ["io.gets"]), m
+
+
+def test_filtered_is_tuned_per_reader_filter_work_variant(tmp_path):
+    """io_tune_filtered with the harness legs' filter config, query file and one --variant per
+    (search, filter work) its harness systems run (nova-bf left out: it filters in its scan);
+    files in flight x DuckDB threads, GETs and part size fixed (the TODO io gets the defaults);
+    nova-bf's config per search; nothing written on a dry run"""
+    path = E.path_of("filtered_structured")
+    dummy = ("--set", "corpus.path=s3://DUMMY/c/")
+    p = bench("tune", path, "--dry-run", *dummy, "--results", str(tmp_path))
+    assert p.returncode == 0, p.stderr
+    assert "-m bench.data.io_tune_filtered " in p.stdout
+    tail = _dry(path, *dummy)
+    exp = E.load(path)
+    assert "--modality" not in tail
+    assert T.filter_variants(exp) == {
+        "structured_per_query:bitmap": ["cuvs_bitmap@structured_per_query"],
+        "structured_per_query:bitmap:union:queries": ["cuvs_union@structured_per_query"],
+        "structured_fixed:bitmap": ["cuvs_bitmap@structured_fixed"],
+        "structured_fixed:gather": ["cuvs_gather@structured_fixed",
+                                    "faiss_gather@structured_fixed"]}
+    variants = [tail[i + 1] for i, x in enumerate(tail) if x == "--variant"]
+    assert variants == list(T.filter_variants(exp))
+    assert _tail(tail, "--prefetch") == ["4", "8", "16", "32"] and "--point" not in tail
+    assert _tail(tail, "--conc") == [str(T.FILTERED_CONC)]
+    assert _tail(tail, "--part-mib") == [str(T.FILTERED_PART_MIB)]
+    assert _tail(tail, "--filter-threads") == [str(x) for x in T.FILTER_THREADS_GRID]
+    assert _tail(tail, "--filter-config")[0].endswith(os.path.join("configs", "filter.yaml"))
+    assert _tail(tail, "--query-file") == [L._x(exp["queries"]["path"])]
+    cfgs = [tail[i + 1] for i, x in enumerate(tail) if x == "--novabf-search-config"]
+    assert [c.split("=")[0] for c in cfgs] == ["structured_per_query", "structured_fixed"]
+    assert not os.listdir(tmp_path)
+    # the experiment's own io values, once set, are the fixed GETs and part size, and its point
+    tail = _dry(path, *dummy, "--set", "io.files_in_flight=8", "--set", "io.gets=256",
+                "--set", "io.part_mib=8")
+    assert _tail(tail, "--conc") == ["256"] and _tail(tail, "--part-mib") == ["8"]
+    assert _tail(tail, "--point") == ["8", "256", "8"]
+    # `-- --variant` chooses the variants instead of adding to them
+    tail = _dry(path, *dummy, "--", "--variant", "structured_fixed:gather")
+    assert [tail[i + 1] for i, x in enumerate(tail) if x == "--variant"] == [
+        "structured_fixed:gather"]
+    # its flags are checked as io_tune_filtered's, against the experiment, before a node starts
+    rel = os.path.relpath(path, CB)
+    exp_d = E.load(path)
+    assert T.launch_args_refusal(rel, ["--", "--filter-threads", "auto", "2"], exp_d) is None
+    assert "not valid flags" in T.launch_args_refusal(rel, ["--", "--filter-threads", "2"])
+    for bad, want in ((["--variant", "nope:bitmap"],
+                       "no harness system of this experiment runs filter search 'nope'"),
+                      (["--variant=structured_per_query:gather"], "static filters only"),
+                      (["--variant", "structured_per_query:bitmap:x"], "not valid"),
+                      (["--nq", "5"], "takes --nq from queries.nq"),
+                      (["--novabf-search-config", "nope=x.yaml"], "no search of the experiment"),
+                      (["--novabf-search-config", "structured_fixed=missing.yaml"],
+                       "no such file"),
+                      (["--config", "x.yaml"], "not valid")):
+        why = T.launch_args_refusal(rel, ["--", *bad], exp_d)
+        assert why and want in why, (bad, why)
+    # a search of another experiment's filter config: no system here runs it
+    tpath = E.path_of("filtered_text")
+    why = T.launch_args_refusal(os.path.relpath(tpath, CB),
+                                ["--", "--variant", "structured_fixed:gather"], E.load(tpath))
+    assert why and "no harness system of this experiment runs filter search " \
+        "'structured_fixed'" in why, why
+    # nor a search only nova-bf runs
+    exp_nb = E.load(path)
+    exp_nb["searches"][1]["systems"] = ["novabf"]
+    assert "runs filter search 'structured_fixed'" in T.filtered_args_problem(
+        exp_nb, ["--variant", "structured_fixed:gather"])
+    # `--variant=X` (and an abbreviation) chooses the variants too
+    assert T.given_variants(["--variant=structured_fixed:gather"]) == ["structured_fixed:gather"]
+    assert T.given_variants(["--varia", "structured_fixed:gather"]) == ["structured_fixed:gather"]
+    tail = _dry(path, *dummy, "--", "--variant=structured_fixed:gather")
+    assert "--variant" not in tail[:tail.index("--variant=structured_fixed:gather")]
+    # bench tune refuses the same before running
+    p = bench("tune", path, "--dry-run", *dummy, "--results", str(tmp_path), "--", "--nq", "5")
+    assert p.returncode == 2 and "takes --nq from queries.nq" in p.stderr
+    # the dry run sizes the grid up front
+    assert "size: 4 variant(s) x up to 20 settings = up to 80 harness settings, + up to 8 " \
+        "nova-bf settings" in bench("tune", path, "--dry-run", *dummy, "--results",
+                                    str(tmp_path)).stdout
+
+
+def test_the_filtered_yaml_change_maps_each_pick_onto_its_systems_searches():
+    """every variant's pick on each system@search running it, nova-bf's own pick per search,
+    all as per_search overrides (io + filter_threads; nova-bf io only), with chosen_from"""
+    exp = E.load(E.path_of("filtered_structured"))
+
+    def v(name, work, fif, th, slots=None):
+        rec = {"prefetch": slots or fif, "workers": fif, "conc": 1024, "part_mib": 16,
+               "filter_threads": th, "threads_auto": False, "downloads": fif,
+               "readers": fif + (fif + 1) // 2}
+        return {"variant": name, "work": work, "recommended": rec}
+    vs = [v("structured_per_query:bitmap", "bitmap", 8, 4),
+          v("structured_per_query:bitmap:union:queries", "bitmap+union", 16, 2),
+          v("structured_fixed:bitmap", "bitmap", 4, 2),
+          v("structured_fixed:gather", "gather", 8, 1)]
+    nb = [{"search": "structured_per_query", "recommended": {"io_workers": 6, "conc": 512,
+                                                             "part_mib": 16}},
+          {"search": "structured_fixed", "recommended": None, "error": "boom"}]
+    txt = T.filtered_yaml_change(exp, vs, nb, "tune/x")
+    io8 = "io: {files_in_flight: 8, window_per_reader: 1, gets: 1024, part_mib: 16}"
+    assert "  systems:" in txt and "      per_search:" in txt
+    assert (f"        structured_per_query: {{{io8}, filter_threads: 4, chosen_from: tune/x}}"
+            in txt)
+    assert ("        structured_fixed: {io: {files_in_flight: 4, window_per_reader: 1, gets: 1024, "
+            "part_mib: 16}, filter_threads: 2, chosen_from: tune/x}") in txt
+    # cuvs_bitmap runs two variants (one per search): both overrides under its one entry
+    blk = txt[txt.index("    cuvs_bitmap:"):]
+    blk = blk[:blk.index("    cuvs_union:")] if "    cuvs_union:" in blk else blk
+    assert blk.count("structured_") == 2
+    # one variant, two systems
+    assert txt.count(f"structured_fixed: {{{io8}, filter_threads: 1, chosen_from: tune/x}}") == 2
+    assert ("        structured_per_query: {io: {files_in_flight: 6, gets: 512, part_mib: 16}, "
+            "chosen_from: tune/x}") in txt
+    assert "nova-bf, filter search structured_fixed: no recommendation (boom)" in txt
+    assert "-> cuvs_gather@structured_fixed, faiss_gather@structured_fixed" in txt
+    assert "files_in_flight + ceil(files_in_flight / 2) reader processes" in txt
+    assert "= reader processes" not in txt
+    # a ring that is not a whole window per download has no io: form
+    vs[0]["recommended"]["prefetch"] = 12
+    assert "NOT EXPRESSIBLE: 12 ring slots over 8 downloads" in T.filtered_yaml_change(
+        exp, vs, nb, "x")
+    # a system that sets filter_threads itself was swept anyway: said so
+    exp["systems"]["cuvs_gather"]["knobs"]["filter_threads"] = 3
+    assert ("NOTE: systems.cuvs_gather sets filter_threads: 3 for every search"
+            in T.filtered_yaml_change(exp, vs, nb, "x"))
+
+
+def test_novabfs_pick_goes_to_every_search_name_using_its_filter_search():
+    """nova-bf is tuned per filter search, but per_search is keyed by the experiment's search
+    names: a search named differently from its filter search, and two searches sharing one,
+    each get the pick under their own name"""
+    exp = E.load(E.path_of("filtered_structured"))
+    pq, fx = exp["searches"]
+    pq["name"] = "pq_renamed"
+    exp["searches"].append({**fx, "name": "fixed_again", "systems": ["novabf"]})
+    nb = [{"search": "structured_per_query", "recommended": {"io_workers": 6, "conc": 512,
+                                                             "part_mib": 16}},
+          {"search": "structured_fixed", "recommended": {"io_workers": 4, "conc": 512,
+                                                         "part_mib": 16}}]
+    txt = T.filtered_yaml_change(exp, [], nb, "tune/x")
+    blk = txt[txt.index("    novabf:"):]
+    assert ("        pq_renamed: {io: {files_in_flight: 6, gets: 512, part_mib: 16}, "
+            "chosen_from: tune/x}") in blk
+    for name in ("structured_fixed", "fixed_again"):
+        assert (f"        {name}: {{io: {{files_in_flight: 4, gets: 512, part_mib: 16}}, "
+                "chosen_from: tune/x}") in blk
+    assert "        structured_per_query:" not in blk
+    assert "-> novabf@structured_fixed, novabf@fixed_again" in txt
+
+
+def test_a_tune_where_only_novabf_runs_is_not_refused(tmp_path):
+    """no harness variant (every search nova-bf only): its per-search configs make it a tune"""
+    exp = E.load(E.path_of("filtered_structured"))
+    for s in exp["searches"]:
+        s["systems"] = ["novabf"]
+    assert T.filter_variants(exp) == {}
+    assert T.filtered_args_problem(exp, []) is None
+    # a given config that does not exist is still refused
+    assert "no such file" in T.filtered_args_problem(
+        exp, ["--novabf-search-config", f"structured_fixed={tmp_path / 'none.yaml'}"])
+
+
+def test_a_filtered_tune_is_complete_only_with_every_pick(tmp_path):
+    """bench tune's exit code and bench launch's verdict follow one rule (filtered_missing):
+    every harness variant and every nova-bf search has a recommendation"""
+    from bench import launch as LA
+    t = {"exit": 0, "variants": [{"variant": "a", "recommended": {"x": 1}},
+                                 {"variant": "b", "recommended": None}],
+         "novabf_searches": [{"search": "s", "recommended": None}]}
+    assert T.filtered_missing(t) == ["no recommendation for b",
+                                     "no recommendation for nova-bf, search s"]
+    json.dump(t, open(tmp_path / "tune.json", "w"))
+    assert LA.tune_verdict(str(tmp_path)) == T.filtered_missing(t)
+    t["variants"][1]["recommended"] = t["novabf_searches"][0]["recommended"] = {"x": 1}
+    json.dump(t, open(tmp_path / "tune.json", "w"))
+    assert LA.tune_verdict(str(tmp_path)) == [] == T.filtered_missing(t)
+
+
+@pytest.mark.slow
+def test_io_tune_on_cpu_for_filtered(tmp_path):
+    """the procedure on the filtered fixture: network ceiling, the filtered harness reader per
+    variant of its systems over files in flight x DuckDB threads, nova-bf's own read of each
+    search's vectors and filter fields over the io settings, the per-search overrides; nothing
+    edited"""
+    import csv
+    f = os.path.join(FIX, "filtered.yaml")
+    before = _md5(f)
+    # its cleanup looks in a private directory, and no cgroup is made (none at that parent)
+    os.makedirs(tmp_path / "shm")
+    p = bench("tune", f, "--max-files", "4", "--rounds", "2", "--results", str(tmp_path), "--",
+              "--prefetch", "1", "2", "--conc", "8", "--part-mib", "1", "--warmup-files", "1",
+              "--filter-threads", "1", "--seed", "3",
+              env_extra={"BENCH_TUNE_SHM_DIR": str(tmp_path / "shm"),
+                         "BENCH_TUNE_CGROUP_PARENT": str(tmp_path / "no-cgroup")})
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]
+    assert _md5(f) == before
+    run, = glob.glob(str(tmp_path / "tune" / "s4_filtered" / "*"))
+    rec = json.load(open(os.path.join(run, "tune.json")))
+    assert rec["modality"] == "filtered" and rec["ceiling_GBps"] > 0 and rec["missing"] == []
+    assert [v["variant"] for v in rec["variants"]] == ["filtered_text:bitmap", "static_struct:bitmap"]
+    assert all(v["recommended"] for v in rec["variants"])
+    assert [n["search"] for n in rec["novabf_searches"]] == ["filtered_text", "static_struct"]
+    # the grid (files in flight 1, 2) plus the experiment's own io point
+    assert all(n["recommended"] and len(n["table"]) == 3 for n in rec["novabf_searches"])
+    assert rec["variant_systems"]["filtered_text:bitmap"] == ["masked_bitmap@filtered_text",
+                                                              "masked_files@filtered_text"]
+    assert rec["plan"] and rec["plan"][0].startswith("PLAN: 6 harness settings")
+    md = open(os.path.join(run, "tune.md")).read()
+    for want in ("(filtered: read-only I/O tune with the filtered readers' filter work",
+                 "threads dl/procs", "per-file phase seconds", "bound: ", "RECOMMENDED (",
+                 "RECOMMENDED (nova-bf, filtered_text)", "READ ONLY, NO FILTER EVALUATION",
+                 "YAML change", "    masked_bitmap:", "      per_search:", "    novabf:"):
+        assert want in md, want
+    rows = list(csv.DictReader(open(os.path.join(run, "sweep.csv"))))
+    assert {r["system"] for r in rows} == {"harness", "novabf"}
+    assert all(not r.get("error") and r["fallbacks"] == "0" for r in rows)
+    assert len({r["rows"] for r in rows}) == 1
+    assert glob.glob(os.path.join(run, "novabf_filtered_text", "novabf_*.log"))
 
 
 def test_bench_run_points_dense_io_placeholders_at_tune(tmp_path):

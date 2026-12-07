@@ -13,7 +13,8 @@ Dense and sparse columns go through rust_fetch's native dense / sparse
 read (`rust_fetch_dense` / `rust_fetch_sparse`); multivector columns through
 rust_fetch's column download and pyarrow decode (`rust_fetch_columns`), then
 nova-bf's own decode, as the scan reads them. Sparse files are not projected into the query vocabulary
-(no queries are loaded).
+(no queries are loaded). A filtered config also reads the fields its
+filters use, as the scan's readers do, without evaluating any filter.
 
 Runs an untimed warm-up followed by timed passes. In stepped mode,
 each `pass` command on stdin triggers one timed pass until `end`,
@@ -119,6 +120,8 @@ def main(argv=None):
               "io_thread_count": pa.io_thread_count(), "cpu_thread_count": pa.cpu_count(),
               "corpus": cfg.corpus.path, "vector_types": vts, "column": col,
               "id_column": cfg.corpus.id_column,
+              "filter_fields": sorted({c for s in cfg.searches if s.filter
+                                       for c in s.filter.fields()}),
               "io_workers_resolved": nio._NATIVE_READERS["io_workers"]})
     # untimed: connections, client, pools (with no warm-up files it still applies the settings)
     one_pass(cfg, files[:a.warmup_files])

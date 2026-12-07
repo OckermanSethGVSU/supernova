@@ -276,6 +276,7 @@ def resolve(name: str, entry) -> dict:
         raise SystemError_(f"systems.{name}: {sysname} has no preset {preset!r} "
                            f"(presets: {sorted(spec.presets)})")
     chosen_from = entry.pop("chosen_from", None)
+    per_search = entry.pop("per_search", None)
     # the system's own io (`io:`, e.g. its I/O sweep's winner) over the experiment's `io:`; a
     # sweep variant's grid io (sweep_io, set by bench sweep) over both
     own_io = check_sweep_io(entry.pop("io", None), f"systems.{name}.io")
@@ -296,6 +297,54 @@ def resolve(name: str, entry) -> dict:
            "knobs": knobs, "chosen_from": chosen_from}
     if io:
         out["io"] = io   # overlaid on the experiment's io for this system's legs (leg.leg_io)
+    ps = check_per_search(spec, per_search, f"systems.{name}.per_search")
+    if ps:
+        out["per_search"] = ps   # overlaid per search (bench/experiment.py system_for_search)
+    return out
+
+
+# What a system may set for one search only (`per_search: {SEARCH: {...}}`): its I/O and the
+# filter readers' DuckDB threads. Each system runs each search at its own best measured setting
+# (bench tune measures them per search), so these may differ between the searches a system
+# runs. `chosen_from` names where that search's values were measured.
+PER_SEARCH_KNOBS = ("filter_threads",)
+PER_SEARCH_KEYS = ("io", "chosen_from", *PER_SEARCH_KNOBS)
+
+
+def check_per_search(spec: SystemSpec, ps, where: str) -> dict | None:
+    """A system's `per_search` block on its own: {search: {io, filter_threads, chosen_from}},
+    each entry non-empty, its io keys as `io:`'s, its knobs ones the system has. What needs the
+    whole experiment (the search names, knobs that shadow an io key, the io keys a nova-bf
+    config takes) is checked by bench/experiment.py validate."""
+    if ps is None:
+        return None
+    if not isinstance(ps, dict) or not ps:
+        raise SystemError_(f"{where}: a mapping of search name -> {{{', '.join(PER_SEARCH_KEYS)}}}")
+    out = {}
+    for search, o in ps.items():
+        w = f"{where}.{search}"
+        if not isinstance(search, str) or not isinstance(o, dict) or not o:
+            raise SystemError_(f"{w}: a non-empty mapping of {list(PER_SEARCH_KEYS)}")
+        bad = set(o) - set(PER_SEARCH_KEYS)
+        if bad:
+            raise SystemError_(f"{w}: unknown key(s) {sorted(bad)} (per search: "
+                               f"{list(PER_SEARCH_KEYS)})")
+        o = dict(o)
+        if "io" in o:
+            o["io"] = check_sweep_io(o["io"], f"{w}.io")
+            if spec.kind == "novabf" and "window_per_reader" in o["io"]:
+                raise SystemError_(f"{w}.io.window_per_reader: harness systems only (nova-bf's "
+                                   "window is always 2 x io_workers)")
+        for k in PER_SEARCH_KNOBS:
+            if k not in o:
+                continue
+            if k not in spec.knobs:
+                why = " (it does no filter work in its readers)" if k == "filter_threads" else ""
+                raise SystemError_(f"{w}.{k}: {spec.name} has no knob {k!r}{why}")
+            o[k] = check_knob(spec, k, o[k], where=f"{w}.{k}")
+        if "chosen_from" in o and not isinstance(o["chosen_from"], str):
+            raise SystemError_(f"{w}.chosen_from: a string, not {o['chosen_from']!r}")
+        out[search] = o
     return out
 
 

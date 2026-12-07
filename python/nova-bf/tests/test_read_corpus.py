@@ -152,11 +152,37 @@ def test_a_reader_failure_is_raised(tmp_path):
         list(compute.read_corpus(_cfg(root)))
 
 
-def test_unfiltered_only(tmp_path):
+def test_a_filtered_config_reads_the_filter_fields_too(tmp_path, monkeypatch):
+    """as the scan's readers: the vectors through the native dense read, then the filter fields
+    through the native column fetch pinned to that read's version; no filter is evaluated"""
+    rng = np.random.default_rng(5)
+    root = tmp_path / "c"
+    root.mkdir()
+    for i, n in enumerate(SIZES):
+        pq.write_table(pa.table({
+            "emb": pa.array(list(rng.standard_normal((n, 8), dtype=np.float32)),
+                            pa.list_(pa.float32())),
+            "x": [("a", "b")[r % 2] for r in range(n)],
+            "y": list(range(n)), "unused": [0.5] * n}),
+            str(root / f"f{i:02d}.parquet"), row_group_size=10)
+    fetched = []
+    real_fetch = nio.Store.read_columns_fetched
+    monkeypatch.setattr(nio.Store, "read_columns_fetched",
+                        lambda self, p, cols, **kw: fetched.append((cols, kw.get("etag")))
+                        or real_fetch(self, p, cols, **kw))
+    cfg = _cfg(root, filter={"must": [{"field": "x", "match": "a"},
+                                      {"field": "y", "range": {"gte": 2}}]})
+    got = list(compute.read_corpus(cfg))
+    assert [n for _g, _f, n in got] == SIZES
+    assert [c for c, _e in fetched] == [["x", "y"]] * len(SIZES)
+    assert all(e is not None for _c, e in fetched)          # pinned to the dense read's version
+
+
+def test_a_filtered_field_the_corpus_lacks_is_named(tmp_path):
     root = _corpus(tmp_path / "c")
     cfg = _cfg(root, filter={"must": [{"field": "x", "match": "a"}]})
-    with pytest.raises(ValueError, match="unfiltered configs only"):
-        compute.read_corpus(cfg)
+    with pytest.raises(RuntimeError, match=r"filter field\(s\) `x`.*absent"):
+        list(compute.read_corpus(cfg))
 
 
 def _sparse_mv_corpus(root, sizes=SIZES):

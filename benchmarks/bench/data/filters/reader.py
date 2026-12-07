@@ -144,6 +144,20 @@ def aligned(n: int, a: int = MASK_ALIGN) -> int:
     return -(-int(n) // a) * a
 
 
+def slot_layout(block_bytes: int, n_masks: int, max_rows: int, compact: bool):
+    """A filtered ring slot: the vectors, then (aligned) room for ``n_masks`` masks of a
+    ``max_rows``-row file, then, when the readers compact, (aligned) room for every row's
+    file row id (int64). Returns (slot bytes, (mask offset, capacity), (keep offset, capacity)
+    or None)."""
+    m_off = aligned(block_bytes)
+    m_cap = mask_capacity(n_masks, max_rows)
+    end = m_off + m_cap
+    if not compact:
+        return end, (m_off, m_cap), None
+    k_off, k_cap = aligned(end), max(1, max_rows * 8)
+    return k_off + k_cap, (m_off, m_cap), (k_off, k_cap)
+
+
 def evaluate(flt: dfm.DuckFilter, table: pa.Table, stats=None, rec=None):
     """Run the filter on one file's table. Returns (masks (m, nb), info without the masks)."""
     t0 = now()

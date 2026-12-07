@@ -501,3 +501,176 @@ def test_a_mode_sweep_drops_inherited_knobs_its_mode_refuses():
     raw3 = {"systems": {"spare": {"system": "spare", "preset": "released_dot"}},
             "sweep": {"system": "spare", "grid": {"spare_max_mib": [1024]}}}
     assert E.sweep_variants(raw3, "x.yaml")[0]["systems"]["spare-spare_max_mib-1024"]["spare_max_mib"] == 1024
+
+
+# ---------------------------------------------------------------------------------------------
+# per-search overrides: each system runs each search at its own best measured setting
+# ---------------------------------------------------------------------------------------------
+def _structured(**systems_over):
+    """filtered_structured's raw experiment with its io filled in and some systems changed."""
+    path = E.path_of("filtered_structured")
+    raw = E.load_raw(path)
+    raw["io"] = {**raw["io"], "files_in_flight": 4, "gets": 512, "part_mib": 16}
+    here = os.path.dirname(path)
+    for k, v in systems_over.items():
+        if isinstance(v, dict) and isinstance(v.get("config"), str):
+            v = {**v, "config": os.path.normpath(os.path.join(here, v["config"]))}
+        raw["systems"][k] = v
+    return raw, path
+
+
+def test_a_per_search_override_reaches_only_that_searchs_legs(tmp_path):
+    """io and filter_threads of one search: the harness flags, the recorded knobs and
+    chosen_from of that search's legs; the other search keeps the system's own; nova-bf's io
+    reaches its ${NOVABF_*} env"""
+    from bench import leg as L
+    raw, path = _structured(
+        cuvs_bitmap={"system": "cuvs", "filter_mode": "bitmap", "filter_threads": 3,
+                     "chosen_from": "tune/x/shared",
+                     "per_search": {"structured_per_query": {
+                         "io": {"files_in_flight": 8, "gets": 1024}, "filter_threads": 2,
+                         "chosen_from": "tune/x/a"}}},
+        novabf={"system": "novabf", "config": "../novabf/fineweb_filtered_k1000.yaml",
+                "per_search": {"structured_fixed": {"io": {"files_in_flight": 6,
+                                                          "part_mib": 8}}}})
+    e = E.finish(raw, path)
+    pq_ = L.plan(e, "structured_per_query", "cuvs_bitmap", 1, str(tmp_path))
+    fx = L.plan(e, "structured_fixed", "cuvs_bitmap", 1, str(tmp_path))
+
+    def flag(spec, f):
+        return spec["argv"][spec["argv"].index(f) + 1]
+    assert (flag(pq_, "--workers"), flag(pq_, "--prefetch"), flag(pq_, "--range-concurrency"),
+            flag(pq_, "--filter-threads")) == ("8", "8", "1024", "2")
+    assert (flag(fx, "--workers"), flag(fx, "--range-concurrency"),
+            flag(fx, "--filter-threads")) == ("4", "512", "3")
+    assert pq_["knobs"]["filter_threads"] == 2 and pq_["chosen_from"] == "tune/x/a"
+    assert fx["knobs"]["filter_threads"] == 3 and fx["chosen_from"] == "tune/x/shared"
+    nb = L.plan(e, "structured_fixed", "novabf", 1, str(tmp_path))
+    assert (nb["env_add"]["NOVABF_IO_WORKERS"], nb["env_add"]["NOVABF_RUST_FETCH_CONC"],
+            nb["env_add"]["NOVABF_RUST_FETCH_PART_MIB"]) == ("6", "512", "8")
+    nb2 = L.plan(e, "structured_per_query", "novabf", 1, str(tmp_path))
+    assert nb2["env_add"]["NOVABF_IO_WORKERS"] == "4"
+    # the summary's knobs column is per search too
+    from bench.report import summary
+    assert summary._search_knobs(e, "cuvs_bitmap", "structured_per_query")["filter_threads"] == 2
+    assert summary._search_knobs(e, "cuvs_bitmap", "structured_fixed")["filter_threads"] == 3
+    # and so is its io column: the io each search's legs ran with
+    io_pq = summary._search_io(e, "cuvs_bitmap", "structured_per_query")
+    io_fx = summary._search_io(e, "cuvs_bitmap", "structured_fixed")
+    assert (io_pq["files_in_flight"], io_pq["gets"], io_pq["part_mib"]) == (8, 1024, 16)
+    assert (io_fx["files_in_flight"], io_fx["gets"]) == (4, 512)
+    assert summary._search_io(e, "novabf", "structured_fixed")["part_mib"] == 8
+    assert "io" in summary.COLS
+
+
+def test_the_summary_io_column_shows_what_each_leg_used(tmp_path):
+    """nova-bf: only the io keys that reach it (no window_per_reader); a harness knob that
+    pins a flag in the io value's place: the knob's value"""
+    from bench.report import summary
+    raw, path = _structured(
+        cuvs_gather={"system": "cuvs", "filter_mode": "gather", "prefetch": 3},
+        novabf={"system": "novabf", "config": NB_CFG})
+    raw["io"]["window_per_reader"] = 2
+    e = E.finish(raw, path)
+    nb = summary._search_io(e, "novabf", "structured_fixed")
+    assert "window_per_reader" not in nb and nb["files_in_flight"] == 4
+    g = summary._search_io(e, "cuvs_gather", "structured_fixed")
+    # --prefetch is the knob's; --workers still takes files_in_flight; the window is moot
+    assert g["prefetch (knob)"] == 3 and g["files_in_flight"] == 4
+    assert "window_per_reader" not in g
+    assert summary._search_io(e, "cuvs_bitmap", "structured_fixed")["window_per_reader"] == 2
+
+
+NB_CFG = "../novabf/fineweb_filtered_k1000.yaml"
+
+
+@pytest.mark.parametrize("entry,msg", [
+    ({"system": "cuvs", "filter_mode": "bitmap",
+      "per_search": {"nope": {"filter_threads": 2}}}, "no search named 'nope'"),
+    ({"system": "cuvs", "filter_mode": "bitmap",
+      "per_search": {"structured_per_query": {"workers": 2}}}, r"unknown key\(s\) \['workers'\]"),
+    ({"system": "cuvs", "filter_mode": "bitmap",
+      "per_search": {"structured_per_query": {}}}, "non-empty mapping"),
+    ({"system": "cuvs", "filter_mode": "bitmap",
+      "per_search": {"structured_per_query": {"io": {"prefetch": 2}}}},
+     "per_search.structured_per_query.io"),
+    ({"system": "cuvs", "filter_mode": "bitmap", "workers": 4,
+      "per_search": {"structured_per_query": {"io": {"files_in_flight": 8}}}}, "shadowed by"),
+    ({"system": "novabf", "config": NB_CFG,
+      "per_search": {"structured_fixed": {"filter_threads": 2}}}, "does no filter work"),
+    ({"system": "novabf", "config": NB_CFG,
+      "per_search": {"structured_fixed": {"io": {"read_mode": "native"}}}},
+     "does not reach nova-bf"),
+    ({"system": "novabf", "config": NB_CFG,
+      "per_search": {"structured_fixed": {"io": {"window_per_reader": 2}}}},
+     "harness systems only"),
+])
+def test_per_search_overrides_are_refused_where_they_do_not_apply(entry, msg):
+    name = "cuvs_bitmap" if entry["system"] == "cuvs" else "novabf"
+    raw, path = _structured(**{name: entry})
+    with pytest.raises(E.ExperimentError, match=msg):
+        E.finish(raw, path)
+
+
+def test_a_per_search_override_for_a_search_the_system_skips_is_refused():
+    raw, path = _structured(faiss_gather={"system": "faiss", "filter_mode": "gather",
+                                          "per_search": {"structured_per_query":
+                                                         {"filter_threads": 2}}})
+    with pytest.raises(E.ExperimentError, match="does not run in search 'structured_per_query'"):
+        E.finish(raw, path)
+
+
+def test_filter_threads_per_search_is_for_filtered_experiments_only():
+    with pytest.raises(E.ExperimentError, match="no knob 'filter_threads'|filtered experiment"):
+        _v(systems={"cpu": {"system": "cpu", "per_search": {"x": {"filter_threads": 2}}}},
+           search_name="x")
+
+
+def test_per_search_io_covers_an_io_todo_only_when_every_leg_has_it():
+    e = {"io": {"files_in_flight": "TODO", "gets": 4, "part_mib": 1},
+         "searches": [{"name": "s1", "systems": ["a", "b"]}, {"name": "s2", "systems": ["a"]}],
+         "systems": {"a": {"per_search": {"s1": {"io": {"files_in_flight": 2}},
+                                          "s2": {"io": {"files_in_flight": 3}}}},
+                     "b": {"io": {"files_in_flight": 4}}}}
+    assert E.placeholders(e) == []
+    del e["systems"]["a"]["per_search"]["s2"]
+    assert E.placeholders(e) == ["io.files_in_flight = 'TODO'"]
+
+
+def test_a_sweep_refuses_a_grid_a_per_search_override_shadows(tmp_path):
+    """a grid over a key a system sets per search would sweep nothing in that search; a
+    variant restricted to some searches keeps only their overrides"""
+    import yaml
+    raw, path = _structured(cuvs_bitmap={
+        "system": "cuvs", "filter_mode": "bitmap",
+        "per_search": {"structured_per_query": {"io": {"files_in_flight": 8},
+                                                "filter_threads": 2}}})
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump({k: v for k, v in raw.items() if not k.startswith("_")}))
+    sw = tmp_path / "sw.yaml"
+    for grid, msg in (("{io.files_in_flight: [2, 4]}", "per_search io.files_in_flight"),
+                      ("{filter_threads: [1, 2]}", "per_search filter_threads")):
+        sw.write_text(f"name: sw\nbase: {base}\nsweep:\n  - system: cuvs_bitmap\n"
+                      f"    grid: {grid}\n")
+        with pytest.raises(E.ExperimentError, match=msg):
+            E.load_sweep(str(sw))
+    sw.write_text(f"name: sw\nbase: {base}\nsweep:\n  - system: cuvs_bitmap\n"
+                  "    searches: [structured_fixed]\n    grid: {io.gets: [256, 512]}\n"
+                  "  - system: novabf\n")
+    e, v, _ = E.load_sweep(str(sw))
+    assert all("per_search" not in e["systems"][x["variant"]] for x in v)
+    # ... and the base's full overrides go with each variant (bench sweep --pick prints them)
+    assert all(x["base_per_search"]["structured_per_query"]["filter_threads"] == 2
+               for x in v if x["base_system"] == "cuvs_bitmap")
+    # a restricted entry may sweep a key the base sets only in searches it does not run in
+    for grid in ("{io.files_in_flight: [2, 4]}", "{filter_threads: [1, 2]}"):
+        sw.write_text(f"name: sw\nbase: {base}\nsweep:\n  - system: cuvs_bitmap\n"
+                      f"    searches: [structured_fixed]\n    grid: {grid}\n"
+                      "  - system: novabf\n")
+        e, v, _ = E.load_sweep(str(sw))
+        assert len([x for x in v if x["base_system"] == "cuvs_bitmap"]) == 2
+    sw.write_text(f"name: sw\nbase: {base}\nsweep:\n  - system: cuvs_bitmap\n"
+                  "    grid: {io.gets: [256, 512]}\n")
+    e, v, _ = E.load_sweep(str(sw))
+    assert all(e["systems"][x["variant"]]["per_search"]["structured_per_query"]["filter_threads"]
+               == 2 for x in v)

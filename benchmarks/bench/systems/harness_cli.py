@@ -34,6 +34,7 @@ from bench.data.sources import (MAX_PREFETCH, NATIVE_CONCURRENCY, NATIVE_PART_BY
                           READ_MODES, native_import, native_url, InMemorySource, ParquetSource,
                           choose_read_mode, configure_arrow_pools, default_workers, list_parquet,
                           pool_split_str, read_footer, rss_bytes, usable_cpu_count)
+from bench.data.filters import setup as filter_setup
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
 from bench.timing import now
@@ -85,8 +86,8 @@ MODALITIES = ("dense", "sparse", "multivector")
 DTYPE = "f32"
 MAX_FILE_BYTES = 8 << 30
 VERIFY_ATOL = 1e-5
-# duckdb_filter's substring pre-check: used when a text column has at most this many phrases
-FILTER_PREFILTER_MAX_PHRASES = 8
+# duckdb_filter's substring pre-check (bench/data/filters/setup.py, shared with the I/O tune)
+FILTER_PREFILTER_MAX_PHRASES = filter_setup.FILTER_PREFILTER_MAX_PHRASES
 
 
 def h2d_mode(args):
@@ -769,31 +770,21 @@ def exit_on_signals():
 
 
 def filter_compact_spec(args):
-    """The readers' compaction (ParquetSource filter_compact).
-
-    gather: the static filter's passing rows; union: the rows any searched
-    query wants; None: whole blocks (bitmap without union)."""
-    from bench.data.filters.reader import COMPACT_MAX_FRAC, CompactSpec
-    if args.filter_mode == "gather":
-        return CompactSpec("gather")
-    if args.filter_mode == "bitmap" and args.filter_compact == "union":
-        return CompactSpec("union", args.filter_skip, COMPACT_MAX_FRAC)
-    return None
+    """The readers' compaction (ParquetSource filter_compact): bench/data/filters/setup.py
+    compact_spec over --filter-mode / --filter-compact / --filter-skip."""
+    return filter_setup.compact_spec(args.filter_mode, args.filter_compact, args.filter_skip)
 
 
 def setup_filter(args, dtype, xq, n_files):
     """Load --filter-config's filter, its query rows, and the per-query filter
     values from the same rows as the query vectors (selection first, then --nq).
 
-    Returns (FilterJob, xq, description, query-rows description)."""
+    The filter work itself is built by bench/data/filters/setup.py, shared with the
+    read-only I/O tune. Returns (FilterJob, xq, description, query-rows description)."""
     import copy
 
-    from bench.data.filters import duckdb_filter as dfm
-    from bench.data.filters.reader import FilterJob
-    from bench.data.filters.search import load_filter_config, query_row_index
-
-    fdict, cdates, qdates, rows, sspec = load_filter_config(args.filter_config,
-                                                            args.filter_search)
+    fdict, cdates, qdates, rows, sspec = filter_setup.load(args.filter_config,
+                                                           args.filter_search)
     desc = f"{args.filter_config}:{args.filter_search}"
     if sspec is not None:
         vt = sspec.get("vector_type", "dense")
@@ -807,64 +798,36 @@ def setup_filter(args, dtype, xq, n_files):
             if theirs is not None and str(theirs) != str(mine):
                 print(f"WARNING: --filter-search {args.filter_search!r} has {key}={theirs} "
                       f"but this run uses --{key} {mine}", file=sys.stderr)
-    spec = dfm.parse_filter(fdict, cdates)
-    if spec.per_query and args.filter_mode == "gather":
-        raise SystemExit("--filter-mode gather handles static filters only; this filter is "
-                         "per-query (use --filter-mode bitmap)")
-    if not spec.per_query and args.filter_compact != "none":
-        raise SystemExit("--filter-compact union is for per-query filters (a static "
-                         "filter's compaction is --filter-mode gather)")
-    if spec.per_query and args.backend in ("gpu", "cpu"):
-        raise SystemExit("--filter-config: FAISS has no per-query filtered search on the GPU; "
-                         "per-query filters run on --backend cuvs (or masked)")
-    qcols = spec.query_columns()
+    spec = filter_setup.check_modes(fdict, cdates, args.filter_mode, args.filter_compact,
+                                    args.backend)
     qtable = None
-    if qcols or rows:
+    if spec.query_columns() or rows:
         if not args.query_file:
             raise SystemExit("--filter-config: a per-query filter / query row selection needs "
                              "--query-file")
         a2 = copy.copy(args)
         a2.nq = 0  # every row: the selection comes first, then --nq
         xq = results_io.load_queries(a2, dtype)
-        qfs, refs = list_parquet(args.query_file)
-        need = sorted(set(qcols) | ({rows["column"]} if rows and rows.get("column") else set()))
-        have = set(pq.read_schema(refs[0].path, filesystem=qfs).names)
-        missing = [c for c in need if c not in have]
-        if missing:
-            raise SystemExit(f"--query-file {args.query_file}: no column(s) {missing} "
-                             "(per-query filter values / the query row selector)")
-        qt = pa.concat_tables([pq.read_table(r.path, filesystem=qfs, columns=need)
-                               for r in refs])
-        if qt.num_rows != len(xq):
-            raise SystemExit(f"--query-file: {qt.num_rows} filter rows vs {len(xq)} vectors")
-        idx = query_row_index(qt, rows)
+        qt, idx = filter_setup.query_rows(args.query_file, spec, rows, n_vectors=len(xq))
         if idx is not None:
-            if len(idx) == 0:
-                raise SystemExit(f"--filter-config: the query row selection {rows} keeps no row")
-            xq, qt = np.ascontiguousarray(xq[idx]), qt.take(pa.array(idx))
+            xq = np.ascontiguousarray(xq[idx])
         if args.nq and args.nq < len(xq):
             # nova-bf searches EVERY selected row: say so when --nq cuts them
             print(f"WARNING: --nq {args.nq} keeps the first {args.nq} of the {len(xq)} "
                   "selected queries (nova-bf searches all of them; raise --nq)",
                   file=sys.stderr)
             xq, qt = xq[:args.nq], qt.slice(0, args.nq)
-        qtable = qt.select(qcols) if qcols else None
-    # one share per concurrent download (the readers' split adds processes, not downloads)
-    downloads = min(args.prefetch, args.workers, n_files) if args.prefetch else 1
-    threads = args.filter_threads or max(1, usable_cpu_count() // max(1, downloads))
-    job = FilterJob(fdict, qtable if spec.per_query else None, cdates, qdates, threads,
-                    engine_kw={"prefilter_max_phrases": FILTER_PREFILTER_MAX_PHRASES,
-                               "text_impl": "bitmap"})
+        qtable = qt
+    threads = filter_setup.reader_threads(args.filter_threads, args.prefetch, args.workers,
+                                          n_files)
+    job = filter_setup.make_job(fdict, spec, qtable, cdates, qdates, threads)
     rows_desc = "" if not rows else f"{rows['column']}={','.join(map(str, rows['isin']))}"
     return job, xq, desc, rows_desc
 
 
 def check_corpus_filter_fields(fs, files, job):
     """Refuse early if the first file lacks a filter field (not a reader traceback)."""
-    names = set(pq.read_schema(files[0].path, filesystem=fs).names)
-    missing = [f for f in job.fields if f not in names]
-    if missing:
-        raise SystemExit(f"--filter-config: corpus file {files[0].path} has no column(s) {missing}")
+    filter_setup.check_corpus_fields(fs, files, job)
 
 
 # where bench / nova_bf are imported from, checked against this file's tree

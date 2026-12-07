@@ -940,6 +940,15 @@ def pick(target: str, results: str = RESULTS) -> int:
             note = "  WITHIN NOISE: re-run the finalists at 3 rounds before picking" if d <= NOISE_FRAC else ""
             print(f"  {r['variant']}: {float(r['median_s']):.4f} s (+{100 * d:.1f} %){note}{inx(r)}")
         entry = dict(exp["systems"][win["variant"]])
+        # per_search: the base system's overrides for every search, with the variant's own
+        # (only the searches it ran in) over them, so applying the change drops none
+        vrec = next((v for v in sw.get("variants") or [] if v["variant"] == win["variant"]), {})
+        full_ps = {**(vrec.get("base_per_search") or {}), **(entry.get("per_search") or {})}
+        if full_ps:
+            entry["per_search"] = full_ps
+        chosen, scoped_note = rel, None
+        if vrec.get("searches"):
+            entry, chosen, scoped_note = _pick_in_searches(entry, vrec, rel)
         # gpu_memory_guard is a memory-sweep setting, never part of a system's chosen setup
         knobs = {k: v for k, v in entry["knobs"].items() if k != "gpu_memory_guard"}
         y = {"system": entry["system"], "preset": entry["preset"], **{
@@ -947,7 +956,8 @@ def pick(target: str, results: str = RESULTS) -> int:
             if k not in systems_base.SYSTEMS[entry["system"]].presets[entry["preset"]]
             or systems_base.SYSTEMS[entry["system"]].presets[entry["preset"]][k] != v},
             **({"io": entry["io"]} if entry.get("io") else {}),   # the system's own io
-            "chosen_from": rel}
+            **({"per_search": entry["per_search"]} if entry.get("per_search") else {}),
+            **({"chosen_from": chosen} if chosen else {})}
         if "config" in y and base_file:
             y["config"] = os.path.relpath(y["config"], os.path.dirname(base_file))
         flow = ", ".join(f"{k}: {_yv(v)}" for k, v in y.items())
@@ -955,9 +965,46 @@ def pick(target: str, results: str = RESULTS) -> int:
               f"apply by hand and record why):")
         print("  systems:")
         print(f"    {base_sys}: {{{flow}}}")
+        if scoped_note:
+            print(f"  NOTE: {scoped_note}")
     return rc
+
+
+def _pick_in_searches(entry: dict, vrec: dict, rel: str):
+    """A winner of a sweep entry limited to some searches (`searches:`): its io and
+    per-search knobs go into `per_search` for exactly those searches (over the base's overrides
+    there, with chosen_from), and the system-level values go back to the base's, so the pick
+    does not reach searches it never ran in. Returns (entry, system-level chosen_from, note):
+    a swept knob that cannot be set per search stays system-level, with a note."""
+    entry = {**entry, "knobs": dict(entry.get("knobs") or {}), "io": dict(entry.get("io") or {})}
+    setting, bv, only = vrec.get("setting") or {}, vrec.get("base_values") or {}, vrec["searches"]
+    scoped = [k for k in setting if k.startswith("io.") or k in systems_base.PER_SEARCH_KNOBS]
+    ps = {s: dict(o) for s, o in (entry.get("per_search") or {}).items()}
+    for s in only:
+        o = ps.get(s, {})
+        io = {**(o.get("io") or {}), **{k[3:]: setting[k] for k in scoped if k.startswith("io.")}}
+        o.update({k: setting[k] for k in scoped if not k.startswith("io.")})
+        if io:
+            o["io"] = io
+        o["chosen_from"] = rel
+        ps[s] = o
+    entry["per_search"] = ps
+    for k in scoped:   # the system-level value back to the base's
+        where, key = (entry["io"], k[3:]) if k.startswith("io.") else (entry["knobs"], k)
+        if bv.get(k) is None:
+            where.pop(key, None)
+        else:
+            where[key] = bv[k]
+    if not entry["io"]:
+        entry.pop("io")
+    other = [k for k in setting if k not in scoped]
+    if other:
+        return entry, rel, (f"{other} cannot be set per search: the change sets them for every "
+                            f"search, but they were swept only in {only}")
+    return entry, bv.get("chosen_from"), None
 
 
 def _yv(v):
     import yaml
-    return yaml.safe_dump(v, default_flow_style=True).strip().removesuffix("...").strip()
+    # one line however long (a wrapped flow value would split the printed YAML line)
+    return yaml.safe_dump(v, default_flow_style=True, width=1 << 30).strip().removesuffix("...").strip()

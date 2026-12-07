@@ -188,8 +188,7 @@ def test_a_tune_launches_with_job_tune_and_io_todos_allowed(tmp_path):
     rel = os.path.relpath(E.path_of("dense_pubmed"), CB)
     assert (f" python -m bench tune {rel} --launch-id {rec['launch_id']} --results ~/res"
             in rec["run_line"])
-    for args, want in (([E.path_of("filtered_structured")], "not tuned here"),
-                       ([E.path_of("dense_coyo"), "--set", "queries.nq=TODO"], "queries.nq"),
+    for args, want in (([E.path_of("dense_coyo"), "--set", "queries.nq=TODO"], "queries.nq"),
                        ([os.path.join(EXP, "sweeps", "filtered_structured_io.yaml")], "--job sweep")):
         p = bench("launch", *args, "--job", "tune", "--dry-run", "--allow-dirty",
                   "--results", str(tmp_path / "x"))
@@ -241,6 +240,34 @@ def test_a_tune_launch_carries_its_flags_and_skips_the_query_prep(tmp_path):
                   *extra)
         assert p.returncode == 2 and want in p.stderr, (extra, p.stderr)
     assert not os.path.exists(tmp_path / "x")
+
+
+def test_a_filtered_tune_launch_stages_its_queries(tmp_path):
+    """a filtered tune reads the queries' filter values, so its launch stages the experiment's
+    prep data as a run launch does; its io_tune_filtered flags are checked before any node"""
+    path = E.path_of("filtered_structured")
+    src = tmp_path / "q.parquet"
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    pq.write_table(pa.table({"query_id": [1], "sparse_embedding": [1.0]}), str(src))
+    common = ["--job", "tune", "--dry-run", "--allow-dirty", "--set", "corpus.path=s3://DUMMY/c/",
+              "--data-src", f"FILTERED_QUERIES_SRC={src}"]
+    p = bench("launch", path, *common, "--results", str(tmp_path / "t"),
+              "--tune-args=-- --filter-threads auto 2")
+    assert p.returncode == 0, p.stderr
+    ld, = glob.glob(str(tmp_path / "t" / "tune" / "filtered_structured" / "launch" / "*"))
+    rec = json.load(open(os.path.join(ld, "launch.json")))
+    assert [d["path"] for d in rec["data"]] == ["data/queries/queries.parquet"]
+    p = bench("launch", path, *common, "--results", str(tmp_path / "x"),
+              "--tune-args=-- --filter-threads x")
+    assert p.returncode == 2 and "not valid flags" in p.stderr
+    # one recommendation per variant: a variant without one fails the synced tune
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "tune.json").write_text(json.dumps({"exit": 0, "variants": [
+        {"variant": "a:bitmap", "recommended": {"prefetch": 2}},
+        {"variant": "b:gather", "recommended": None}]}))
+    assert LA.tune_verdict(str(run)) == ["no recommendation for b:gather"]
 
 
 def test_s3_writes_outside_the_out_prefix_are_refused(tmp_path):

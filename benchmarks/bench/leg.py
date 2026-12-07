@@ -148,6 +148,12 @@ def filter_config_text(exp: dict) -> str:
     text = open(exp["filter"]["config"]).read()
     systems = exp.get("systems") or {}
     nb = next((s for s in systems.values() if s.get("kind") == "novabf"), None)
+    if nb is not None:
+        # as its leg in its first search runs (a per-search io in place of a TODO shared one);
+        # the io values never change the filter definitions the harness reads
+        first = next((s["name"] for s in exp.get("searches") or []
+                      if nb.get("name") in s.get("systems", ())), None)
+        nb = experiment.system_for_search(nb, first)
     env = (novabf_config_env(exp, nb["knobs"], leg_io(exp, nb), text) if nb is not None
            else novabf_config_env(exp, {}, exp.get("io"), text))
     return re.sub(r"\$\{(\w+)(?::-[^}]*)?\}", lambda m: env.get(m.group(1), m.group(0)), text)
@@ -231,7 +237,8 @@ def novabf_config(exp: dict, search: dict | None, sysr: dict, run_dir: str, tg: 
 def plan(exp: dict, search_name: str | None, system: str, rnd: int | None, run_dir: str,
          dev: bool = False, e2e: bool = False, engine_python: str | None = None) -> LegSpec:
     """The engine command of one leg. Its only side effect is writing generated configs."""
-    sysr = exp["systems"][system]
+    # the system as this search runs it (its per-search io / filter_threads / chosen_from)
+    sysr = experiment.system_for_search(exp["systems"][system], None if e2e else search_name)
     search = next((s for s in exp["searches"] if s["name"] == search_name), None)
     if search is None and not e2e:
         raise ValueError(f"no search {search_name!r}")

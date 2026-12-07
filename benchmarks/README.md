@@ -11,10 +11,18 @@ bench run experiments/<name>.yaml
 # Sweep parameters and select the best valid configuration
 bench sweep experiments/sweeps/<name>.yaml --pick
 
-# Read-only I/O tune (dense): reads alone over an io grid vs the network ceiling,
-# prints the shared `io:` change (on a node: bench launch EXPERIMENT --job tune)
+# Read-only I/O tune (dense, sparse, multivector): reads alone over an io grid vs the
+# network ceiling, prints the shared `io:` change (on a node: bench launch EXPERIMENT --job tune)
 bench tune experiments/<name>.yaml
 
+# Tune files in flight and DuckDB threads for each filtered search variant.
+# Measures reading, filter evaluation, compaction, and mask generation.
+# nova-bf tunes read concurrency separately without filter evaluation.
+# Reports per-stage timings, memory failures, and recommended per_search settings.
+bench tune experiments/filtered/text.yaml
+bench tune experiments/filtered/structured.yaml -- --variant structured_fixed:gather \
+    --filter-threads auto 2 4
+    
 # Run an experiment on SkyPilot
 bench launch experiments/<name>.yaml
 

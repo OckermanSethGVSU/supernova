@@ -580,7 +580,7 @@ class NovabfChild:
     the setting's, or missing a deadline, which kills it) becomes an error row from `close`; the
     harness passes it is paired with go on."""
 
-    def __init__(self, cfg, a, files, footers, iface):
+    def __init__(self, cfg, a, files, footers, iface, popen=None):
         self.pt = novabf_point(cfg)
         self.base = {**cfg, "system": "novabf", "io_workers": self.pt["readers"],
                      "novabf_window": 2 * self.pt["readers"]}
@@ -598,7 +598,8 @@ class NovabfChild:
         self.records = queue.Queue()
         try:
             env = novabf_env(open(a.novabf_config).read(), self.pt, a.corpus, a.column)
-            self.proc = subprocess.Popen(
+            # `popen`: how the child starts (bench/data/contain.py starts it memory-capped)
+            self.proc = (popen or subprocess.Popen)(
                 [*NOVABF_READ_CMD, os.path.abspath(a.novabf_config),
                  "--files-from", self.lst, "--stepped",
                  "--warmup-files", str(min(a.warmup_files, len(files)))],

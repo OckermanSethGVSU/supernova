@@ -209,7 +209,10 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
             "preset": exp["systems"][sy]["preset"] if sy in exp["systems"] else "",
             # the preset + `+proj` + the "(ours: ...)" tag (systems.base)
             "label": _label(exp, sy),
-            "knobs": json.dumps(exp["systems"][sy]["knobs"], sort_keys=True) if sy in exp["systems"] else "",
+            # the knobs this search runs it with (its per-search overrides applied)
+            "knobs": json.dumps(_search_knobs(exp, sy, s), sort_keys=True) if sy in exp["systems"] else "",
+            # and the io it ran with (the experiment's, the system's, its per-search io)
+            "io": json.dumps(_search_io(exp, sy, s), sort_keys=True) if sy in exp["systems"] else "",
             "median_peak_rss_GiB": statistics.median(by_r[r]["peak_rss_bytes"] / 2**30 for r in by_r)
             if by_r and all(by_r[r].get("peak_rss_bytes") for r in by_r) else None,
             "GB_read": statistics.median((by_r[r].get("bytes_read") or 0) / 1e9 for r in by_r) if by_r else None,
@@ -283,6 +286,39 @@ def score_error_lines(run_dir: str) -> list[str]:
     return out
 
 
+def _search_knobs(exp: dict, sy: str, search: str | None) -> dict:
+    """The knobs system `sy` ran search `search` with: its per-search overrides applied."""
+    from bench import experiment
+    return experiment.system_for_search(exp["systems"][sy], search)["knobs"]
+
+
+def _search_io(exp: dict, sy: str, search: str | None) -> dict:
+    """The io system `sy` ran search `search` with, as its legs get it (leg.leg_io): the
+    experiment's io, overlaid with the system's own and its per-search io."""
+    from bench import experiment
+    from bench.systems import base
+    sysr = experiment.system_for_search(exp["systems"][sy], search)
+    io = {**(exp.get("io") or {}), **(sysr.get("io") or {})}
+    spec = base.SYSTEMS.get(sysr.get("system"))
+    if spec is None:
+        return io
+    out = {}
+    for k, v in io.items():
+        if spec.kind == "novabf":
+            # only what reaches its legs (its config's ${NOVABF_*}, not pinned by its params)
+            if not (experiment.novabf_io_unreachable(spec, sysr, k)
+                    or experiment.io_shadow(spec, sysr, k, {})):
+                out[k] = v
+            continue
+        flags = experiment.HARNESS_IO_SHADOW.get(k, ())
+        pins = [kn for kn in flags if kn in sysr["knobs"]]
+        if len(pins) < len(flags) or not flags:   # the io value still sets some flag
+            out[k] = v
+        for kn in pins:   # a knob that sets the flag in the io value's place: its value
+            out[f"{kn} (knob)"] = sysr["knobs"][kn]
+    return out
+
+
 def _label(exp: dict, sy: str) -> str:
     from bench.systems import base
     e = exp["systems"].get(sy)
@@ -291,7 +327,7 @@ def _label(exp: dict, sy: str) -> str:
 
 COLS = ["search", "system", "n", "median_s", "median_footer_read_s",
         "rounds_s", "missing_rounds", "time_source", "preset", "label",
-        "knobs", "median_peak_rss_GiB", "GB_read",
+        "knobs", "io", "median_peak_rss_GiB", "GB_read",
         "attribution_kind", *ATTR_COLS, *META_COLS]
 COL_NOTES = [
     "median_s = the timed pass on LegClock (the headline). median_footer_read_s is the "

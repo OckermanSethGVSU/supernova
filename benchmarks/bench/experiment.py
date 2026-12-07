@@ -31,8 +31,13 @@ Top-level fields:
   searches      [{name, systems, filter_search}]
                 Searches with their systems and initial execution order.
   search_name   str: default search name when searches is omitted.
-  systems       {name: preset | {system, preset, knobs..., io, chosen_from}}
+  systems       {name: preset | {system, preset, knobs..., io, chosen_from, per_search}}
                 System configurations with optional I/O overrides.
+                per_search: {SEARCH: {io, filter_threads, chosen_from}}: what the
+                system's legs in that search use over its own settings (each
+                system runs each search at its own best measured I/O; see
+                system_for_search). filter_threads: filtered only; io keys as in
+                `io:` (nova-bf: the ones its config takes from ${NOVABF_*}).
   novabf_output str: nova-bf output directory or S3 prefix.
   e2e           {system, keep_cache: false, tiebreak}
                 Cold end-to-end nova-bf run.
@@ -289,6 +294,7 @@ def validate(doc: dict, where: str = "") -> dict:
             raise ExperimentError(f"{where}a filtered experiment lists its `searches` "
                                   "(each names the filter search)")
     e.pop("search_name", None)
+    _check_per_search(e, where)
     used = {sy for s in e["searches"] for sy in s["systems"]}
     unused = set(resolved) - used - ({e["e2e"]["system"]} if "e2e" in e else set())
     if unused:
@@ -310,6 +316,50 @@ def validate(doc: dict, where: str = "") -> dict:
         e["subset"] = None
     e["prep"] = _prep(e.get("prep") or {}, f"{where}prep")
     return e
+
+
+def _check_per_search(e: dict, where: str) -> None:
+    """Each system's `per_search` overrides (bench/systems/base.py check_per_search checked
+    their shape): every entry names a search the system runs in, filter_threads only in a
+    filtered experiment, and every io key reaches the leg (no system knob or nova-bf param
+    overrides it, and a nova-bf config takes it from ${NOVABF_*})."""
+    runs_in = {s["name"]: set(s["systems"]) for s in e["searches"]}
+    for name, r in e["systems"].items():
+        spec = systems_base.SYSTEMS[r["system"]]
+        for sname, o in (r.get("per_search") or {}).items():
+            w = f"{where}systems.{name}.per_search.{sname}"
+            if sname not in runs_in:
+                raise ExperimentError(f"{w}: no search named {sname!r} (searches: "
+                                      f"{list(runs_in)})")
+            if name not in runs_in[sname]:
+                raise ExperimentError(f"{w}: {name} does not run in search {sname!r}")
+            if "filter_threads" in o and e["modality"] != "filtered":
+                raise ExperimentError(f"{w}.filter_threads: for a filtered experiment only")
+            for ik in (o.get("io") or {}):
+                why = novabf_io_unreachable(spec, r, ik) or io_shadow(spec, r, ik, {})
+                if why:
+                    raise ExperimentError(f"{w}.io.{ik}: "
+                                          + (why if why.startswith("does not reach")
+                                             else f"is {why}"))
+
+
+def system_for_search(sysr: dict, search_name: str | None) -> dict:
+    """The system as its legs in search `search_name` run it: its `per_search` entry for that
+    search, if any, laid over it (io keys over the system's io, filter_threads over its knobs,
+    chosen_from replacing its own). The result has no `per_search`; with no entry (or no
+    search, e.g. the e2e leg) it is the system unchanged but for that."""
+    ps = sysr.get("per_search") or {}
+    out = {k: v for k, v in sysr.items() if k != "per_search"}
+    o = ps.get(search_name) if search_name is not None else None
+    if not o:
+        return out
+    out["knobs"] = {**sysr["knobs"],
+                    **{k: o[k] for k in systems_base.PER_SEARCH_KNOBS if k in o}}
+    if o.get("io"):
+        out["io"] = {**(sysr.get("io") or {}), **o["io"]}
+    if o.get("chosen_from"):
+        out["chosen_from"] = o["chosen_from"]
+    return out
 
 
 PREP_HOW = {"copy": set(), "filtered_queries": {"drop_columns"}}
@@ -360,10 +410,22 @@ def placeholders(e: dict) -> list[str]:
     # look everywhere in the resolved experiment (system knobs, novabf_output, checks, filter,
     # prep, ...), except the bookkeeping keys (_file, _base)
     walk({k: v for k, v in e.items() if not str(k).startswith("_")}, "")
-    # an `io:` TODO that every system's sweep io overrides is never used, so it is not one
-    syss = [s for s in (e.get("systems") or {}).values() if isinstance(s, dict)]
+    # an `io:` TODO that every leg overrides (each system's own or sweep io, or its per-search
+    # io in every search it runs) is never used, so it is not one
+    syss = {n: s for n, s in (e.get("systems") or {}).items() if isinstance(s, dict)}
+    legs = [(s, None) for s in syss.values()]
+    if all(isinstance(x, dict) for x in e.get("searches") or []) and e.get("searches"):
+        legs = [(syss[n], x.get("name")) for x in e["searches"] for n in x.get("systems") or []
+                if n in syss] or legs
+        e2e = (e.get("e2e") or {}).get("system") if isinstance(e.get("e2e"), dict) else None
+        if e2e in syss:
+            legs.append((syss[e2e], None))     # the cold e2e leg runs with no search's overrides
+
+    def leg_io_keys(s, search):
+        ps = ((s.get("per_search") or {}).get(search) or {}) if search is not None else {}
+        return {**(s.get("io") or {}), **(ps.get("io") or {})}
     covered = {f"io.{k}" for k in systems_base.SWEEP_IO_KEYS
-               if syss and all(k in (s.get("io") or {}) for s in syss)}
+               if legs and all(k in leg_io_keys(s, search) for s, search in legs)}
     return [p for p in out if p.split(" = ")[0] not in covered]
 
 
@@ -533,12 +595,15 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
         if "grid" not in ent:
             if name in systems:
                 raise ExperimentError(f"{path}: sweep[{i}]: {name} twice")
-            systems[name] = base_systems[name]
+            systems[name] = _per_search_only(base_systems[name], only)
             variants.append({"variant": name, "base_system": name, "setting": {}, "included": True})
             if only is not None:
                 variants[-1]["searches"] = list(only)
             continue
         grid = ent["grid"]
+        # the overrides this entry keeps (only its searches'): the ones a grid key can collide with
+        ps_kept = {s: o for s, o in (r.get("per_search") or {}).items()
+                   if only is None or s in only}
         if not isinstance(grid, dict) or not grid:
             raise ExperimentError(f"{path}: sweep[{i}].grid: a non-empty mapping")
         for k, vals in grid.items():
@@ -549,14 +614,14 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
                                           f"{sorted('io.' + x for x in systems_base.SWEEP_IO_KEYS)}")
                 if not raw.get("io"):
                     raise ExperimentError(f"{path}: sweep[{i}].grid: {k!r} needs the base's `io:`")
-                if spec.kind == "novabf":
-                    var = systems_base.SWEEP_IO_NOVABF_VAR.get(ik)
-                    cfg = r["knobs"].get("config")
-                    text = open(cfg).read() if cfg and os.path.isfile(cfg) else ""
-                    if var is None or "${" + var not in text:
-                        raise ExperimentError(
-                            f"{path}: sweep[{i}].grid: {k!r} does not reach nova-bf "
-                            f"({'no nova-bf setting' if var is None else f'its config has no ${{{var}}}'})")
+                unreach = novabf_io_unreachable(spec, r, ik)
+                if unreach:
+                    raise ExperimentError(f"{path}: sweep[{i}].grid: {k!r} {unreach}")
+                ps_set = [s for s, o in ps_kept.items() if ik in (o.get("io") or {})]
+                if ps_set:
+                    raise ExperimentError(
+                        f"{path}: sweep[{i}].grid: {k!r} is shadowed by the system's per_search "
+                        f"io.{ik} in {ps_set}: drop those to sweep it")
                 shadow = io_shadow(spec, r, ik, grid)
                 if shadow:   # the message says how much is shadowed
                     raise ExperimentError(f"{path}: sweep[{i}].grid: {k!r} is {shadow}")
@@ -568,6 +633,11 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
             if not spec.knobs[k].sweepable:
                 raise ExperimentError(f"{path}: sweep[{i}].grid: knob {k!r} of {r['system']} "
                                       "is not sweepable (bench/systems/base.py)")
+            ps_set = [s for s, o in ps_kept.items() if k in o]
+            if ps_set:
+                raise ExperimentError(f"{path}: sweep[{i}].grid: knob {k!r} is shadowed by the "
+                                      f"system's per_search {k} in {ps_set}: drop those to "
+                                      "sweep it")
             if not isinstance(vals, list) or not vals:
                 raise ExperimentError(f"{path}: sweep[{i}].grid.{k}: a non-empty list")
         keys = list(grid)
@@ -582,10 +652,23 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
                 raise ExperimentError(f"{path}: duplicate variant {vname}")
             knobs = {k: v for k, v in setting.items() if not k.startswith("io.")}
             io = {k[3:]: v for k, v in setting.items() if k.startswith("io.")}
-            systems[vname] = {**_inherited_for_mode(spec, entry, knobs), **knobs,
-                              **({"sweep_io": io} if io else {})}
+            systems[vname] = _per_search_only(
+                {**_inherited_for_mode(spec, entry, knobs), **knobs,
+                 **({"sweep_io": io} if io else {})}, only)
+            # an entry limited to some searches: the base's own values of the swept keys, so
+            # `bench sweep --pick` can put the pick in those searches only
+            base_values = {**{k: ((r.get("io") or {}).get(k[3:]) if k.startswith("io.")
+                                  else (r.get("knobs") or {}).get(k)) for k in keys},
+                           "chosen_from": r.get("chosen_from")}
             variants.append({"variant": vname, "base_system": name, "setting": setting,
-                             **({"searches": list(only)} if only is not None else {})})
+                             **({"searches": list(only), "base_values": base_values}
+                                if only is not None else {})})
+    # the base system's full per_search, recorded with each variant: a variant keeps only its
+    # searches' overrides, and `bench sweep --pick` must print the others back unchanged
+    for v in variants:
+        ps = systems_base.resolve(v["base_system"], base_systems[v["base_system"]]).get("per_search")
+        if ps:
+            v["base_per_search"] = ps
     exp = {k: v for k, v in raw.items() if k not in ("sweep", "searches", "systems", "search_name")}
     exp["systems"] = systems
     order = list(systems)
@@ -612,6 +695,31 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
     if not keep_rounds and "rounds" not in ((own.get("protocol") or {}) if isinstance(own, dict) else {}):
         exp["protocol"] = {**(exp.get("protocol") or {}), "rounds": SWEEP_ROUNDS_DEFAULT}
     return exp, variants
+
+
+def _per_search_only(entry, only):
+    """A sweep entry's system with its `per_search` overrides kept for the searches it runs in
+    (`only`, None = every search): an override for a search the variant skips is dropped, not
+    refused."""
+    if only is None or not isinstance(entry, dict) or not entry.get("per_search"):
+        return entry
+    ps = {k: v for k, v in entry["per_search"].items() if k in only}
+    out = {k: v for k, v in entry.items() if k != "per_search"}
+    return {**out, "per_search": ps} if ps else out
+
+
+def novabf_io_unreachable(spec, r: dict, ik: str) -> str | None:
+    """Why an io key set for a nova-bf system would not reach its legs, or None: the key has no
+    nova-bf setting, or its config takes no ${NOVABF_*} variable for it. Harness systems: None."""
+    if spec.kind != "novabf":
+        return None
+    var = systems_base.SWEEP_IO_NOVABF_VAR.get(ik)
+    cfg = r["knobs"].get("config")
+    text = open(cfg).read() if cfg and os.path.isfile(cfg) else ""
+    if var is None or "${" + var not in text:
+        return ("does not reach nova-bf ("
+                + ("no nova-bf setting" if var is None else f"its config has no ${{{var}}}") + ")")
+    return None
 
 
 # the harness knobs that override an io key in the leg's args (leg.harness_args:
