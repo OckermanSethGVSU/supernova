@@ -106,6 +106,7 @@ def _slow_reads(monkeypatch, seconds=0.02):
     # Same for the native readers: they bypass Store.read_columns entirely.
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     real_read = Store.read_columns
 
     def slow(self, path, cols, *args, **kwargs):

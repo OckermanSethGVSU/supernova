@@ -490,6 +490,7 @@ def test_every_store_in_compute_and_merge_gets_its_sections_auth(tmp_path, monke
     monkeypatch.setenv("NOVA_BF_DEVICE", os.environ.get("NOVA_BF_TEST_DEVICE", "cpu"))
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")    # fake s3: no real network
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     root = tmp_path / "fake_s3"
     rng = np.random.default_rng(0)
     (root / "b" / "corpus").mkdir(parents=True)

@@ -191,13 +191,22 @@ def _vt_cfg(root, vt):
 
 @pytest.mark.parametrize("vt,col", [("sparse", "sp"), ("multivector", "mv")])
 def test_sparse_and_multivector_read_their_column_as_the_scan_does(tmp_path, monkeypatch, vt, col):
-    """only the search's vector column, through the native column fetch, decoded by the scan's
-    own decoder (the sparse one without the query-vocabulary projection: no queries here)"""
+    """only the search's vector column, as the scan reads it: sparse through the native sparse
+    read (`rust_fetch_sparse`), multivector through the native column fetch decoded by the
+    scan's own decoder (the sparse one without the query-vocabulary projection: no queries
+    here)"""
     root = _sparse_mv_corpus(tmp_path / "c")
-    fetched, decoded = [], []
+    fetched, decoded, native = [], [], []
     real_fetch = nio.Store.read_columns_fetched
     monkeypatch.setattr(nio.Store, "read_columns_fetched",
                         lambda self, p, cols, **kw: fetched.append(cols) or real_fetch(self, p, cols, **kw))
+    real_sparse = nio.Store.read_sparse_versioned
+
+    def sparse_spy(self, p, c, **kw):
+        r = real_sparse(self, p, c, **kw)
+        native.append((c, None if r is None else len(r[0][0]) - 1))
+        return r
+    monkeypatch.setattr(nio.Store, "read_sparse_versioned", sparse_spy)
     dec = {"sparse": "sparse_to_coo_parts", "multivector": "multivector_to_ragged"}[vt]
     real_dec = getattr(compute, dec)
     monkeypatch.setattr(compute, dec, lambda c, *a, **kw: decoded.append(len(c)) or real_dec(c, *a, **kw))
@@ -205,7 +214,29 @@ def test_sparse_and_multivector_read_their_column_as_the_scan_does(tmp_path, mon
                         lambda *a, **kw: pytest.fail("projected without a query vocabulary"))
     got = list(compute.read_corpus(_vt_cfg(root, vt)))
     assert [n for _g, _f, n in got] == SIZES
-    assert fetched == [[col]] * len(SIZES) and sorted(decoded) == sorted(SIZES)
+    if vt == "sparse":
+        assert fetched == [] and decoded == []
+        assert sorted(native) == sorted((col, n) for n in SIZES)
+    else:
+        assert native == []
+        assert fetched == [[col]] * len(SIZES) and sorted(decoded) == sorted(SIZES)
+
+
+def test_sparse_falls_back_to_the_column_fetch(tmp_path, monkeypatch):
+    """`rust_fetch_sparse: false`: the sparse column goes through the native column fetch and
+    `sparse_to_coo_parts`, with the same rows"""
+    root = _sparse_mv_corpus(tmp_path / "c")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
+    fetched, decoded = [], []
+    real_fetch = nio.Store.read_columns_fetched
+    monkeypatch.setattr(nio.Store, "read_columns_fetched",
+                        lambda self, p, cols, **kw: fetched.append(cols) or real_fetch(self, p, cols, **kw))
+    real_dec = compute.sparse_to_coo_parts
+    monkeypatch.setattr(compute, "sparse_to_coo_parts",
+                        lambda c, *a, **kw: decoded.append(len(c)) or real_dec(c, *a, **kw))
+    got = list(compute.read_corpus(_vt_cfg(root, "sparse")))
+    assert [n for _g, _f, n in got] == SIZES
+    assert fetched == [["sp"]] * len(SIZES) and sorted(decoded) == sorted(SIZES)
 
 
 def test_needs_no_torch(tmp_path):

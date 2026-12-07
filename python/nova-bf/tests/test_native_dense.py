@@ -74,7 +74,8 @@ def test_read_dense_matches_dense_to_2d(tmp_path, native_on, np_type, kind, comp
 @pytest.fixture
 def fresh_rust_fetch_cfg(monkeypatch):
     """Built-in defaults, no env overrides, restored afterwards."""
-    for k in ("DENSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS", "STAGING_MIB", "THREADS"):
+    for k in ("DENSE", "SPARSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS", "STAGING_MIB",
+              "THREADS"):
         monkeypatch.delenv(f"NOVA_BF_RUST_FETCH_{k}", raising=False)
     monkeypatch.setattr(nio, "_NATIVE_CFG", dict(nio._NATIVE_DEFAULTS))
     monkeypatch.setattr(nio, "_NATIVE_READERS", {"io_workers": None})
@@ -609,6 +610,7 @@ def test_run_outputs_identical_with_native_fetch(tmp_path, monkeypatch, which, d
     cdir, qpath = _corpus(tmp_path, np.float16)
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES[which])
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_CANARY", "1")
@@ -638,6 +640,7 @@ def test_id_pass_uses_native_fetch_and_outputs_match(tmp_path, monkeypatch, dens
     n_files = len(list(cdir.glob("*.parquet")))
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"], tiebreak="id")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_CANARY", "1")
@@ -664,6 +667,7 @@ def test_id_pass_falls_back_to_pyarrow_when_fetch_declines(tmp_path, monkeypatch
     cdir, qpath = _corpus(tmp_path, np.float32)
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_only"], tiebreak="id")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setattr(Store, "read_columns_fetched", lambda self, *a, **k: None)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -101,12 +102,13 @@ def _copy_range(dst: np.ndarray, buf) -> None:
     np.copyto(dst, np.frombuffer(buf, dtype=np.uint8))
 
 # Native I/O defaults: Rust downloads and decodes dense vectors directly
-# into (n, dim), preserving bitwise equivalence with dense_to_2d.
+# into (n, dim), preserving bitwise equivalence with dense_to_2d, and sparse
+# vectors into CSR parts identical to sparse_to_coo_parts.
 # Other columns are downloaded in Rust and decoded by PyArrow.
 # Unsupported layouts fall back to PyArrow.
 # Settings come from run params and NOVA_BF_RUST_FETCH_* overrides.
 # None selects automatic staging capacity or thread count.
-_NATIVE_DEFAULTS = {"dense": True, "columns": True, "concurrency": 128,
+_NATIVE_DEFAULTS = {"dense": True, "sparse": True, "columns": True, "concurrency": 128,
                     "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None}
 _NATIVE_CFG = dict(_NATIVE_DEFAULTS)
 
@@ -119,12 +121,13 @@ _NATIVE_THREADS_MAX = 16
 def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
                          concurrency: int | None = None, part_mib: int | None = None,
                          chunks: int | None = None, staging_mib: int | None = None,
-                         threads: int | None = None, io_workers: int | None = None) -> None:
+                         threads: int | None = None, io_workers: int | None = None,
+                         sparse: bool | None = None) -> None:
     """Set the run's rust_fetch settings (None = built-in default; for
     `staging_mib` and `threads` that is auto). `io_workers` is the scan's
     reader count, which sizes the auto staging cap.
     NOVA_BF_RUST_FETCH_* environment variables still take precedence."""
-    given = {"dense": dense, "columns": columns, "concurrency": concurrency,
+    given = {"dense": dense, "sparse": sparse, "columns": columns, "concurrency": concurrency,
              "part_mib": part_mib, "chunks": chunks, "staging_mib": staging_mib,
              "threads": threads}
     for k, v in given.items():
@@ -132,7 +135,8 @@ def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
     _NATIVE_READERS["io_workers"] = io_workers
 
 
-_NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "columns": "NOVA_BF_RUST_FETCH_COLUMNS",
+_NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "sparse": "NOVA_BF_RUST_FETCH_SPARSE",
+               "columns": "NOVA_BF_RUST_FETCH_COLUMNS",
                "concurrency": "NOVA_BF_RUST_FETCH_CONC", "part_mib": "NOVA_BF_RUST_FETCH_PART_MIB",
                "chunks": "NOVA_BF_RUST_FETCH_CHUNKS", "staging_mib": "NOVA_BF_RUST_FETCH_STAGING_MIB",
                "threads": "NOVA_BF_RUST_FETCH_THREADS"}
@@ -419,6 +423,11 @@ def rust_fetch_dense_enabled() -> bool:
     return _env_bool("NOVA_BF_RUST_FETCH_DENSE", _NATIVE_CFG["dense"])
 
 
+def rust_fetch_sparse_enabled() -> bool:
+    """`params.rust_fetch_sparse`, overridden by NOVA_BF_RUST_FETCH_SPARSE."""
+    return _env_bool("NOVA_BF_RUST_FETCH_SPARSE", _NATIVE_CFG["sparse"])
+
+
 def _env_int(name: str, default: int, lo: int = 1) -> int:
     raw = os.environ.get(name, "").strip()
     try:
@@ -481,7 +490,8 @@ def _native_client(region: str | None, s3=None):
     except ImportError as e:
         _warn_once("import", "native I/O is on but rust_fetch is not importable "
                    "(%s); reading with pyarrow. Install python/nova-bf/rust_io "
-                   "(`make bf`) or set params.rust_fetch_dense/rust_fetch_columns: false", e)
+                   "(`make bf`) or set params.rust_fetch_dense/rust_fetch_sparse/rust_fetch_columns: "
+                   "false", e)
         return None
     # Everything that can log (_env_int, the fallback below) runs OUTSIDE
     # _NATIVE_LOCK: _warn_once takes that same non-reentrant lock.
@@ -819,7 +829,9 @@ class Store:
         except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
             # Fall back for unsupported layouts, invalid sizes, or corrupt data.
             kind = type(e).__name__
-            _warn_once(f"fallback:{kind}:{str(e).replace(url, '')}", "native dense read "
+            # Keyed by the reason without its numbers, as for sparse.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback:{kind}:{reason}", "native dense read "
                     "of %s fell back to pyarrow: %s: %s (further files with this "
                     "reason are not logged)", read_path, kind, _redact(e, self.s3))
             return None
@@ -835,6 +847,125 @@ class Store:
             self._native_failed = True
             logger.warning("native dense transport failed on %s (%s); using pyarrow "
                         "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
+            return None
+
+    def read_sparse_versioned(self, read_path: str, column: str, etag: str | None = None):
+        """Read a sparse column as CSR parts using the native reader.
+
+        Returns ((row_offsets, indices, values), ETag), or None to fall back to
+        PyArrow. The parts are identical to `sparse_to_coo_parts` on the
+        PyArrow-read column. `etag` (another native read of this file): None
+        unless the file is still that version, so columns of two versions are
+        never paired. A transport error also returns None, and turns native
+        reads off for the rest of the run on this store.
+        """
+        if self._native_failed:
+            return None
+        if not (self._native_ok and rust_fetch_sparse_enabled()):
+            if rust_fetch_sparse_enabled() and not self._native_ok:
+                _warn_once(f"store-sparse:{self.uri}", "native sparse read: %s is not a "
+                           "plain s3:// or local root, or an AWS_ENDPOINT_URL* override "
+                           "is set; reading with pyarrow", self.uri)
+            return None
+        client = _native_client(self._native_region, self.s3)
+        if client is None:
+            return None
+        if not (hasattr(client, "sparse_plan") and hasattr(client, "read_sparse_into")):
+            # An older rust_fetch build without the sparse decoder.
+            _warn_once("sparse-unsupported", "the installed rust_fetch has no native "
+                       "sparse decoder; reading sparse columns with pyarrow. Rebuild "
+                       "python/nova-bf/rust_io (`make bf`)")
+            return None
+        import rust_fetch
+
+        url = f"s3://{read_path}" if self.is_s3 else read_path
+        # Special fields and Hive-partitioned paths keep PyArrow's dataset
+        # semantics, as for dense.
+        if column.startswith("__") or any(
+                "=" in seg for seg in read_path.split("/")[:-1]):
+            return None
+        if not _native_enter():
+            return None  # Interpreter shutting down.
+        try:
+            return self._read_sparse_native(client, rust_fetch, read_path, url, column, etag)
+        finally:
+            _native_exit()
+
+    def _read_sparse_native(self, client, rust_fetch, read_path, url, column, etag):
+        try:
+            plan = client.sparse_plan(url, column, None)
+            if etag is not None and plan.etag != etag:
+                return None  # another version than the caller's other columns
+            # The decoder reads the parquet schema; refuse a file whose Arrow
+            # schema (what PyArrow decodes by) gives the column other types.
+            try:
+                schema = pq.read_schema(read_path, filesystem=self.fs)
+                typ = schema.field(column).type
+            except Exception as e:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow cannot read the schema: {e}") from e
+            if len(set(schema.names)) != len(schema.names):
+                raise rust_fetch.UnsupportedLayout("duplicate top-level field names")
+            lists = (pa.types.is_list, pa.types.is_large_list)
+            plain = (
+                pa.types.is_struct(typ) and not isinstance(typ, pa.ExtensionType)
+                and typ.get_field_index("indices") >= 0 and typ.get_field_index("values") >= 0
+                and all(any(f(typ.field(n).type) for f in lists)
+                        and not isinstance(typ.field(n).type, pa.ExtensionType)
+                        for n in ("indices", "values"))
+                and typ.field("indices").type.value_type == pa.from_numpy_dtype(
+                    np.dtype(plan.index_dtype))
+                and typ.field("values").type.value_type == pa.from_numpy_dtype(
+                    np.dtype(plan.value_dtype))
+            )
+            if not plain:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow reads {column!r} as {typ}")
+            if plan.n_rows == 0:
+                # as sparse_to_coo_parts on an empty column
+                return (np.zeros(1, dtype=np.int64), np.zeros(0, dtype=np.uint32),
+                        np.zeros(0, dtype=np.float32)), plan.etag
+
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_chunks, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
+            row_offsets = np.empty(plan.n_rows + 1, dtype=np.int64)
+            # The decoder writes indices as their stored 32-bit pattern; a
+            # narrower stored type is cast back to it below (sparse_to_coo_parts
+            # keeps the stored width).
+            wide = plan.index_dtype in ("int32", "uint32")
+            indices = np.empty(plan.capacity, dtype=plan.index_dtype if wide else np.int32)
+            values = np.empty(plan.capacity, dtype=plan.value_dtype)
+            nnz, _, _, _ = client.read_sparse_into(
+                plan, row_offsets, indices.view(np.uint8), values.view(np.uint8), in_flight)
+            # Null rows and null lists decode as empty rows, as PyArrow's
+            # struct field / list offsets give them.
+            indices, values = indices[:nnz], values[:nnz]
+            if not wide:
+                indices = indices.astype(plan.index_dtype)
+            return (row_offsets, indices, values.astype(np.float32, copy=False)), plan.etag
+
+        except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
+            # Unsupported layouts, refused data (e.g. a row whose two lists
+            # differ in length: PyArrow's read reports it) or corrupt pages.
+            kind = type(e).__name__
+            # Keyed by the reason without its numbers (row, sizes), so one
+            # reason is logged once however many rows or files hit it.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback-sparse:{kind}:{reason}", "native sparse "
+                       "read of %s fell back to pyarrow: %s: %s (further files with this "
+                       "reason are not logged)", read_path, kind, _redact(e, self.s3))
+            return None
+
+        except FileNotFoundError:
+            return None  # Let PyArrow report missing files.
+
+        except OSError as e:
+            if _INFLIGHT["closing"]:
+                return None
+            # Disable native reads after transport failure; use PyArrow thereafter.
+            self._native_failed = True
+            logger.warning("native sparse transport failed on %s (%s); using pyarrow "
+                           "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
             return None
 
     def read_columns_fetched(self, read_path: str, columns: list[str],

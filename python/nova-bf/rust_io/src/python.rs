@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::{Dest, FetchConfig, FetchError, Fetcher, ReadOpts, S3Auth, S3Settings, Span};
 use crate::dense::{self, DenseError};
+use crate::sparse;
 
 create_exception!(
     rust_fetch,
@@ -26,11 +27,18 @@ create_exception!(
     PyOSError,
     "The native decoder found bytes that contradict the parquet footer or page headers."
 );
+create_exception!(
+    rust_fetch,
+    InvalidData,
+    PyValueError,
+    "The file decodes but its data is refused (e.g. a sparse row whose indices and values differ in length), or the output buffers do not fit it."
+);
 
 fn dense_to_py(e: DenseError) -> PyErr {
     match e {
         DenseError::Unsupported(m) => UnsupportedLayout::new_err(m),
         DenseError::Corrupt(m) => CorruptParquet::new_err(m),
+        DenseError::Invalid(m) => InvalidData::new_err(m),
         // The file was rewritten mid-read: a per-file fallback (pyarrow
         // reads the current version), not a transport failure.
         DenseError::Fetch(e @ FetchError::Changed(_)) => UnsupportedLayout::new_err(e.to_string()),
@@ -509,6 +517,69 @@ impl Client {
         r?.map_err(dense_to_py)
     }
 
+    /// Read the footer of `url` and plan decoding of top-level sparse column
+    /// `column` (struct<indices: list<int>, values: list<float>>): a HEAD,
+    /// then one GET for the file tail; `size`, if given, must match the
+    /// HEAD. The plan is pinned to that object version (its ETag). Raises
+    /// UnsupportedLayout for a layout the native decoder does not reproduce
+    /// exactly. `use_histograms`: size the output exactly from the footer's
+    /// level histograms when present.
+    #[pyo3(signature = (url, column, size=None, use_histograms=true))]
+    fn sparse_plan(
+        &self,
+        py: Python<'_>,
+        url: String,
+        column: String,
+        size: Option<u64>,
+        use_histograms: bool,
+    ) -> PyResult<SparsePlan> {
+        self.check_pid()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let p = self
+            .wait(py, stop.clone(), sparse::plan_sparse_remote(&self.f, &url, &column, size, use_histograms, stop))?
+            .map_err(dense_to_py)?;
+        Ok(SparsePlan { p: Arc::new(p) })
+    }
+
+    /// read_sparse_into(plan, indptr, indices, values, chunks_in_flight=8)
+    ///     -> (nnz, n_cols, null_rows, null_lists)
+    ///
+    /// Fetch `plan`'s column chunks (pinned to plan.etag) and decode them
+    /// into CSR, as `decode_sparse_into` does from a file image: `indptr` an
+    /// int32 or int64 array of n_rows + 1, `indices` / `values` writable
+    /// byte buffers of at least plan.capacity entries (4 bytes; the size of
+    /// plan.value_dtype). Each chunk decodes as soon as it has downloaded,
+    /// while later ones are still downloading; up to `chunks_in_flight`
+    /// chunks at once. Nonzeros are packed from the start. Raises
+    /// InvalidData for refused data, UnsupportedLayout / CorruptParquet for
+    /// a file the decoder does not reproduce or that contradicts its footer
+    /// (and UnsupportedLayout if the object changed since the plan); on any
+    /// error the outputs are unspecified.
+    #[pyo3(signature = (plan, indptr, indices, values, chunks_in_flight=8))]
+    fn read_sparse_into(
+        &self,
+        py: Python<'_>,
+        plan: &SparsePlan,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        chunks_in_flight: usize,
+    ) -> PyResult<(u64, u64, u64, u64)> {
+        self.check_pid()?;
+        if plan.p.url.is_empty() {
+            return Err(PyValueError::new_err(
+                "plan has no url (made from footer bytes): use Client.sparse_plan, or decode_sparse_into for an image",
+            ));
+        }
+        let csr = CsrBuffers::get(indptr, indices, values, None, "indptr, indices and values")?;
+        let (f, p) = (self.f.clone(), plan.p.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let r = self.wait(py, stop.clone(), sparse::read_sparse(f, p, csr.dest, chunks_in_flight, stop));
+        drop(csr);
+        let r = r?.map_err(dense_to_py)?;
+        Ok((r.nnz, r.n_cols, r.null_rows, r.null_lists))
+    }
+
     #[getter]
     fn concurrency(&self) -> usize {
         self.f.cfg.concurrency
@@ -558,9 +629,232 @@ fn chunk_spans(py: Python<'_>, footer: &[u8], leaves: Vec<usize>) -> PyResult<Ve
     py.allow_threads(move || dense::chunk_spans(&footer, &leaves)).map_err(dense_to_py)
 }
 
+/// Footer-derived plan for decoding one file's sparse column; from
+/// `sparse_plan`. Read-only.
+#[pyclass(frozen, module = "rust_fetch")]
+struct SparsePlan {
+    p: Arc<sparse::SparsePlan>,
+}
+
+#[pymethods]
+impl SparsePlan {
+    /// The object the plan was read from ("" for one from `sparse_plan`).
+    #[getter]
+    fn url(&self) -> &str {
+        &self.p.url
+    }
+    /// ETag of the object version the plan (and every read made with it)
+    /// is pinned to; None if the store reports none or the plan came from
+    /// footer bytes.
+    #[getter]
+    fn etag(&self) -> Option<String> {
+        self.p.etag.clone()
+    }
+    #[getter]
+    fn column(&self) -> &str {
+        &self.p.column
+    }
+    #[getter]
+    fn n_rows(&self) -> u64 {
+        self.p.n_rows
+    }
+    #[getter]
+    fn num_row_groups(&self) -> usize {
+        self.p.row_groups.len()
+    }
+    /// Upper bound on the nonzeros: every index level in the footer.
+    #[getter]
+    fn nnz_bound(&self) -> u64 {
+        self.p.nnz_bound
+    }
+    /// Exact nonzeros from the footer's level histograms, or None.
+    #[getter]
+    fn nnz_exact(&self) -> Option<u64> {
+        self.p.nnz_exact
+    }
+    /// Entries the indices / values buffers must hold.
+    #[getter]
+    fn capacity(&self) -> u64 {
+        self.p.capacity()
+    }
+    #[getter]
+    fn value_dtype(&self) -> &'static str {
+        self.p.value_dtype()
+    }
+    /// The indices' stored integer type (decoded as its 32-bit pattern).
+    #[getter]
+    fn index_dtype(&self) -> &'static str {
+        self.p.index_dtype
+    }
+    #[getter]
+    fn column_bytes(&self) -> u64 {
+        self.p.column_bytes()
+    }
+    #[getter]
+    fn codec(&self) -> &'static str {
+        self.p.codec()
+    }
+    /// Bytes of the largest column chunk: the biggest staging buffer a
+    /// `Client.read_sparse_into` of this plan takes.
+    #[getter]
+    fn max_chunk_bytes(&self) -> u64 {
+        self.p.max_chunk_bytes()
+    }
+    /// Column chunks a `Client.read_sparse_into` fetches (two per row group).
+    #[getter]
+    fn num_chunks(&self) -> usize {
+        self.p.num_chunks()
+    }
+    /// (offset, length) of every column chunk the decode reads.
+    #[getter]
+    fn spans(&self) -> Vec<(u64, u64)> {
+        self.p
+            .row_groups
+            .iter()
+            .flat_map(|r| [(r.indices.offset, r.indices.len), (r.values.offset, r.values.len)])
+            .collect()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "rust_fetch.SparsePlan(column={:?}, n_rows={}, row_groups={}, nnz_bound={}, nnz_exact={:?}, values={}, indices={})",
+            self.p.column,
+            self.p.n_rows,
+            self.p.row_groups.len(),
+            self.p.nnz_bound,
+            self.p.nnz_exact,
+            self.p.value_dtype(),
+            self.p.index_dtype
+        )
+    }
+}
+
+/// sparse_plan(footer, column, file_size) -> SparsePlan
+///
+/// Plan decoding of top-level sparse column `column`
+/// (struct<indices: list<int>, values: list<float>>) from the raw thrift
+/// footer bytes (without length and magic). Raises UnsupportedLayout for a
+/// layout the native decoder does not reproduce exactly. `use_histograms`:
+/// size the output exactly from the footer's level histograms when present.
+#[pyfunction]
+#[pyo3(signature = (footer, column, file_size, use_histograms=true))]
+fn sparse_plan(py: Python<'_>, footer: &[u8], column: String, file_size: u64, use_histograms: bool) -> PyResult<SparsePlan> {
+    let footer = footer.to_vec();
+    let p = py
+        .allow_threads(move || sparse::plan_sparse(&footer, &column, file_size, use_histograms))
+        .map_err(dense_to_py)?;
+    Ok(SparsePlan { p: Arc::new(p) })
+}
+
+/// decode_sparse_into(plan, image, indptr, indices, values, threads=0)
+///     -> (nnz, n_cols, null_rows, null_lists)
+///
+/// Decode `plan`'s column from `image` (a byte buffer of the file with at
+/// least the plan's column chunks at their file offsets) into CSR, with the
+/// GIL released: `indptr` an int32 or int64 array of n_rows + 1, `indices`
+/// and `values` writable byte buffers of at least plan.capacity entries
+/// (4 bytes; plan.value_dtype's size). Nonzeros are packed from the start.
+/// n_cols = largest index (as uint32) + 1, so > 2^31 flags an index outside
+/// [0, 2^31). Null struct rows and null lists decode as empty rows and are
+/// counted. Raises InvalidData for refused data, UnsupportedLayout /
+/// CorruptParquet otherwise; on error the outputs are unspecified.
+#[pyfunction]
+#[pyo3(signature = (plan, image, indptr, indices, values, threads=0))]
+fn decode_sparse_into(
+    py: Python<'_>,
+    plan: &SparsePlan,
+    image: &Bound<'_, PyAny>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+    threads: usize,
+) -> PyResult<(u64, u64, u64, u64)> {
+    let img = PyBuffer::<u8>::get(image)
+        .map_err(|e| PyTypeError::new_err(format!("image must expose a byte buffer: {e}")))?;
+    if !img.is_c_contiguous() {
+        return Err(PyValueError::new_err("image buffer must be C-contiguous"));
+    }
+    let (img_addr, img_len) = (img.buf_ptr() as usize, img.len_bytes());
+    let csr = CsrBuffers::get(indptr, indices, values, Some((img_addr, img_len)), "image, indptr, indices and values")?;
+    let d = csr.dest;
+    let p = plan.p.clone();
+    let r = py.allow_threads(move || {
+        // SAFETY: every buffer is pinned by its PyBuffer (alive until after
+        // this closure), C-contiguous, the outputs writable, and none overlap.
+        let image = unsafe { std::slice::from_raw_parts(img_addr as *const u8, img_len) };
+        let ind = unsafe { std::slice::from_raw_parts_mut(d.indices.addr as *mut u8, d.indices.len as usize) };
+        let val = unsafe { std::slice::from_raw_parts_mut(d.values.addr as *mut u8, d.values.len as usize) };
+        let ip = if d.indptr_i64 {
+            sparse::Indptr::I64(unsafe { std::slice::from_raw_parts_mut(d.indptr as *mut i64, d.indptr_len) })
+        } else {
+            sparse::Indptr::I32(unsafe { std::slice::from_raw_parts_mut(d.indptr as *mut i32, d.indptr_len) })
+        };
+        sparse::decode_sparse(&p, image, ip, ind, val, threads)
+    });
+    drop((img, csr));
+    let r = r.map_err(dense_to_py)?;
+    Ok((r.nnz, r.n_cols, r.null_rows, r.null_lists))
+}
+
+/// The CSR output buffers of a sparse decode, pinned for the call: `indptr`
+/// an int64 or int32 array (by its buffer format), `indices` / `values`
+/// writable byte buffers. Dropping it releases the buffers.
+struct CsrBuffers {
+    dest: sparse::CsrDest,
+    _guards: (CsrPtr, PyBuffer<u8>, PyBuffer<u8>),
+}
+
+enum CsrPtr {
+    I64(PyBuffer<i64>),
+    I32(PyBuffer<i32>),
+}
+
+impl CsrBuffers {
+    /// Borrow the three outputs, refusing any two of them (or one of them
+    /// and `other`, an input's (address, length)) that overlap.
+    fn get(
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        other: Option<(usize, usize)>,
+        names: &str,
+    ) -> PyResult<Self> {
+        let ptr = match PyBuffer::<i64>::get(indptr) {
+            Ok(b) => CsrPtr::I64(b),
+            Err(_) => CsrPtr::I32(PyBuffer::<i32>::get(indptr).map_err(|e| {
+                PyTypeError::new_err(format!("indptr must be a C-contiguous int32 or int64 array: {e}"))
+            })?),
+        };
+        let (p_addr, p_len, p_item, p_ro, p_c) = match &ptr {
+            CsrPtr::I64(b) => (b.buf_ptr() as usize, b.item_count(), 8usize, b.readonly(), b.is_c_contiguous()),
+            CsrPtr::I32(b) => (b.buf_ptr() as usize, b.item_count(), 4usize, b.readonly(), b.is_c_contiguous()),
+        };
+        if p_ro || !p_c {
+            return Err(PyValueError::new_err("indptr must be writable and C-contiguous"));
+        }
+        let (ib, id) = writable_dest(indices)?;
+        let (vb, vd) = writable_dest(values)?;
+        let mut ranges = vec![(p_addr, p_len * p_item), (id.addr, id.len as usize), (vd.addr, vd.len as usize)];
+        ranges.extend(other);
+        for i in 0..ranges.len() {
+            for j in i + 1..ranges.len() {
+                let (a, b) = (ranges[i], ranges[j]);
+                if a.1 > 0 && b.1 > 0 && a.0 < b.0 + b.1 && b.0 < a.0 + a.1 {
+                    return Err(PyValueError::new_err(format!("{names} must not overlap")));
+                }
+            }
+        }
+        let dest = sparse::CsrDest { indptr: p_addr, indptr_len: p_len, indptr_i64: p_item == 8, indices: id, values: vd };
+        Ok(Self { dest, _guards: (ptr, ib, vb) })
+    }
+}
+
 #[pymodule]
 fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chunk_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(sparse_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_sparse_into, m)?)?;
+    m.add_class::<SparsePlan>()?;
+    m.add("InvalidData", m.py().get_type::<InvalidData>())?;
     m.add_class::<Client>()?;
     m.add_class::<DensePlan>()?;
     m.add("UnsupportedLayout", m.py().get_type::<UnsupportedLayout>())?;

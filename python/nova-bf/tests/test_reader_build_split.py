@@ -117,6 +117,7 @@ def _instrument(monkeypatch, read_s=0.0, filter_s=0.0, fail_rows=None, consume_s
     monkeypatch.delenv("NOVA_BF_READ_TIMING", raising=False)
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     ev = _Events()
 
     real_read = Store.read_columns

@@ -176,6 +176,7 @@ def test_scan_failure_before_id_coordinator_starts(ds, tmp_path, monkeypatch):
     # Injects its scan failure through Store.read_columns: pin the pyarrow path.
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     monkeypatch.setattr(compute, "Thread", thread)
     monkeypatch.setattr(compute.Store, "read_columns", read)
     cfg = _cfg(ds, tmp_path)

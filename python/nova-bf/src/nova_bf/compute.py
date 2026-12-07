@@ -64,7 +64,7 @@ from nova_bf.dates import convert_table_date_columns, normalize_date_fields
 from nova_bf.ids import make_point_id
 from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
-    rust_fetch_columns_enabled, rust_fetch_settings,
+    rust_fetch_columns_enabled, rust_fetch_settings, rust_fetch_sparse_enabled,
     sparse_to_coo_parts, check_finite,
 )
 from nova_bf.results import (
@@ -7379,6 +7379,7 @@ class _CorpusRead:
     use_native_dense: bool
     use_native_fetch: bool
     corpus_date_fmts: object
+    use_native_sparse: bool = False
     need_sparse_norms: bool = False
     sparse_q_nonneg: bool = False
     sparse_q_min_pos: float = float("inf")
@@ -7389,7 +7390,7 @@ class _CorpusRead:
 def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
                          filter_cols):
     """The corpus columns a scan reads and how: `(read_cols, read_timing,
-    use_native_dense, use_native_fetch, read_col_groups)`."""
+    use_native_dense, use_native_sparse, use_native_fetch, read_col_groups)`."""
     read_cols = list(dict.fromkeys(
         ([dense_col] if "dense" in vts_needed else [])
         + ([sparse_col] if "sparse" in vts_needed else [])
@@ -7412,6 +7413,18 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
     )
     if use_native_dense:
         logger.info("dense corpus column %r: rust_fetch read path (params.rust_fetch_dense)", dense_col)
+    # Same rule for the native sparse read (params.rust_fetch_sparse).
+    use_native_sparse = (
+        "sparse" in vts_needed and rust_fetch_sparse_enabled() and not read_timing
+        and read_cols.count(sparse_col) == 1
+        and sparse_col not in ([id_col] if id_col else []) + filter_cols
+        and sparse_col not in (
+            ([dense_col] if "dense" in vts_needed else [])
+            + ([multivector_col] if "multivector" in vts_needed else []))
+    )
+    if use_native_sparse:
+        logger.info("sparse corpus column %r: rust_fetch read path (params.rust_fetch_sparse)",
+                    sparse_col)
     # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
     # (params.rust_fetch_columns; see Store.read_columns_fetched).
     use_native_fetch = rust_fetch_columns_enabled() and not read_timing
@@ -7426,7 +7439,8 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
                   if c not in (dense_col, sparse_col, multivector_col)
                   and c not in ("text", "url")],
     } if read_timing else None
-    return read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups
+    return (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
+            read_col_groups)
 
 def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     """Read and decode a corpus file for the filter-build stage.
@@ -7439,6 +7453,7 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     filter_cols, filter_users, read_cols = rd.filter_cols, rd.filter_users, rd.read_cols
     read_col_groups, read_timing = rd.read_col_groups, rd.read_timing
     use_native_dense, use_native_fetch = rd.use_native_dense, rd.use_native_fetch
+    use_native_sparse = rd.use_native_sparse
     corpus_date_fmts, need_sparse_norms = rd.corpus_date_fmts, rd.need_sparse_norms
     sparse_q_nonneg, sparse_q_min_pos = rd.sparse_q_nonneg, rd.sparse_q_min_pos
     query_vocab, query_vocab_lut = rd.query_vocab, rd.query_vocab_lut
@@ -7446,25 +7461,38 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     # Optional per-file read timing
     rt: dict | None = None
     
-    # Native dense reads return decoded vectors; PyArrow reads only the
-    # remaining columns to avoid downloading dense data twice.
+    # Native dense / sparse reads return decoded vectors; PyArrow reads only
+    # the remaining columns to avoid downloading vector data twice.
     # None triggers the PyArrow fallback.
     try:
-        native = (
-            cstore.read_dense_versioned(f.read_path, dense_col)
-            if use_native_dense else None
-        )
-        native_dense, native_etag = native if native is not None else (None, None)
+        # vector type -> its natively decoded vectors, all of one object version
+        native: dict = {}
+        native_etag = None
+        if use_native_dense:
+            got = cstore.read_dense_versioned(f.read_path, dense_col)
+            if got is not None:
+                native["dense"], native_etag = got
+        if use_native_sparse:
+            # Pinned to the dense read's version, if there was one (None, and
+            # so a pyarrow read of the column, if the file changed since).
+            got = cstore.read_sparse_versioned(f.read_path, sparse_col, etag=native_etag)
+            if got is not None:
+                native["sparse"] = got[0]
+                if "dense" not in native:
+                    native_etag = got[1]
+        got = None
+        native_cols = {"dense": dense_col, "sparse": sparse_col}
         if read_timing:
             table, rt = profiling.fetch_and_decode(
                 cstore, f.read_path, read_cols, read_col_groups)
-        elif native_dense is not None:
-            rest_cols = [c for c in read_cols if c != dense_col]
+        elif native:
+            rest_cols = [c for c in read_cols
+                         if c not in [native_cols[vt] for vt in native]]
             table = None
             fetch_pinned = False
             if rest_cols:
                 # Native download pinned to the SAME version as the
-                # dense read (None if that version is gone).
+                # native vector reads (None if that version is gone).
                 fetched = (cstore.read_columns_fetched(f.read_path, rest_cols,
                                                        etag=native_etag)
                            if use_native_fetch else None)
@@ -7482,14 +7510,16 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
                 # Read everything again in ONE pyarrow read.
                 logger.warning("%s changed during the read; re-reading it with "
                                "pyarrow", f.key)
-                native_dense = None
+                native = {}
                 table = cstore.read_columns(f.read_path, read_cols)
-            if (table is not None and native_dense is not None
-                    and len(table) != native_dense.shape[0]):
-                raise ValueError(
-                    f"{f.key}: native dense read gave {native_dense.shape[0]} "
-                    f"rows but the other columns have {len(table)}"
-                )
+            if table is not None:
+                for vt, vec in native.items():
+                    n_native = vec.shape[0] if vt == "dense" else len(vec[0]) - 1
+                    if len(table) != n_native:
+                        raise ValueError(
+                            f"{f.key}: native {vt} read gave {n_native} "
+                            f"rows but the other columns have {len(table)}"
+                        )
         else:
             fetched = (cstore.read_columns_fetched(f.read_path, read_cols)
                        if use_native_fetch else None)
@@ -7517,12 +7547,11 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     arrs: dict[str, object] = {}
     ts = time.perf_counter()
     if "dense" in vts_needed:
-        arrs["dense"] = (native_dense if native_dense is not None
+        arrs["dense"] = (native.pop("dense") if "dense" in native
                          else dense_to_2d(table[dense_col]))
         # Same check on both read paths (native rust_fetch and
         # pyarrow): a chunked np.isfinite over the decoded array.
         check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
-    native_dense = None
     if rt is not None:
         # Recorded only when the stage RAN
         if "dense" in vts_needed:
@@ -7538,9 +7567,10 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
         ts = time.perf_counter()
     if "sparse" in vts_needed:
         # Time sparse decode, norms/gate, and vocab remap separately.
-        sp_offsets, sp_idx, sp_val = sparse_to_coo_parts(
+        sp_offsets, sp_idx, sp_val = (native.pop("sparse") if "sparse" in native
+                                      else sparse_to_coo_parts(
             table[sparse_col],
-            source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)")
+            source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)"))
         # Original (pre-remap) values: a NaN anywhere in the file
         # is an error, even on a token no query uses.
         check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
@@ -7577,7 +7607,9 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     # Keep only filter columns; vector/ID data is already retained elsewhere.
     # `table` is None only on the native path with no other
     # columns to read (no ids, filters or other vector types).
-    n_rows_file = len(table) if table is not None else int(arrs["dense"].shape[0])
+    n_rows_file = (len(table) if table is not None
+                   else int(arrs["dense"].shape[0]) if "dense" in arrs
+                   else len(arrs["sparse"][0]) - 1)
     ts = time.perf_counter()
     if filter_cols:
         table = table.select(filter_cols)
@@ -7617,7 +7649,8 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
 def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
     """The run's rust_fetch settings from `cfg.params` (see `configure_rust_fetch`)."""
     configure_rust_fetch(
-        dense=cfg.params.rust_fetch_dense, columns=cfg.params.rust_fetch_columns,
+        dense=cfg.params.rust_fetch_dense, sparse=cfg.params.rust_fetch_sparse,
+        columns=cfg.params.rust_fetch_columns,
         concurrency=cfg.params.rust_fetch_concurrency,
         part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
         staging_mib=cfg.params.rust_fetch_staging_mib, threads=cfg.params.rust_fetch_threads,
@@ -7660,13 +7693,15 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
         mine = mine[:max_files]
     dense_col, id_col = cfg.corpus.dense_column, cfg.corpus.id_column
     sparse_col, multivector_col = cfg.corpus.sparse_column, cfg.corpus.multivector_column
-    read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups = (
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
+     read_col_groups) = (
         _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col, []))
     rd = _CorpusRead(
         cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=sparse_col,
         multivector_col=multivector_col, id_col=id_col, filter_cols=[], filter_users={},
         read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
         use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+        use_native_sparse=use_native_sparse,
         corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
     return _read_corpus_iter(rd, mine, io_workers)
 
@@ -9135,7 +9170,8 @@ def run_compute(
 
     corpus_date_fmts = normalize_date_fields(cfg.corpus.date_fields)
 
-    read_cols, read_timing, use_native_dense, use_native_fetch, read_col_groups = (
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
+     read_col_groups) = (
         _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col,
                              id_col, filter_cols))
     # HERE, not in `profiling.configure()`: that runs after the reader threads
@@ -9217,6 +9253,7 @@ def run_compute(
             filter_cols=filter_cols, filter_users=filter_users, read_cols=read_cols,
             read_col_groups=read_col_groups, read_timing=read_timing,
             use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+            use_native_sparse=use_native_sparse,
             corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
             sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
             query_vocab=query_vocab, query_vocab_lut=query_vocab_lut)

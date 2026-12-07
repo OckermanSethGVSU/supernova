@@ -28,6 +28,11 @@ pub enum DenseError {
     /// The bytes contradict themselves (bad thrift, sizes that don't add up).
     #[error("corrupt parquet: {0}")]
     Corrupt(String),
+    /// The file decodes, but its data is refused (e.g. a sparse row whose
+    /// indices and values lists differ in length) or the caller's buffers
+    /// do not fit it: pyarrow-based readers raise ValueError here too.
+    #[error("{0}")]
+    Invalid(String),
     #[error(transparent)]
     Fetch(#[from] FetchError),
 }
@@ -52,7 +57,7 @@ pub enum Codec {
 }
 
 impl Codec {
-    fn from_parquet(c: Compression) -> DResult<Self> {
+    pub(crate) fn from_parquet(c: Compression) -> DResult<Self> {
         Ok(match c {
             Compression::UNCOMPRESSED => Codec::Uncompressed,
             Compression::SNAPPY => Codec::Snappy,
@@ -75,7 +80,7 @@ impl Codec {
 
     /// Decompresses `src` into `out`, validating the expected output size
     /// and bounding allocations to prevent malformed-header overflows.
-    fn decompress_vec(&self, src: &[u8], expected: usize, out: &mut Vec<u8>) -> DResult<()> {
+    pub(crate) fn decompress_vec(&self, src: &[u8], expected: usize, out: &mut Vec<u8>) -> DResult<()> {
         use std::io::Read;
         match self {
             Codec::Uncompressed | Codec::Snappy | Codec::Lz4Raw => {
@@ -318,10 +323,16 @@ async fn fetch_vec(f: &Fetcher, url: &str, offset: u64, len: u64, opts: &ReadOpt
     Ok(v)
 }
 
-/// Read the footer of `url` and plan decoding of top-level column `column`.
-pub async fn plan_dense(f: &Fetcher, url: &str, column: &str, size: Option<u64>, stop: Arc<AtomicBool>) -> DResult<DensePlan> {
-    // Always HEAD: the ETag pins every later read to this object version
-    // (and a caller-supplied size must agree with it).
+/// HEAD `url` and fetch its raw thrift footer (without length and magic).
+/// Returns `(footer, file size, ETag)`; the ETag pins every later read of
+/// this plan to the object version the footer came from, and a
+/// caller-supplied `size` must agree with the HEAD.
+pub(crate) async fn fetch_footer(
+    f: &Fetcher,
+    url: &str,
+    size: Option<u64>,
+    stop: Arc<AtomicBool>,
+) -> DResult<(Vec<u8>, u64, Option<String>)> {
     // Raced with `stop` (dropping a HEAD future is always safe).
     let (head_size, etag) = tokio::select! {
         r = f.head(url) => r?,
@@ -357,6 +368,14 @@ pub async fn plan_dense(f: &Fetcher, url: &str, column: &str, size: Option<u64>,
     } else {
         fetch_vec(f, url, size - 8 - flen, flen, &opts).await?
     };
+    Ok((footer, size, etag))
+}
+
+/// Read the footer of `url` and plan decoding of top-level column `column`.
+pub async fn plan_dense(f: &Fetcher, url: &str, column: &str, size: Option<u64>, stop: Arc<AtomicBool>) -> DResult<DensePlan> {
+    // Always HEAD: the ETag pins every later read to this object version
+    // (and a caller-supplied size must agree with it).
+    let (footer, size, etag) = fetch_footer(f, url, size, stop).await?;
     let mut plan = plan_from_footer(&footer, column, size)?;
     plan.url = url.to_string();
     plan.etag = etag;
@@ -1047,15 +1066,15 @@ impl<'a> Thrift<'a> {
     }
 }
 
-const PAGE_DATA: i32 = 0;
-const PAGE_INDEX: i32 = 1;
-const PAGE_DICT: i32 = 2;
-const PAGE_DATA_V2: i32 = 3;
+pub(crate) const PAGE_DATA: i32 = 0;
+pub(crate) const PAGE_INDEX: i32 = 1;
+pub(crate) const PAGE_DICT: i32 = 2;
+pub(crate) const PAGE_DATA_V2: i32 = 3;
 
-const ENC_PLAIN: i32 = 0;
-const ENC_PLAIN_DICTIONARY: i32 = 2;
-const ENC_RLE: i32 = 3;
-const ENC_RLE_DICTIONARY: i32 = 8;
+pub(crate) const ENC_PLAIN: i32 = 0;
+pub(crate) const ENC_PLAIN_DICTIONARY: i32 = 2;
+pub(crate) const ENC_RLE: i32 = 3;
+pub(crate) const ENC_RLE_DICTIONARY: i32 = 8;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PageHeader {
@@ -1269,7 +1288,7 @@ impl<'a> Hybrid<'a> {
 
 /// Value `k` of a bit-packed run.
 #[inline]
-fn unpack(bytes: &[u8], bw: u32, k: usize) -> u32 {
+pub(crate) fn unpack(bytes: &[u8], bw: u32, k: usize) -> u32 {
     if bw == 0 {
         return 0;
     }
@@ -1282,7 +1301,7 @@ fn unpack(bytes: &[u8], bw: u32, k: usize) -> u32 {
     (w & ((1u64 << bw) - 1)) as u32
 }
 
-fn level_width(max: i16) -> u32 {
+pub(crate) fn level_width(max: i16) -> u32 {
     if max <= 0 { 0 } else { 16 - (max as u16).leading_zeros() }
 }
 
@@ -1460,7 +1479,7 @@ fn decode_dict_stoppable(
 /// few bytes each even as 1-value RLE runs) plus both level streams (each
 /// at most ~6 bytes per value as 1-value runs) plus headers/prefixes. Keeps
 /// a header that LIES about its size from allocating gigabytes.
-fn page_cap(n: usize, elem: usize) -> usize {
+pub(crate) fn page_cap(n: usize, elem: usize) -> usize {
     n.saturating_mul(elem.max(6) + 12).saturating_add(256)
 }
 

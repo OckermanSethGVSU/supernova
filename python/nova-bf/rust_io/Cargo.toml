@@ -1,6 +1,6 @@
 [package]
 name = "rust_fetch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "High-throughput native S3 (and file://) range downloader for Python: GIL-free, writes straight into a caller-provided buffer"
 publish = false

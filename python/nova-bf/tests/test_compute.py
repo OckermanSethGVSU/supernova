@@ -284,6 +284,7 @@ def test_slow_first_file_cannot_flood_host_memory(tmp_path, monkeypatch):
     # Instruments the pyarrow read path (Store.read_columns): pin it.
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     import threading
     import time
 
