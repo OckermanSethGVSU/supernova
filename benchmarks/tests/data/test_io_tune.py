@@ -976,7 +976,8 @@ def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, m
     assert s["sweep"][0]["ring_GB"] == pytest.approx(5 * block / 1e9)
     assert float(rows[0]["column_bytes"]) == sum(f.column_bytes for f in foot.values())
     txt = open(out / "summary.txt").read()
-    assert txt.startswith(f"{modality} corpus ") and "rust_fetch_columns: true" in txt
+    key = io_tune.NOVABF_NATIVE_KEY[modality]   # sparse: rust_fetch_sparse; multivector: _columns
+    assert txt.startswith(f"{modality} corpus ") and f"rust_fetch_{key}: true" in txt
 
 
 def test_a_column_of_another_modality_is_refused(tmp_path):
@@ -1060,20 +1061,23 @@ def test_novabf_reads_the_modalitys_column_through_its_own_reader(tmp_path, monk
 @pytest.mark.slow
 @pytest.mark.parametrize("modality", ["sparse", "multivector"])
 def test_a_codec_config_with_its_native_column_read_off_is_an_error_row(tmp_path, modality):
-    """sparse / multivector go through rust_fetch_columns, not rust_fetch_dense: with the column
-    switch off (the dense one left on) the setting is an error row, never compared"""
+    """sparse goes through rust_fetch_sparse and multivector through rust_fetch_columns, not
+    rust_fetch_dense: with the modality's switch off (the dense one left on) the setting is an
+    error row, never compared"""
     pytest.importorskip("nova_bf.compute")
     data, _ = _codec_corpus(tmp_path, modality)
     cfg = _nb_codec_cfg(tmp_path, modality)
-    cfg.write_text(cfg.read_text().replace("rust_fetch_columns: true",
-                                           "rust_fetch_columns: false\n  rust_fetch_dense: true"))
+    key = io_tune.NOVABF_NATIVE_KEY[modality]
+    cfg.write_text(cfg.read_text().replace(
+        "rust_fetch_columns: true",
+        f"rust_fetch_columns: true\n  rust_fetch_{key}: false\n  rust_fetch_dense: true"))
     out = tmp_path / "out"
     assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
                          "--out", str(out), "--conc", "16", "--prefetch", "2", "--passes", "1",
                          "--warmup-files", "0", "--no-floor", "--novabf-config", str(cfg)]) == 0
     s = json.load(open(out / "summary.json"))
     (f,) = s["novabf"]["failed"]
-    assert s["novabf"]["table"] == [] and "rust_fetch columns False" in f["error"]
+    assert s["novabf"]["table"] == [] and f"rust_fetch {key} False" in f["error"]
 
 
 @pytest.mark.slow
@@ -1098,4 +1102,4 @@ searches: [{{vector_type: sparse, metric: dot, k: 5}}]
     assert (s["modality"], s["column"]) == ("sparse", "vec") and s["sweep"]
     # the header names the switch the sparse read goes through
     txt = open(out / "summary.txt").read()
-    assert "(rust_fetch_columns True)" in txt and "rust_fetch_dense" not in txt
+    assert "(rust_fetch_sparse True)" in txt and "rust_fetch_dense" not in txt

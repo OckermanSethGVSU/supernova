@@ -50,8 +50,8 @@ READ_MODES = ("native",)
 ARROW = "arrow"
 FILE_MODES = (ARROW, "native")
 # nova-bf's rust_fetch defaults (io.py): in-flight GETs per process-wide client
-# (NOVA_BF_RUST_FETCH_CONC), bytes per GET (..._PART_MIB), row groups in flight per
-# file (..._CHUNKS)
+# (NOVA_BF_RUST_FETCH_CONC), bytes per GET (..._PART_MIB), column chunks in flight
+# per file (..._CHUNKS; dense: one per row group, sparse: two)
 NATIVE_CONCURRENCY = 128
 NATIVE_PART_BYTES = 16 << 20
 NATIVE_CHUNKS_IN_FLIGHT = 8
@@ -606,11 +606,17 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
             return x
     if codec is not None:
         if mode == "native":
-            # nova-bf's path for a sparse column: rust_fetch downloads it,
-            # pyarrow decodes (rust_fetch's own decoder is dense only)
-            return _read_native_sparse(fs, path, column, dtype, stats, size,
-                                       range_concurrency, range_bytes, footers, rec, out,
-                                       codec)
+            if hasattr(codec, "decode_native"):
+                # nova-bf's path for a sparse column: rust_fetch downloads the
+                # column's chunks and decodes them itself
+                return _read_native_sparse(fs, path, column, dtype, stats, size,
+                                           range_concurrency, range_bytes, footers, rec,
+                                           out, codec)
+            # nova-bf's path for a multivector column: rust_fetch downloads it,
+            # pyarrow decodes
+            return _read_native_fetched(fs, path, column, dtype, stats, size,
+                                        range_concurrency, range_bytes, footers, rec, out,
+                                        codec)
         batch_bytes = 0
     if mode == "native":
         return read_native(fs, path, column, dtype, stats, size, range_concurrency,
@@ -866,8 +872,8 @@ def _native_dense(fs, path, column, foot, concurrency, part_bytes, out, dtype):
         raise NativeRefused(f"{type(e).__name__}: {e}") from e
     return x, plan, t_plan
 
-# Native fetch for columns not decoded directly by rust_fetch (sparse, IDs, text,
-# filters). Downloads only the required Parquet chunks, then decodes with PyArrow.
+# Native fetch for columns not decoded directly by rust_fetch (multivector, IDs,
+# text, filters). Downloads only the required Parquet chunks, then decodes with PyArrow.
 # Unlike nova-bf, unsupported files raise an error instead of falling back to PyArrow.
 
 _FETCH_PAD = 4096           # io.py: past each chunk (PARQUET-816 page-header slack)
@@ -1084,10 +1090,11 @@ def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=N
     return table, image, fetched, t_fetched, now()
 
 
-def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_bytes,
-                        footers, rec, out, codec):
-    """``read_native`` for a codec column (sparse / multivector): rust_fetch download,
-    pyarrow decode, then ``codec.decode`` into the packed block (``out`` unless widened).
+def _read_native_fetched(fs, path, column, dtype, stats, size, concurrency, part_bytes,
+                         footers, rec, out, codec):
+    """``read_native`` for a codec column rust_fetch does not decode (multivector):
+    rust_fetch download, pyarrow decode, then ``codec.decode`` into the packed block
+    (``out`` unless widened).
 
     Timing: ``fetch`` (= ``native_read``) = HEAD + footer + chunk GETs and the range
     planning; ``read_table`` = pyarrow decode from the image; ``convert`` = footer
@@ -1145,6 +1152,114 @@ def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_
         rec.update(w_start=t0, w_end=t3, fetch=t1 - t0, read_table=read_table,
                    convert=convert, widen=t3 - t2, native_read=t1 - t0,
                    read_path="native-fetch")
+    return x
+
+
+def native_sparse_mismatch(foot, plan):
+    """Why pyarrow would not read the column as the plan's sparse struct, or None.
+
+    The sparse twin of ``native_schema_mismatch``, against the pyarrow-parsed ``Footer``
+    (which honours ``ARROW:schema``): the same rows, nonzero bound and value width."""
+    if foot.sparse_nnz is None:
+        return "pyarrow does not read the column as a sparse struct<indices, values>"
+    if foot.num_rows != plan.n_rows:
+        return f"pyarrow's footer has {foot.num_rows} rows, rust_fetch {plan.n_rows}"
+    if foot.sparse_nnz != plan.nnz_bound:
+        return f"pyarrow's footer bounds the nonzeros by {foot.sparse_nnz}, rust_fetch " \
+               f"{plan.nnz_bound}"
+    bits = {"float16": 16, "float32": 32}.get(plan.value_dtype)
+    if foot.sparse_value_bits != bits:
+        return f"pyarrow reads {foot.sparse_value_bits}-bit values, rust_fetch {plan.value_dtype}"
+    return None
+
+
+def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_bytes,
+                        footers, rec, out, codec):
+    """``read_native`` for a sparse column: nova-bf's ``Store.read_sparse_versioned``.
+
+    ``sparse_plan`` (a HEAD + the footer GET), checked against pyarrow's footer, then
+    ``codec.decode_native``: ``read_sparse_into`` fetches the column's chunks (ETag-pinned)
+    and decodes each as it lands, straight into the packed block (``out`` unless widened).
+    Timing as ``read_native``: ``fetch`` = uncached footer read + plan; ``read_table`` (=
+    ``native_read``) = the chunk GETs and decode, pipelined inside rust_fetch; ``convert`` =
+    the block's checks and layout; ``widen`` = ``codec.widen``. A file rust_fetch refuses
+    raises ``NativeRefused`` (nova-bf would read it with pyarrow); data ``table_csr``
+    refuses raises ValueError as in arrow mode."""
+    t0 = now()
+    if size is None:
+        size = fs.get_file_info(path).size
+    if size == 0:
+        raise ValueError(f"{path}: empty file")
+    foot = footers.get(path) if footers is not None else None
+    if foot is None:
+        foot = read_footer(fs, path, column)  # pyarrow's view, for the schema guard
+        if footers is not None:
+            footers[path] = foot
+    rust_fetch = native_import()
+    refusals = (ValueError, MemoryError, rust_fetch.CorruptParquet)
+
+    def refused(why):
+        return NativeRefused(f"{path}: --read-mode native refused this file ({why}); "
+                             "nova-bf would read it with pyarrow")
+    if column.startswith("__") or any("=" in seg for seg in path.split("/")[:-1]):
+        raise refused("a __ column or a hive k=v directory: io.py reads it with pyarrow "
+                      "(dataset semantics)")
+    url, region = native_url(fs, path)
+    client = native_client(region, concurrency, part_bytes)
+    if not (hasattr(client, "sparse_plan") and hasattr(client, "read_sparse_into")):
+        # nova-bf would read sparse files with pyarrow on such a build; native
+        # mode never reads another way, so the build must be updated.
+        raise RuntimeError(f"--read-mode native: the installed rust_fetch "
+                           f"({getattr(rust_fetch, '__version__', '?')}) has no native sparse "
+                           "decoder; rebuild python/nova-bf/rust_io (`make bf`)")
+    try:
+        plan = client.sparse_plan(url, column, None)
+    except refusals as e:
+        raise refused(f"{type(e).__name__}: {e}") from e
+    t1 = now()
+    why = native_sparse_mismatch(foot, plan)
+    if why:
+        raise refused(why)
+    if plan.n_rows == 0:
+        raise ValueError(f"{path}: empty file")
+    t_read = []
+
+    def read_into(indptr, indices, values):
+        t = now()
+        try:
+            return client.read_sparse_into(plan, indptr, indices, values,
+                                           NATIVE_CHUNKS_IN_FLIGHT)
+        except refusals as e:
+            raise refused(f"{type(e).__name__}: {e}") from e
+        finally:
+            t_read.append(now() - t)
+    if getattr(codec, "decode_stats", False):
+        x = codec.decode_native(read_into, plan, column, dtype, out, stats=stats)
+    else:
+        x = codec.decode_native(read_into, plan, column, dtype, out)
+    t2 = t3 = now()
+    if codec.needs_widen(x, dtype):
+        x = codec.widen(x, dtype)
+        t3 = now()
+    read_table = sum(t_read)
+    convert = (t2 - t1) - read_table
+    if stats is not None:
+        stats.add("fetch", t1 - t0)
+        stats.add("read_table", read_table)
+        stats.add("native_read", read_table)
+        stats.add("convert", convert)
+        stats.add("decode", read_table + convert)
+        stats.add("widen", t3 - t2)
+        stats.add("bytes", foot.column_bytes)
+        stats.add("rows", codec.rows(x))
+        stats.add("files", 1)
+        stats.add("native_fallbacks", 0)
+        stats.add("row_groups", foot.num_row_groups)
+        stats.peak("max_row_groups", foot.num_row_groups)
+    if rec is not None:
+        rec.update(w_start=t0, w_end=t3, fetch=t1 - t0, read_table=read_table,
+                   convert=convert, widen=t3 - t2, native_read=read_table,
+                   read_path="native", native_etag=plan.etag)
     return x
 
 

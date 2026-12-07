@@ -372,8 +372,9 @@ def test_io_tune_on_cpu_for_sparse_and_multivector(tmp_path, modality):
     assert rec["cmd"][rec["cmd"].index("--column") + 1] == exp["corpus"]["column"]
     md = open(os.path.join(run, "tune.md")).read()
     assert md.startswith(f"# bench tune s4_{modality} ({modality}: read-only I/O tune")
+    switch = {"sparse": "rust_fetch_sparse", "multivector": "rust_fetch_columns"}[modality]
     for col in ("network ceiling", "ring slots", "% ceiling", "RECOMMENDED: ",
-                "rust_fetch_columns: true", "nova-bf io_workers", "YAML change"):
+                f"{switch}: true", "nova-bf io_workers", "YAML change"):
         assert col in md, col
     rows = list(csv.DictReader(open(os.path.join(run, "sweep.csv"))))
     n = {r["rows"] for r in rows}

@@ -156,6 +156,9 @@ _add(_harness("cuvs", "cuvs", ("dense", "sparse", "filtered"), {
 _add(_harness("spare", "spare", ("sparse",), {
     "spare_mode": Knob("--spare-mode", str, True, "SPARe mode", SPARE_MODES),
     "spare_max_mib": Knob("--spare-max-mib", int, True, "batched SPARe memory budget (MiB)"),
+    "spare_topk_layout": Knob("--spare-topk-layout", str, True,
+                              "batched dot top-k: contiguous copy (default) | strided",
+                              ("contiguous", "strided")),
     "no_spare_events": Knob("--no-spare-events", bool, True, "drop SPARe's CUDA stage events"),
     **SPARSE_PROJECT,
 }, {
@@ -168,6 +171,7 @@ _add(_harness("spare", "spare", ("sparse",), {
 }, doc="SPARe; batched modes are ours (baselines/spare), released modes are SPARe as released",
    # the harness refuses these knobs in the other modes
    mode_knob="spare_mode", mode_only={"spare_max_mib": lambda m: not spare_released(m),
+                                      "spare_topk_layout": lambda m: m == "dot",
                                       "no_spare_events": lambda m: m in SPARE_STAGED_MODES}))
 _add(_harness("pylate", "pylate", ("multivector",), {
     "pylate_mode": Knob("--pylate-mode", str, True, "PyLate mode", PYLATE_MODES),

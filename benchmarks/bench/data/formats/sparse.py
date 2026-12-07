@@ -11,6 +11,10 @@ Blocks are packed into a single uint8 buffer with 256-byte-aligned
 sections for the header, row offsets, indices, and values. This allows
 each block to be transferred to the GPU in one copy.
 
+Files are decoded either from an Arrow table (``table_csr``) or, in native
+read mode, by rust_fetch's sparse decoder straight into the block
+(``native_csr``); both give the same block.
+
 Queries are canonicalized at load time by sorting indices and summing
 duplicates, as required for cuVS. Corpus rows remain unchanged.
 """
@@ -219,6 +223,88 @@ def table_csr(table, column, out=None):
     return x
 
 
+def _native_checks(column, n_cols, null_rows, null_lists):
+    """The data checks ``table_csr`` makes on the Arrow table, on a native decode's counts."""
+    if null_rows:
+        raise ValueError(f"column {column!r} has {null_rows} null rows")
+    if null_lists:
+        raise ValueError(f"column {column!r}: null indices / values lists")
+    if n_cols > INT32_MAX + 1:  # the largest index's 32-bit pattern, as unsigned, + 1
+        raise ValueError(f"column {column!r}: indices outside [0, 2^31)")
+
+
+def native_csr(read_into, plan, column, out=None):
+    """``table_csr`` with rust_fetch's sparse decoder: the same packed block, decoded straight
+    into ``out`` (a ring slot) or a new Arrow array, with no Arrow table in between.
+
+    ``plan`` is the file's ``rust_fetch.SparsePlan``; ``read_into(indptr, indices, values)``
+    decodes it into the given int32 array and byte buffers and returns ``(nnz, n_cols,
+    null_rows, null_lists)``. The block is first laid out for ``plan.capacity`` nonzeros (the
+    exact count from the footer's level histograms, else an upper bound); a decode that
+    packed fewer moves the values section down to where ``table_csr`` puts it. Refuses what
+    ``table_csr`` refuses."""
+    n = plan.n_rows
+    if n == 0:
+        raise ValueError(f"column {column!r} has no rows")
+    cap = plan.capacity
+    if plan.nnz_exact is not None and cap > INT32_MAX:
+        raise ValueError(f"column {column!r}: {cap} nonzeros in one file, more than "
+                         "int32 CSR (cuVS's sparse brute force) can index")
+    vdt = np.dtype(plan.value_dtype)
+    x = new_packed(n, cap, vdt, out)
+    c = unpack(x)
+    nnz, n_cols, null_rows, null_lists = read_into(c.indptr, c.indices.view(np.uint8),
+                                                   c.values.view(np.uint8))
+    _native_checks(column, n_cols, null_rows, null_lists)
+    if nnz != cap:
+        # rewrite the header for nnz (the values section may start earlier), then move the
+        # values there (numpy copies overlapping ranges correctly)
+        vals = c.values[:nnz]
+        x = new_packed(n, nnz, vdt, x if out is None else out)
+        np.copyto(unpack(x).values, vals)
+        del vals
+    del c
+    set_n_cols(x, n_cols)
+    return x
+
+
+def native_csr_projected(read_into, plan, column, vocab, lut, remap, out=None, stats=None):
+    """``table_csr_projected`` with rust_fetch's sparse decoder: the file decodes into
+    temporary CSR arrays (row offsets int64, indices at their stored width, values as
+    stored, as the Arrow path hands them to ``remap``), then is projected and packed into
+    ``out`` exactly as ``table_csr_projected`` does. ``read_into`` as in ``native_csr``."""
+    n = plan.n_rows
+    if n == 0:
+        raise ValueError(f"column {column!r} has no rows")
+    offs = np.empty(n + 1, np.int64)
+    wide = plan.index_dtype in ("int32", "uint32")
+    idx = np.empty(plan.capacity, plan.index_dtype if wide else np.int32)
+    val = np.empty(plan.capacity, plan.value_dtype)
+    stored, n_cols, null_rows, null_lists = read_into(offs, idx.view(np.uint8),
+                                                      val.view(np.uint8))
+    _native_checks(column, n_cols, null_rows, null_lists)
+    idx, val = idx[:stored], val[:stored]
+    if not wide:  # the decoder writes the 32-bit pattern; Arrow keeps the stored width
+        idx = idx.astype(plan.index_dtype)
+    vdt = np.dtype(plan.value_dtype)
+    t0 = now()
+    offs, idx, val = remap(offs, idx, val, vocab, lut)
+    if stats is not None:
+        stats.add("project", now() - t0)
+    kept = len(idx)
+    if kept > INT32_MAX:
+        raise ValueError(f"column {column!r}: {kept} nonzeros kept in one file, more than "
+                         "int32 CSR (cuVS's sparse brute force) can index")
+    x = new_packed(n, kept, vdt, out)
+    c = unpack(x)
+    np.copyto(c.indptr, offs, casting="unsafe")
+    np.copyto(c.indices, idx, casting="unsafe")
+    np.copyto(c.values, val, casting="same_kind")
+    set_n_cols(x, len(vocab))
+    _proj(x)[:] = (PROJ_MAGIC, stored)
+    return x
+
+
 def widen_packed(x, dtype):
     """``x`` with its values cast to ``dtype`` (a new packed block); ``x`` itself if already so."""
     c = unpack(x)
@@ -236,7 +322,10 @@ def widen_packed(x, dtype):
 
 class SparseCodec:
     """sources.py's codec for sparse columns: decode, widen values, count rows, and bound the
-    block size from the footer. Stateless, so it pickles into reader processes."""
+    block size from the footer. Stateless, so it pickles into reader processes.
+
+    ``decode_native`` is native read mode's decode (sources.py calls it instead of fetching
+    the column for pyarrow): rust_fetch's sparse decoder, straight into the block."""
 
     name = "sparse"
 
@@ -248,6 +337,12 @@ class SparseCodec:
                 and stored_value_dtype(typ) != np.dtype(dtype):
             out = None
         return table_csr(table, column, out)
+
+    def decode_native(self, read_into, plan, column, dtype, out, stats=None):
+        """``decode`` for native read mode (see ``native_csr``); ``out`` as in ``decode``."""
+        if out is not None and dtype is not None and np.dtype(plan.value_dtype) != np.dtype(dtype):
+            out = None
+        return native_csr(read_into, plan, column, out)
 
     def needs_widen(self, x, dtype):
         return dtype is not None and unpack(x).values.dtype != np.dtype(dtype)
@@ -375,6 +470,12 @@ class ProjectingCodec(SparseCodec):
             out = None
         return table_csr_projected(table, column, self.vocab, self.lut, self._remap, out,
                                    stats)
+
+    def decode_native(self, read_into, plan, column, dtype, out, stats=None):
+        if out is not None and dtype is not None and np.dtype(plan.value_dtype) != np.dtype(dtype):
+            out = None
+        return native_csr_projected(read_into, plan, column, self.vocab, self.lut,
+                                    self._remap, out, stats)
 
 
 def project_queries(q):

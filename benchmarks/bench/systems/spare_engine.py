@@ -36,9 +36,11 @@ def spare_events_str(args):
 
 
 SPARE_DEFAULT_MAX_MIB = 8192  # --spare-max-mib's default: cuVS's stock tile, 32768^2 x 8 B
-# spare_batched's defaults, recorded in sparse_batches: dot top-k on a contiguous copy,
+# spare_batched's defaults, recorded in sparse_batches: dot top-k on a contiguous copy
+# (--spare-topk-layout strided: top-k down the SpMM output's columns, no copy),
 # int32 expansion indices where they fit
 SPARE_TOPK_LAYOUT = "contiguous"
+SPARE_TOPK_LAYOUTS = ("contiguous", "strided")
 SPARE_INDEX_DTYPE = "auto"
 
 
@@ -66,7 +68,8 @@ class SparseSpareBackend(base.ResidentBackend):
     returns_distance = False
 
     def __init__(self, k, mode, device="cuda", events=True, metric="ip",
-                 max_bytes=SPARE_DEFAULT_MAX_MIB << 20, module=None, stage_events=True):
+                 max_bytes=SPARE_DEFAULT_MAX_MIB << 20, module=None, stage_events=True,
+                 topk_layout=SPARE_TOPK_LAYOUT):
         try:
             import torch  # noqa: F401
             sb = module if module is not None else spare_batched_module()
@@ -78,6 +81,11 @@ class SparseSpareBackend(base.ResidentBackend):
             raise ValueError(mode)
         if metric != "ip":
             raise ValueError("--backend spare is inner product only (SPARe has no cosine)")
+        if topk_layout not in SPARE_TOPK_LAYOUTS:
+            raise ValueError(topk_layout)
+        if topk_layout != SPARE_TOPK_LAYOUT and mode != "dot":
+            raise ValueError(f"topk_layout {topk_layout} is a dot-mode setting (mode {mode})")
+        self.topk_layout = topk_layout
         super().__init__(k, np.float32, device, events)
         self.queries_mode = "resident"
         self.metric, self.mode, self.max_bytes = metric, mode, int(max_bytes)
@@ -221,7 +229,7 @@ class SparseSpareBackend(base.ResidentBackend):
         elif self.mode == "dot":
             D, I = model.search_csr(self.qc, k_eff, max_bytes=self.max_bytes,
                                     max_batch=max(nq, 1), validate=False,
-                                    topk_layout=SPARE_TOPK_LAYOUT, spans=sp)
+                                    topk_layout=self.topk_layout, spans=sp)
         else:
             if post_ev is not None:
                 post_ev.synchronize()
@@ -264,7 +272,8 @@ def spare_batches_str(args):
     budget and layout / index setting, ``per-query`` for the released modes."""
     if spare_released(args.spare_mode):
         return "per-query"
-    knob = (f"topk={SPARE_TOPK_LAYOUT}" if args.spare_mode == "dot"
+    layout = getattr(args, "spare_topk_layout", None) or SPARE_TOPK_LAYOUT
+    knob = (f"topk={layout}" if args.spare_mode == "dot"
             else f"index={SPARE_INDEX_DTYPE}")
     return f"max_bytes={args.spare_max_mib}MiB,{knob}"
 

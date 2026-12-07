@@ -476,3 +476,28 @@ def test_a_window_per_reader_sweep_reaches_harness_systems_only(tmp_path):
     with pytest.raises(E.ExperimentError, match="shadowed by .*knob prefetch=2"):
         E.load_sweep(_sweep(tmp_path, "{system: cuvs, preset: stock, prefetch: 2}",
                             "{io.window_per_reader: [1, 2]}"))
+
+
+def test_a_mode_sweep_drops_inherited_knobs_its_mode_refuses():
+    # a base SPARe line with batched-only knobs; released variants must not inherit them, a
+    # batched variant keeps them, and a grid that sets a refused knob itself is left as given
+    raw = {"systems": {"spare": {"system": "spare", "preset": "batched_dot", "spare_max_mib": 4096,
+                                 "spare_topk_layout": "strided", "no_spare_events": True}},
+           "sweep": {"system": "spare", "grid": {"spare_mode": ["dot", "iterative", "dot-released"]}}}
+    exp, _ = E.sweep_variants(raw, "x.yaml")
+    s = exp["systems"]
+    assert {k: s["spare-spare_mode-dot"].get(k) for k in ("spare_max_mib", "spare_topk_layout",
+            "no_spare_events")} == {"spare_max_mib": 4096, "spare_topk_layout": "strided",
+                                    "no_spare_events": True}
+    assert "spare_topk_layout" not in s["spare-spare_mode-iterative"]
+    assert s["spare-spare_mode-iterative"]["spare_max_mib"] == 4096
+    rel = s["spare-spare_mode-dot-released"]
+    assert not {"spare_max_mib", "spare_topk_layout", "no_spare_events"} & set(rel)
+    # the mode from the base's preset when the grid does not set it
+    raw2 = {"systems": {"spare": {"system": "spare", "preset": "released_dot", "spare_max_mib": 4096}},
+            "sweep": {"system": "spare", "grid": {"sparse_project": ["off"]}}}
+    assert "spare_max_mib" not in E.sweep_variants(raw2, "x.yaml")[0]["systems"]["spare-sparse_project-off"]
+    # a grid-set refused knob is kept (the harness refuses it at leg time)
+    raw3 = {"systems": {"spare": {"system": "spare", "preset": "released_dot"}},
+            "sweep": {"system": "spare", "grid": {"spare_max_mib": [1024]}}}
+    assert E.sweep_variants(raw3, "x.yaml")[0]["systems"]["spare-spare_max_mib-1024"]["spare_max_mib"] == 1024

@@ -131,7 +131,9 @@ def make_backend(args, dtype):
         if args.backend == "spare":
             return spare_engine.SparseSpareBackend(args.k, args.spare_mode, events=not args.no_gpu_events,
                                       metric=args.metric, max_bytes=args.spare_max_mib << 20,
-                                      stage_events=not args.no_spare_events)
+                                      stage_events=not args.no_spare_events,
+                                      topk_layout=args.spare_topk_layout
+                                      or spare_engine.SPARE_TOPK_LAYOUT)
         pool = cuvs_engine.cuvs_pool_spec(args)
         # before the backend (its Resources, its self-test) exists
         pool_bytes = cuvs_engine.cuvs_set_rmm_pool(pool) if pool else 0
@@ -243,6 +245,11 @@ def parse_args(argv=None):
                          "search call (spare_batched's max_bytes: caps the query batch), "
                          f"MiB (default {spare_engine.SPARE_DEFAULT_MAX_MIB} = cuVS's stock tile); "
                          "recorded in sparse_batches")
+    ap.add_argument("--spare-topk-layout", choices=spare_engine.SPARE_TOPK_LAYOUTS, default=None,
+                    help="--backend spare, mode dot: contiguous (default: top-k along rows of "
+                         "a contiguous (queries, docs) copy of the SpMM output, the slices "
+                         "SPARe's own per-query topk reads) or strided (top-k down the "
+                         "output's columns, no copy); recorded in sparse_batches")
     ap.add_argument("--query-file", default=None,
                     help="parquet queries (default: random unit-norm, --seed)")
     ap.add_argument("--query-column", default="embedding")
@@ -343,8 +350,10 @@ def parse_args(argv=None):
                     help="native = nova-bf's rust_fetch reader (the only mode): dense columns "
                          "its native dense path (params.rust_fetch_dense: ranged "
                          "GETs of the column chunks + Rust decode, GIL released), "
-                         "sparse / multivector its fetch path (params.rust_fetch_columns: "
-                         "rust_fetch downloads the column chunks, pyarrow decodes). A file "
+                         "sparse its native sparse path (params.rust_fetch_sparse: the same, "
+                         "decoded into CSR), multivector its fetch path "
+                         "(params.rust_fetch_columns: rust_fetch downloads the column chunks, "
+                         "pyarrow decodes). A file "
                          "the native reader refuses fails the run")
     ap.add_argument("--range-concurrency", type=int, default=NATIVE_CONCURRENCY,
                     help="the in-flight GET budget of the rust_fetch Clients (default "
@@ -483,10 +492,14 @@ def parse_args(argv=None):
         if args.no_spare_events and args.spare_mode not in spare_engine.SPARE_STAGED_MODES:
             ap.error(f"--no-spare-events does not apply to --spare-mode {args.spare_mode} "
                      "(SPARe's own forward: no stage events are recorded)")
+        if args.spare_topk_layout is not None and args.spare_mode != "dot":
+            ap.error(f"--spare-topk-layout does not apply to --spare-mode {args.spare_mode} "
+                     "(dot only)")
     elif args.no_spare_events or any(
-            v is not None for v in (args.spare_mode, args.spare_max_mib)):
-        ap.error("--spare-mode / --spare-max-mib / --no-spare-events are --backend spare "
-                 "options")
+            v is not None for v in (args.spare_mode, args.spare_max_mib,
+                                    args.spare_topk_layout)):
+        ap.error("--spare-mode / --spare-max-mib / --spare-topk-layout / --no-spare-events "
+                 "are --backend spare options")
     if args.backend == "pylate":
         if args.modality != "multivector":
             ap.error("--backend pylate is --modality multivector only (PyLate is a "

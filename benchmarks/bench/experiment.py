@@ -482,6 +482,21 @@ SWEEP_KEYS = {"system", "grid", "searches"}   # searches: the entry's variants r
 SWEEP_ROUNDS_DEFAULT = 1   # a sweep: one warm run per variant
 
 
+def _inherited_for_mode(spec, entry: dict, grid_knobs: dict) -> dict:
+    """The base entry a grid point starts from, without the knobs the point's mode does not take
+    (systems/base.py mode_only): e.g. a base SPARe line's batched-mode budget is left out of a
+    released-mode variant. Knobs the grid itself sets are kept, so the harness still refuses a
+    grid that pairs a mode with a knob it does not take."""
+    if spec.mode_knob is None:
+        return entry
+    mode = grid_knobs.get(spec.mode_knob, entry.get(spec.mode_knob,
+                          spec.presets[entry.get("preset", "stock")].get(spec.mode_knob)))
+    if mode is None:
+        return entry
+    return {k: v for k, v in entry.items()
+            if k not in spec.mode_only or spec.mode_only[k](mode)}
+
+
 def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dict, list[dict]]:
     """(the experiment that runs every variant, [variant descriptions]) of a sweep file.
 
@@ -567,7 +582,8 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
                 raise ExperimentError(f"{path}: duplicate variant {vname}")
             knobs = {k: v for k, v in setting.items() if not k.startswith("io.")}
             io = {k[3:]: v for k, v in setting.items() if k.startswith("io.")}
-            systems[vname] = {**entry, **knobs, **({"sweep_io": io} if io else {})}
+            systems[vname] = {**_inherited_for_mode(spec, entry, knobs), **knobs,
+                              **({"sweep_io": io} if io else {})}
             variants.append({"variant": vname, "base_system": name, "setting": setting,
                              **({"searches": list(only)} if only is not None else {})})
     exp = {k: v for k, v in raw.items() if k not in ("sweep", "searches", "systems", "search_name")}

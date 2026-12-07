@@ -9,10 +9,10 @@ Uses nova-bf's config loader, environment overrides, and actual reader
 pipeline (`nova_bf.compute.read_corpus`). Reads files in the supplied
 JSON list in order and discards decoded data.
 
-Dense columns go through rust_fetch's native dense read; sparse and
-multivector columns through rust_fetch's column download and pyarrow
-decode (`rust_fetch_columns`), then nova-bf's own decode, as the scan
-reads them. Sparse files are not projected into the query vocabulary
+Dense and sparse columns go through rust_fetch's native dense / sparse
+read (`rust_fetch_dense` / `rust_fetch_sparse`); multivector columns through
+rust_fetch's column download and pyarrow decode (`rust_fetch_columns`), then
+nova-bf's own decode, as the scan reads them. Sparse files are not projected into the query vocabulary
 (no queries are loaded).
 
 Runs an untimed warm-up followed by timed passes. In stepped mode,
@@ -39,8 +39,8 @@ def emit(rec):
 
 
 def count_fallbacks():
-    """Count native reads that fell back from rust_fetch to pyarrow: the dense read and the
-    column download (sparse, multivector and side columns) both return None then. Returns the
+    """Count native reads that fell back from rust_fetch to pyarrow: the dense and sparse reads
+    and the column download (multivector and side columns) all return None then. Returns the
     live counter."""
     from nova_bf import io as nio
     n = {"fallbacks": 0}
@@ -55,6 +55,7 @@ def count_fallbacks():
             return r
         setattr(nio.Store, name, wrapped)
     wrap("read_dense_versioned")
+    wrap("read_sparse_versioned")
     wrap("read_columns_fetched")
     return n
 
@@ -114,6 +115,7 @@ def main(argv=None):
               "window": 2 * nio._NATIVE_READERS["io_workers"],
               "conc": p.rust_fetch_concurrency, "part_mib": p.rust_fetch_part_mib,
               "rust_fetch": nio.rust_fetch_settings(), "rust_fetch_dense": p.rust_fetch_dense,
+              "rust_fetch_sparse": p.rust_fetch_sparse,
               "io_thread_count": pa.io_thread_count(), "cpu_thread_count": pa.cpu_count(),
               "corpus": cfg.corpus.path, "vector_types": vts, "column": col,
               "id_column": cfg.corpus.id_column,

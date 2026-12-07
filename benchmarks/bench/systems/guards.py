@@ -119,6 +119,8 @@ NATIVE_STAGING_FACTOR = 3
 def native_read_transient(files, footers):
     """Host bytes rust_fetch's dense read holds beside the block, largest file.
 
+    Dense only: the sparse --verify guard charges its read in sparse_verify_need.
+
     Up to NATIVE_CHUNKS_IN_FLIGHT column chunks at once, each charged at
     NATIVE_STAGING_FACTOR x the chunk. The staging part stays allocated
     between files (the Client keeps its buffers for reuse, up to its cap). An allowance from the decoder's
@@ -317,11 +319,16 @@ def sparse_verify_need(args, files, footers, q, host_dtype):
     corpus = sum(sparse.CODEC.block_bytes(f, None) for f in feet)
     biggest = max(range(len(feet)), key=lambda i: packed[i])
     fb = feet[biggest]
-    # the native read's fetched image, held until pyarrow has decoded it:
-    # footer tail + the column's chunks + per-range padding (sources'
-    # _FETCH_PAD / _FETCH_COALESCE, both leaves, page rounding)
+    # the read's raw column bytes: pyarrow's fetched chunks in arrow mode,
+    # rust_fetch's staging buffers (compressed chunks in flight) in native
+    # mode; charged as the whole column plus the fetch path's footer tail and
+    # per-range padding. The staging pool keeps idle buffers across files, so
+    # native staging can exceed this file's column; Arrow's decode allowance
+    # below, unused by a native read, covers that
     raw = min(files[biggest].size, fb.column_bytes + (1 << 20)
               + (4096 + (8 << 10) + 4096) * 2 * fb.num_row_groups)
+    # Arrow's decode allowance; a native read decodes straight into the block
+    # (projected: into CSR arrays first), well within it
     transient = SPARSE_DECODE_FACTOR * (fb.sparse_nnz * (8 + stored) + 8 * fb.num_rows) \
         + packed[biggest] + raw
     if not args.prefetch:

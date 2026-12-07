@@ -223,7 +223,7 @@ def native_textscan_status() -> dict:
 class BoundaryGuard:
     """The boundary invariants, observed in the leg itself.
 
-    Wraps nova-bf's six `Store` read entry points and its two write entry points, and tags
+    Wraps nova-bf's seven `Store` read entry points and its two write entry points, and tags
     each call with the LegClock's state when it starts. Observe only, and cheap: these are
     per-file calls, never per row.
 
@@ -240,7 +240,7 @@ class BoundaryGuard:
     Corpus reads are told apart from query / output I/O by the config's corpus path prefix."""
 
     READS = ("read_columns", "read_columns_fetched", "read_dense_versioned", "read_dense",
-             "read_schema", "read_metadata", "_ranged_download")
+             "read_sparse_versioned", "read_schema", "read_metadata", "_ranged_download")
     FOOTER_READS = ("read_schema", "read_metadata")
     WRITES = ("write", "write_bytes")
 

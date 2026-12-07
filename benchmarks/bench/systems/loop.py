@@ -513,8 +513,9 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         # --sparse-project query-vocab: nova-bf's projection, reader side, a
         # sub-span of convert_s (not added to it); blank when not projected
         "project_s": st["project"] if "project" in st else "",
-        # --read-mode native: time in rust_fetch calls (dense: GETs + decode,
-        # also in read_table_s; sparse: the download, also in fetch_s), and
+        # --read-mode native: time in rust_fetch calls (dense and sparse: GETs +
+        # decode, also in read_table_s; multivector: the download, also in
+        # fetch_s), and
         # files the native reader refused (always 0: a refusal fails the run)
         "native_read_s": st["native_read"] if "native_read" in st else "",
         "native_fallbacks": int(st["native_fallbacks"]) if "native_fallbacks" in st else "",
@@ -638,7 +639,8 @@ def trace_rows(base, warm, rep, t_start_unix, trace, verified="not_run"):
                        w_publish_end_s=w["publish_end"] - t_start if "publish_end" in w
                        else "",
                        w_cpu_user_s=w.get("cpu_user", ""), w_cpu_sys_s=w.get("cpu_sys", ""),
-                       # native mode: native / native-fetch (empty otherwise)
+                       # native mode: native (dense, sparse) / native-fetch
+                       # (multivector); empty otherwise
                        read_path=w.get("read_path", ""),
                        native_read_s=w.get("native_read", ""),
                        payload_read_s=w.get("payload_read", ""),

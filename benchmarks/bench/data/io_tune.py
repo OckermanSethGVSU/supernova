@@ -74,7 +74,8 @@ Equivalent I/O settings (R readers, W slots per reader, C GETs, M MiB):
         rust_fetch_concurrency: C
         rust_fetch_part_mib: M
         rust_fetch_dense: true      (dense)
-        rust_fetch_columns: true    (sparse, multivector)
+        rust_fetch_sparse: true     (sparse)
+        rust_fetch_columns: true    (multivector)
 
 Harness prefetch must be divisible by the reader count to represent it
 in an experiment config. nova-bf always uses a window of 2 * io_workers,
@@ -116,13 +117,13 @@ from bench.data.sources import ParquetSource, list_parquet, native_import, nativ
 # Measure each modality's actual harness read path, from download through
 # decoding into the shared-memory ring. The consumer discards each file.
 #   dense: rust_fetch decodes directly into an (n, d) array.
-#   sparse: rust_fetch downloads, PyArrow decodes, and SparseCodec packs CSR.
+#   sparse: rust_fetch decodes directly into SparseCodec's packed CSR block.
 #   multivector: rust_fetch downloads, PyArrow decodes, and MultiVectorCodec
 #     packs ragged document vectors.
 # Query-vocabulary projection is excluded from both harness and nova-bf timings.
 CODECS = {"dense": None, "sparse": sparse.CODEC, "multivector": multivec.CODEC}
 # the nova-bf rust_fetch switch each modality's read goes through (its resolved value must be on)
-NOVABF_NATIVE_KEY = {"dense": "dense", "sparse": "columns", "multivector": "columns"}
+NOVABF_NATIVE_KEY = {"dense": "dense", "sparse": "sparse", "multivector": "columns"}
 
 LINE_RATE_GBPS = {"g5.8xlarge": 3.125, "g5.16xlarge": 3.125, "g5.12xlarge": 5.0,
                   "g5.24xlarge": 6.25, "g5.48xlarge": 12.5, "g5.xlarge": 1.25,
@@ -259,7 +260,7 @@ def from_nova_bf_config(path):
             "exclude": c.exclude, "side_columns": sorted(side), "vector_types": kinds,
             "io_workers": p.io_workers, "conc": p.rust_fetch_concurrency,
             "part_mib": p.rust_fetch_part_mib, "rust_fetch_dense": p.rust_fetch_dense,
-            "rust_fetch_columns": p.rust_fetch_columns}
+            "rust_fetch_sparse": p.rust_fetch_sparse, "rust_fetch_columns": p.rust_fetch_columns}
 
 
 def filter_files(files, include, exclude):
@@ -434,8 +435,13 @@ def ring_bytes(src, n_files):
 
 def reader_transient_bytes(src, footers):
     """What the reader processes hold besides the ring: nothing for dense (decoded straight into
-    the slot); for a codec column each download holds its fetched column chunks and pyarrow's
-    decoded table while it packs the block, about the compressed column plus the block."""
+    the slot). For a codec column, each download holds its compressed column chunks (sparse:
+    rust_fetch's staging buffers for the chunks in flight; multivector: the fetched column) and
+    at most a block's worth of decoded data beside the slot (a block that did not fit the slot,
+    a projected sparse file's CSR arrays, multivector's pyarrow table); charged as the whole
+    compressed column plus the block. rust_fetch's staging pool keeps idle buffers across files,
+    so a sparse reader's staging can exceed one file's column; the block allowance covers it
+    for a native read, which decodes straight into the slot."""
     if src.codec is None:
         return 0
     biggest = max(f.column_bytes for f in footers.values())
@@ -671,7 +677,8 @@ class NovabfChild:
                 "nic_rx_GBps": (rx - rx0) / wall / 1e9, "files_per_s": rec["files"] / wall,
                 "process_cores": rec["cpu_s"] / wall, "first_block_s": rec["first_block_s"],
                 "fallbacks": rec["fallbacks"], "mem_base_GB": base_gb, "mem_peak_GB": mp.peak,
-                "rust_fetch_dense": rf.get("dense"), "rust_fetch_columns": rf.get("columns"),
+                "rust_fetch_dense": rf.get("dense"), "rust_fetch_sparse": rf.get("sparse"),
+                "rust_fetch_columns": rf.get("columns"),
                 "rust_fetch_threads": rf.get("threads"),
                 "rust_fetch_chunks": rf.get("chunks"), "rust_fetch_staging_mib": rf.get("staging_mib"),
                 "pa_io_threads": self.got.get("io_thread_count"),
