@@ -14,6 +14,7 @@ output:
 params:
   io_workers: ${NOVABF_IO_WORKERS}
   rust_fetch_columns: true
+  rust_fetch_sparse: true
   rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}
   rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB}
   io_ranged_get: false

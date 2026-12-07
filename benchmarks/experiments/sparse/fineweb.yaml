@@ -20,8 +20,11 @@ search: {k: 1000, metric: ip}                 # nova-bf config: dot
 # FineWeb-100M: the first 101 files of the corpus in path order (all in shard 00/), 100,032,238 rows
 subset: {files: 101}
 io:
-  # the default for every system (a system's own `io:` overrides it) (4 files in flight, 512 ranged GETs of 16 MiB parts)
-  files_in_flight: 4
+  # the default for every system (a system's own `io:` overrides it): 8 files in flight, 512
+  # ranged GETs of 16 MiB parts, picked by the read-only I/O tune (step 1) on the native
+  # pipelined sparse reader
+  chosen_from: tune/sparse_fineweb/20261207T000318Z_043782a
+  files_in_flight: 8
   gets: 512
   part_mib: 16
   read_mode: native
@@ -33,24 +36,22 @@ copies:              # pinned and overlapped both ways, for every GPU baseline
   d2h: pinned
   d2h_overlap: true
 search_name: sparse  # legs are sparse__<system>__r<N>
-systems:             # round-1 order: novabf, cuvs, spare, then the +proj lines
+systems:             # round-1 order: novabf, cuvs, spare
   novabf:
     system: novabf
-    # stock nova-bf: no NOVABF_RANGED_CONC override
-    # (its own defaults). sparse_batch (sweeps/sparse_batchtune) goes here with chosen_from.
+    # stock nova-bf: no NOVABF_RANGED_CONC override (its own defaults). sparse_batch 8192
     config: ../novabf/fineweb_100m_sparse_k1000.yaml
-  # cuVS's stock sparse batch sizes until tuned (no cuvs_sparse_batches knob set).
-  # sparse_project and cuvs_sparse_batches (sweeps/sparse_cuvs) go here with chosen_from.
-  cuvs: {system: cuvs, preset: stock}
-  # our batched SPARe, dot mode, at its default memory budget (spare_max_mib unset).
-  # spare_mode / preset and sparse_project (sweeps/sparse_modes), then spare_max_mib
-  # (sweeps/sparse_batchtune) go here with chosen_from.
-  spare: {system: spare, preset: batched_dot}
-  # cuVS and SPARe also run with nova-bf's query-vocabulary projection (nova-bf always projects
-  # inside its timed scan), so the comparison covers both: the cuvs / spare lines plus
-  # sparse_project: query-vocab (labelled +proj in summary.md)
-  cuvs_proj: {system: cuvs, preset: stock, sparse_project: query-vocab}
-  spare_proj: {system: spare, preset: batched_dot, sparse_project: query-vocab}
+    sparse_batch: 8192
+    chosen_from: sweeps/sparse_batchtune_close/20261207T024812Z_043782a
+  # cuVS with nova-bf's query-vocabulary projection (nova-bf always projects inside its timed
+  # scan) at index batch 131072 x stock query batch: projection was faster at every batch
+  # setting, and 131072 was the fastest batch setting.
+  cuvs: {system: cuvs, preset: stock, sparse_project: query-vocab,
+         cuvs_sparse_batches: 131072xstock,
+         chosen_from: sweeps/sparse_cuvs_confirm/20261207T050317Z_043782a}
+  # our batched SPARe: dot mode with nova-bf's query-vocabulary projection, picked over batched
+  # iterative without projection; memory budget 4096 MiB
+  spare: {system: spare, preset: batched_dot, sparse_project: query-vocab, spare_max_mib: 4096}
 novabf_output: ${WRITE}   # legs write <this>/<run id>/<tag>
 protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
 # the node's data prep: ship the MS MARCO shared queries file, then write its 10,000 sparse
