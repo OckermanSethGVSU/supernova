@@ -911,14 +911,14 @@ impl FetchStats {
 /// atomics: cheap, and only ever read as a snapshot).
 #[derive(Debug, Default)]
 pub struct DecodeStats {
-    /// Dense data pages whose PLAIN values were decompressed straight into
+    /// Dense and multivector data pages whose PLAIN values were decompressed straight into
     /// the output.
     pub pages_in_place: AtomicU64,
-    /// Dense data pages decompressed into a scratch buffer first.
+    /// Dense and multivector data pages decompressed into a scratch buffer first.
     pub pages_via_scratch: AtomicU64,
-    /// Dense data pages of an uncompressed chunk, read straight from its bytes.
+    /// Dense and multivector data pages of an uncompressed chunk, read straight from its bytes.
     pub pages_uncompressed: AtomicU64,
-    /// Dense dictionary-encoded data pages, and the values in them.
+    /// Dense and multivector dictionary-encoded data pages, and the values in them.
     pub dict_pages: AtomicU64,
     pub dict_values: AtomicU64,
     /// Chunk decodes running now, and the most ever running at once.
@@ -927,6 +927,14 @@ pub struct DecodeStats {
     /// Most backlog bytes (landed chunks waiting to start decoding) ever
     /// reserved at once.
     pub peak_backlog_bytes: AtomicU64,
+    /// Multivector data pages decoded, and those of them holding a null or
+    /// empty document (decoded through the general level walk).
+    pub mv_pages: AtomicU64,
+    pub mv_pages_general: AtomicU64,
+    /// Multivector page groups decoding now, and the most ever at once (one
+    /// column chunk's page groups decode on several threads).
+    pub(crate) page_decodes_running: AtomicU64,
+    pub peak_page_decodes: AtomicU64,
 }
 
 impl DecodeStats {
@@ -947,6 +955,9 @@ impl DecodeStats {
             ("dict_values", g(&self.dict_values)),
             ("peak_decodes", g(&self.peak_decodes)),
             ("peak_backlog_bytes", g(&self.peak_backlog_bytes)),
+            ("mv_pages", g(&self.mv_pages)),
+            ("mv_pages_general", g(&self.mv_pages_general)),
+            ("peak_page_decodes", g(&self.peak_page_decodes)),
         ]
     }
 }

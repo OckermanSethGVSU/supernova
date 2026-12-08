@@ -103,12 +103,14 @@ def _copy_range(dst: np.ndarray, buf) -> None:
 
 # Native I/O defaults: Rust downloads and decodes dense vectors directly
 # into (n, dim), preserving bitwise equivalence with dense_to_2d, and sparse
-# vectors into CSR parts identical to sparse_to_coo_parts.
+# vectors into CSR parts identical to sparse_to_coo_parts. Multivector
+# columns (off by default) decode into the parts multivector_to_ragged gives.
 # Other columns are downloaded in Rust and decoded by PyArrow.
 # Unsupported layouts fall back to PyArrow.
 # Settings come from run params and NOVA_BF_RUST_FETCH_* overrides.
 # None selects automatic staging capacity or thread count.
-_NATIVE_DEFAULTS = {"dense": True, "sparse": True, "columns": True, "overlap": "auto",
+_NATIVE_DEFAULTS = {"dense": True, "sparse": True, "multivector": True, "columns": True,
+                    "overlap": "auto",
                     "concurrency": 128,
                     "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None,
                     "decode_threads": None, "backlog_mib": 1024}
@@ -129,7 +131,8 @@ def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
                          chunks: int | None = None, staging_mib: int | None = None,
                          threads: int | None = None, io_workers: int | None = None,
                          sparse: bool | None = None, decode_threads: int | None = None,
-                         backlog_mib: int | None = None, overlap: bool | str | None = None) -> None:
+                         backlog_mib: int | None = None, overlap: bool | str | None = None,
+                         multivector: bool | None = None) -> None:
     """Set the run's rust_fetch settings (None = built-in default; for
     `staging_mib`, `threads` and `decode_threads` that is auto). `io_workers`
     is the scan's reader count, which sizes the auto staging cap.
@@ -148,7 +151,8 @@ def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
             if not ok:
                 want = f"an integer in [1, {hi}]" if hi else "a positive integer"
                 raise ValueError(f"{env}={raw!r}: expected {want}")
-    given = {"dense": dense, "sparse": sparse, "columns": columns, "overlap": overlap,
+    given = {"dense": dense, "sparse": sparse, "multivector": multivector, "columns": columns,
+             "overlap": overlap,
              "concurrency": concurrency,
              "part_mib": part_mib, "chunks": chunks, "staging_mib": staging_mib,
              "threads": threads, "decode_threads": decode_threads, "backlog_mib": backlog_mib}
@@ -158,6 +162,7 @@ def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
 
 
 _NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "sparse": "NOVA_BF_RUST_FETCH_SPARSE",
+               "multivector": "NOVA_BF_RUST_FETCH_MULTIVECTOR",
                "columns": "NOVA_BF_RUST_FETCH_COLUMNS", "overlap": "NOVA_BF_RUST_FETCH_OVERLAP",
                "concurrency": "NOVA_BF_RUST_FETCH_CONC", "part_mib": "NOVA_BF_RUST_FETCH_PART_MIB",
                "chunks": "NOVA_BF_RUST_FETCH_CHUNKS", "staging_mib": "NOVA_BF_RUST_FETCH_STAGING_MIB",
@@ -684,6 +689,11 @@ def rust_fetch_dense_enabled() -> bool:
 def rust_fetch_sparse_enabled() -> bool:
     """`params.rust_fetch_sparse`, overridden by NOVA_BF_RUST_FETCH_SPARSE."""
     return _env_bool("NOVA_BF_RUST_FETCH_SPARSE", _NATIVE_CFG["sparse"])
+
+
+def rust_fetch_multivector_enabled() -> bool:
+    """`params.rust_fetch_multivector`, overridden by NOVA_BF_RUST_FETCH_MULTIVECTOR."""
+    return _env_bool(_NATIVE_ENV["multivector"], _NATIVE_CFG["multivector"])
 
 
 def _env_int(name: str, default: int, lo: int = 1, hi: int | None = None) -> int:
@@ -1257,6 +1267,127 @@ class Store:
             self._native_failed = True
             logger.warning("native sparse transport failed on %s (%s); using pyarrow "
                            "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
+            return None
+
+    def read_multivector_versioned(self, read_path: str, column: str, etag: str | None = None,
+                                   on_pinned=None, landed=None):
+        """Read a multivector column as `(doc_offsets, flat_tokens)` using the
+        native reader.
+
+        Returns ((doc_offsets, flat_tokens), ETag), or None to fall back to
+        PyArrow. The parts are identical to `multivector_to_ragged` on the
+        PyArrow-read column (float32 tokens, float16 widened). `etag`, if
+        given (another native read of this file): None unless the file is
+        still that version. A transport error also returns None, and turns
+        native reads off for the rest of the run on this store. `on_pinned`
+        and `landed`: as `read_dense_versioned`'s.
+        """
+        if self._native_failed:
+            return None
+        if not (self._native_ok and rust_fetch_multivector_enabled()):
+            if rust_fetch_multivector_enabled() and not self._native_ok:
+                _warn_once(f"store-multivector:{self.uri}", "native multivector read: %s is "
+                           "not a plain s3:// or local root, or an AWS_ENDPOINT_URL* override "
+                           "is set; reading with pyarrow", self.uri)
+            return None
+        client = _native_client(self._native_region, self.s3)
+        if client is None:
+            return None
+        if not (hasattr(client, "multivector_plan") and hasattr(client, "read_multivector_into")):
+            # An older rust_fetch build without the multivector decoder.
+            _warn_once("multivector-unsupported", "the installed rust_fetch has no native "
+                       "multivector decoder; reading multivector columns with pyarrow. "
+                       "Rebuild python/nova-bf/rust_io (`make bf`)")
+            return None
+        import rust_fetch
+
+        url = f"s3://{read_path}" if self.is_s3 else read_path
+        # Special fields and Hive-partitioned paths keep PyArrow's dataset
+        # semantics, as for dense.
+        if column.startswith("__") or any(
+                "=" in seg for seg in read_path.split("/")[:-1]):
+            return None
+        if not _native_enter():
+            return None  # Interpreter shutting down.
+        try:
+            return self._read_multivector_native(client, rust_fetch, read_path, url, column,
+                                                 etag, on_pinned, landed)
+        finally:
+            _native_exit()
+
+    def _read_multivector_native(self, client, rust_fetch, read_path, url, column, etag,
+                                 on_pinned=None, landed=None):
+        try:
+            plan = client.multivector_plan(url, column, None)
+            if etag is not None and plan.etag != etag:
+                return None  # another version than the caller's other columns
+            # The decoder reads the parquet schema; refuse a file whose Arrow
+            # schema (what PyArrow decodes by) gives the column other types.
+            try:
+                schema = pq.read_schema(read_path, filesystem=self.fs)
+                typ = schema.field(column).type
+            except Exception as e:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow cannot read the schema: {e}") from e
+            if len(set(schema.names)) != len(schema.names):
+                raise rust_fetch.UnsupportedLayout("duplicate top-level field names")
+            lists = (pa.types.is_list, pa.types.is_large_list)
+            # An inner fixed_size_list is refused: multivector_to_ragged
+            # raises TypeError for it, and the fallback keeps that.
+            plain = (
+                any(f(typ) for f in lists) and not isinstance(typ, pa.ExtensionType)
+                and any(f(typ.value_type) for f in lists)
+                and not isinstance(typ.value_type, pa.ExtensionType)
+                and typ.value_type.value_type == pa.from_numpy_dtype(np.dtype(plan.value_dtype))
+            )
+            if not plain:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow reads {column!r} as {typ}")
+            if plan.n_rows == 0:
+                # as multivector_to_ragged on an empty column
+                return (np.zeros(1, dtype=np.int64), np.zeros((0, 0), dtype=np.float32)), plan.etag
+
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_chunks, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
+            doc_offsets = np.empty(plan.n_rows + 1, dtype=np.int64)
+            # float16 tokens are widened in the decode (multivector_to_ragged
+            # casts them to float32).
+            values = np.empty(plan.value_bound, dtype=np.float32)
+            if on_pinned is not None:
+                on_pinned(plan.etag)
+            kw = {"landed": native_landed(landed)} if native_landed(landed) is not None else {}
+            n_tok, dim, _, _ = client.read_multivector_into(
+                plan, doc_offsets, values.view(np.uint8), in_flight, True, **kw)
+            # Null and empty documents decode as zero-token documents, as
+            # multivector_to_ragged gives them.
+            if n_tok == 0:
+                flat = np.zeros((0, 0), dtype=np.float32)
+            else:
+                flat = values[:n_tok * dim].reshape(n_tok, dim)
+            return (doc_offsets, flat), plan.etag
+
+        except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
+            # Unsupported layouts, refused data (a null token, mixed token
+            # widths: PyArrow's read reports or handles them) or corrupt pages.
+            kind = type(e).__name__
+            # Keyed by the reason without its numbers, as for sparse.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback-multivector:{kind}:{reason}", "native multivector "
+                       "read of %s fell back to pyarrow: %s: %s (further files with this "
+                       "reason are not logged)", read_path, kind, _redact(e, self.s3))
+            return None
+
+        except FileNotFoundError:
+            return None  # Let PyArrow report missing files.
+
+        except OSError as e:
+            if _INFLIGHT["closing"]:
+                return None
+            # Disable native reads after transport failure; use PyArrow thereafter.
+            self._native_failed = True
+            logger.warning("native multivector transport failed on %s (%s); using pyarrow "
+                           "for the rest of this run on %s", read_path, _redact(e, self.s3),
+                           self.uri)
             return None
 
     def read_columns_fetched(self, read_path: str, columns: list[str],

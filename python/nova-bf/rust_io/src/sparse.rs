@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaDataReader};
 use parquet::schema::types::Type as SchemaType;
 
 use crate::dense::{
@@ -131,19 +131,19 @@ impl SparsePlan {
 // Footer -> plan
 // ---------------------------------------------------------------------------
 
-fn rep_of(t: &SchemaType) -> Repetition {
+pub(crate) fn rep_of(t: &SchemaType) -> Repetition {
     let i = t.get_basic_info();
     if i.has_repetition() { i.repetition() } else { Repetition::REQUIRED }
 }
 
-fn annotated(t: &SchemaType) -> bool {
+pub(crate) fn annotated(t: &SchemaType) -> bool {
     let i = t.get_basic_info();
     i.logical_type_ref().is_some() || i.converted_type() != ConvertedType::NONE
 }
 
 /// Levels of `struct.<name>` if it is a standard three-level list of one
 /// primitive (`optional group name (LIST) { repeated group list { element } }`).
-fn list_levels(parent_def: i16, field: &SchemaType, column: &str) -> DResult<Levels> {
+pub(crate) fn list_levels(parent_def: i16, field: &SchemaType, column: &str) -> DResult<Levels> {
     let name = field.name();
     let bad = || unsupported::<Levels>(format!("{column}.{name} is not a standard 3-level list of one primitive"));
     if !field.is_group() || rep_of(field) == Repetition::REPEATED || field.get_fields().len() != 1 {
@@ -169,6 +169,40 @@ fn list_levels(parent_def: i16, field: &SchemaType, column: &str) -> DResult<Lev
     let d_rep = d_list + 1;
     let max_def = d_rep + (rep_of(e) == Repetition::OPTIONAL) as i16;
     Ok(Levels { d_struct: parent_def, d_list, d_rep, max_def })
+}
+
+/// Checks every row group's chunks get, empty ones included (as for dense:
+/// pyarrow builds the codec and the chunk range for each): the chunk's codec
+/// and where it starts in the file.
+pub(crate) fn check_chunk(cc: &ColumnChunkMetaData, file_size: u64) -> DResult<(Codec, i64)> {
+    if cc.num_values() < 0 || cc.compressed_size() < 0 {
+        return corrupt("negative count in footer");
+    }
+    let codec = Codec::from_parquet(cc.compression())?;
+    let start = match cc.dictionary_page_offset() {
+        Some(d) if d > 0 && d < cc.data_page_offset() => d,
+        _ => cc.data_page_offset(),
+    };
+    if start < 0
+        || cc.dictionary_page_offset().is_some_and(|d| d < 0)
+        || (start as u64).saturating_add(cc.compressed_size() as u64) > file_size
+    {
+        return corrupt("column chunk range outside the file");
+    }
+    Ok((codec, start))
+}
+
+/// `check_chunk`, then the chunk's byte range and level count for decoding.
+pub(crate) fn leaf_chunk(cc: &ColumnChunkMetaData, file_size: u64) -> DResult<LeafChunk> {
+    let (codec, start) = check_chunk(cc, file_size)?;
+    if start < 4 {
+        return corrupt("bad column chunk range in footer");
+    }
+    let (offset, len) = (start as u64, cc.compressed_size() as u64);
+    if offset.checked_add(len).map_or(true, |e| e > file_size) {
+        return corrupt(format!("column chunk [{offset}, +{len}) runs past the file ({file_size} bytes)"));
+    }
+    Ok(LeafChunk { offset, len, num_values: cc.num_values() as u64, codec })
 }
 
 /// Plan decoding of top-level sparse column `column` from the raw thrift
@@ -260,36 +294,8 @@ pub fn plan_sparse(footer: &[u8], column: &str, file_size: u64, use_histograms: 
     // these footers, or reads them differently).
     dense::chunk_spans(footer, &[li, lv])?;
 
-    // Checks every row group's chunks get, empty ones included (as for
-    // dense: pyarrow builds the codec and the chunk range for each).
-    let check_chunk = |cc: &parquet::file::metadata::ColumnChunkMetaData| -> DResult<(Codec, i64)> {
-        if cc.num_values() < 0 || cc.compressed_size() < 0 {
-            return corrupt("negative count in footer");
-        }
-        let codec = Codec::from_parquet(cc.compression())?;
-        let start = match cc.dictionary_page_offset() {
-            Some(d) if d > 0 && d < cc.data_page_offset() => d,
-            _ => cc.data_page_offset(),
-        };
-        if start < 0
-            || cc.dictionary_page_offset().is_some_and(|d| d < 0)
-            || (start as u64).saturating_add(cc.compressed_size() as u64) > file_size
-        {
-            return corrupt("column chunk range outside the file");
-        }
-        Ok((codec, start))
-    };
-    let leaf = |cc: &parquet::file::metadata::ColumnChunkMetaData| -> DResult<LeafChunk> {
-        let (codec, start) = check_chunk(cc)?;
-        if start < 4 {
-            return corrupt("bad column chunk range in footer");
-        }
-        let (offset, len) = (start as u64, cc.compressed_size() as u64);
-        if offset.checked_add(len).map_or(true, |e| e > file_size) {
-            return corrupt(format!("column chunk [{offset}, +{len}) runs past the file ({file_size} bytes)"));
-        }
-        Ok(LeafChunk { offset, len, num_values: cc.num_values() as u64, codec })
-    };
+    let check_chunk = |cc: &ColumnChunkMetaData| check_chunk(cc, file_size);
+    let leaf = |cc: &ColumnChunkMetaData| leaf_chunk(cc, file_size);
     let ovf = || DenseError::Corrupt("counts in the footer overflow".into());
     let mut row_groups = Vec::with_capacity(md.num_row_groups());
     let (mut row_start, mut bound, mut exact) = (0u64, 0u64, Some(0u64));
@@ -376,7 +382,7 @@ fn unpack_into(bytes: &[u8], bw: u32, k0: usize, out: &mut [u32]) {
 }
 
 /// The first `n` levels of an RLE / bit-packed stream, one byte each.
-fn expand_levels(data: &[u8], bw: u32, n: usize, out: &mut Vec<u8>) -> DResult<()> {
+pub(crate) fn expand_levels(data: &[u8], bw: u32, n: usize, out: &mut Vec<u8>) -> DResult<()> {
     out.clear();
     out.reserve(n);
     let mut h = Hybrid::with_strict(data, bw, true)?;

@@ -337,11 +337,15 @@ class ParamsConfig(BaseModel):
     # Falls back to pyarrow for unsupported files or configurations.
     #   dense: Downloads and decodes dense vectors directly into a (rows, dim) array.
     #   sparse: Downloads and decodes sparse vectors directly into CSR arrays.
+    #   multivector: Downloads and decodes multivector columns directly into
+    #     document offsets and a token matrix, a column chunk's pages on several
+    #     decode threads (rust_fetch_decode_threads).
     #   columns: Downloads other columns in Rust; pyarrow handles decoding.
     # Overrides: NOVA_BF_RUST_FETCH_DENSE / NOVA_BF_RUST_FETCH_SPARSE /
-    # NOVA_BF_RUST_FETCH_COLUMNS (1/0).
+    # NOVA_BF_RUST_FETCH_MULTIVECTOR / NOVA_BF_RUST_FETCH_COLUMNS (1/0).
     rust_fetch_dense: bool = True
     rust_fetch_sparse: bool = True
+    rust_fetch_multivector: bool = True
     rust_fetch_columns: bool = True
     
     # Overlap auxiliary column downloads with native dense reads, using the

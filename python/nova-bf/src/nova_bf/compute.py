@@ -66,7 +66,7 @@ from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
     rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_fetch_stats,
     rust_fetch_settings,
-    rust_fetch_sparse_enabled, rust_fetch_overlap_enabled, rust_fetch_overlap_setting,
+    rust_fetch_sparse_enabled, rust_fetch_multivector_enabled, rust_fetch_overlap_enabled, rust_fetch_overlap_setting,
     Background, FileDownloads,
     READ_AHEAD_AUTO_MAX_COLUMN_BYTES, columns_compressed_bytes, native_landed,
     sparse_to_coo_parts, check_finite,
@@ -7475,6 +7475,7 @@ class _CorpusRead:
     use_native_fetch: bool
     corpus_date_fmts: object
     use_native_sparse: bool = False
+    use_native_multivector: bool = False
     need_sparse_norms: bool = False
     sparse_q_nonneg: bool = False
     sparse_q_min_pos: float = float("inf")
@@ -7490,7 +7491,8 @@ class _CorpusRead:
 def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
                          filter_cols):
     """The corpus columns a scan reads and how: `(read_cols, read_timing,
-    use_native_dense, use_native_sparse, use_native_fetch, read_col_groups)`."""
+    use_native_dense, use_native_sparse, use_native_multivector, use_native_fetch,
+    read_col_groups)`."""
     read_cols = list(dict.fromkeys(
         ([dense_col] if "dense" in vts_needed else [])
         + ([sparse_col] if "sparse" in vts_needed else [])
@@ -7525,6 +7527,18 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
     if use_native_sparse:
         logger.info("sparse corpus column %r: rust_fetch read path (params.rust_fetch_sparse)",
                     sparse_col)
+    # Same rule for the native multivector read (params.rust_fetch_multivector).
+    use_native_multivector = (
+        "multivector" in vts_needed and rust_fetch_multivector_enabled() and not read_timing
+        and read_cols.count(multivector_col) == 1
+        and multivector_col not in ([id_col] if id_col else []) + filter_cols
+        and multivector_col not in (
+            ([dense_col] if "dense" in vts_needed else [])
+            + ([sparse_col] if "sparse" in vts_needed else []))
+    )
+    if use_native_multivector:
+        logger.info("multivector corpus column %r: rust_fetch read path "
+                    "(params.rust_fetch_multivector)", multivector_col)
     # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
     # (params.rust_fetch_columns; see Store.read_columns_fetched).
     use_native_fetch = rust_fetch_columns_enabled() and not read_timing
@@ -7539,8 +7553,8 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
                   if c not in (dense_col, sparse_col, multivector_col)
                   and c not in ("text", "url")],
     } if read_timing else None
-    return (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
-            read_col_groups)
+    return (read_cols, read_timing, use_native_dense, use_native_sparse,
+            use_native_multivector, use_native_fetch, read_col_groups)
 
 def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     """Read and decode a corpus file for the filter-build stage.
@@ -7560,7 +7574,7 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     filter_cols, filter_users, read_cols = rd.filter_cols, rd.filter_users, rd.read_cols
     read_col_groups, read_timing = rd.read_col_groups, rd.read_timing
     use_native_dense, use_native_fetch = rd.use_native_dense, rd.use_native_fetch
-    use_native_sparse = rd.use_native_sparse
+    use_native_sparse, use_native_mv = rd.use_native_sparse, rd.use_native_multivector
     corpus_date_fmts, need_sparse_norms = rd.corpus_date_fmts, rd.need_sparse_norms
     sparse_q_nonneg, sparse_q_min_pos = rd.sparse_q_nonneg, rd.sparse_q_min_pos
     query_vocab, query_vocab_lut = rd.query_vocab, rd.query_vocab_lut
@@ -7572,13 +7586,18 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     # the remaining columns to avoid downloading vector data twice.
     # None triggers the PyArrow fallback.
     # The other columns' native download and pyarrow decode, run beside the
-    # native dense read: started once that read has pinned the object version
-    # (so both halves read the same version), joined below where the serial
-    # path would fetch them. Only when dense is the one native vector read:
-    # the columns are then fixed before the read starts.
-    overlap_cols = ([c for c in read_cols if c != dense_col]
-                    if (rd.overlap_fetch and use_native_dense and use_native_fetch
-                        and not use_native_sparse) else [])
+    # native dense or multivector read: started once that read has pinned the
+    # object version (so both halves read the same version), joined below
+    # where the serial path would fetch them. Only when that read is the one
+    # native vector read: the columns are then fixed before the read starts.
+    overlap_vec = None
+    if rd.overlap_fetch and use_native_fetch and not use_native_sparse:
+        if use_native_dense and not use_native_mv:
+            overlap_vec = dense_col
+        elif use_native_mv and not use_native_dense:
+            overlap_vec = multivector_col
+    overlap_cols = ([c for c in read_cols if c != overlap_vec]
+                    if overlap_vec is not None else [])
     cols_job = None
     main = downloads.main if downloads is not None else None
 
@@ -7604,7 +7623,7 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
             # The dense read is this reader's last download when nothing is
             # read after it: no native sparse read, and the other columns
             # (if any) fetched beside it.
-            dense_last = not use_native_sparse and (
+            dense_last = not use_native_sparse and not use_native_mv and (
                 overlap_cols or not [c for c in read_cols if c != dense_col])
             got = cstore.read_dense_versioned(
                 f.read_path, dense_col, on_pinned=start_cols if overlap_cols else None,
@@ -7628,8 +7647,26 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
                 native["sparse"] = got[0]
                 if "dense" not in native:
                     native_etag = got[1]
+        if use_native_mv:
+            # Pinned to an earlier native read's version, if any. The last
+            # download when the columns left (if any) are fetched beside it.
+            mv_rest = [c for c in read_cols if c != multivector_col
+                       and not (c == dense_col and "dense" in native)
+                       and not (c == sparse_col and "sparse" in native)]
+            got = cstore.read_multivector_versioned(
+                f.read_path, multivector_col, etag=native_etag,
+                on_pinned=start_cols if overlap_cols else None,
+                landed=main if (overlap_cols or not mv_rest) else None)
+            if got is not None:
+                native["multivector"] = got[0]
+                if native_etag is None:
+                    native_etag = got[1]
+            elif cols_job is not None:
+                # As for dense: the fallback reads every column again.
+                cols_job.discard()
+                cols_job = None
         got = None
-        native_cols = {"dense": dense_col, "sparse": sparse_col}
+        native_cols = {"dense": dense_col, "sparse": sparse_col, "multivector": multivector_col}
         if read_timing:
             table, rt = profiling.fetch_and_decode(
                 cstore, f.read_path, read_cols, read_col_groups)
@@ -7723,7 +7760,8 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
             rt["dense_cast"] = time.perf_counter() - ts
         ts = time.perf_counter()
     if "multivector" in vts_needed:
-        arrs["multivector"] = multivector_to_ragged(table[multivector_col])
+        arrs["multivector"] = (native.pop("multivector") if "multivector" in native
+                               else multivector_to_ragged(table[multivector_col]))
         check_finite(arrs["multivector"][1], f"corpus file {f.key}",
                      multivector_col, row_offsets=arrs["multivector"][0])
         if rt is not None:
@@ -7774,7 +7812,8 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     # columns to read (no ids, filters or other vector types).
     n_rows_file = (len(table) if table is not None
                    else int(arrs["dense"].shape[0]) if "dense" in arrs
-                   else len(arrs["sparse"][0]) - 1)
+                   else len(arrs["sparse"][0]) - 1 if "sparse" in arrs
+                   else len(arrs["multivector"][0]) - 1)
     ts = time.perf_counter()
     if filter_cols:
         table = table.select(filter_cols)
@@ -7819,6 +7858,7 @@ def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
     _READ_AHEAD_CFG["resolved"] = None
     configure_rust_fetch(
         dense=cfg.params.rust_fetch_dense, sparse=cfg.params.rust_fetch_sparse,
+        multivector=cfg.params.rust_fetch_multivector,
         columns=cfg.params.rust_fetch_columns, overlap=cfg.params.rust_fetch_overlap,
         concurrency=cfg.params.rust_fetch_concurrency,
         part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
@@ -7869,8 +7909,8 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
         mine = mine[:max_files]
     dense_col, id_col = cfg.corpus.dense_column, cfg.corpus.id_column
     sparse_col, multivector_col = cfg.corpus.sparse_column, cfg.corpus.multivector_column
-    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
-     read_col_groups) = (
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_multivector,
+     use_native_fetch, read_col_groups) = (
         _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
                              filter_cols))
     rd = _CorpusRead(
@@ -7879,7 +7919,7 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
         filter_users=filter_users,
         read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
         use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
-        use_native_sparse=use_native_sparse,
+        use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
         corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
     _scan_read_ahead(rd, mine)
     return _read_corpus_iter(rd, mine, io_workers)
@@ -7896,8 +7936,9 @@ def _scan_read_ahead(rd: _CorpusRead, mine) -> dict:
     benchmark harness resolves the same rule over the filter columns alone, and
     both must reach the same decision for the same file. The recorded overlap
     is the effective one: off when the scan has no overlapped read (the
-    columns' fetch runs beside a native dense read only, with native column
-    downloads, no native sparse read, and columns besides the dense one)."""
+    columns' fetch runs beside the one native dense or multivector read only,
+    with native column downloads, no native sparse read, and columns besides
+    that vector column)."""
     vector_cols = {rd.dense_col if "dense" in rd.vts_needed else None,
                    rd.sparse_col if "sparse" in rd.vts_needed else None,
                    rd.multivector_col if "multivector" in rd.vts_needed else None}
@@ -7905,8 +7946,12 @@ def _scan_read_ahead(rd: _CorpusRead, mine) -> dict:
               and (c != rd.id_col or c in rd.filter_cols)]
     res = resolve_read_ahead(rd.cstore, [f for _g, f in mine], others)
     rd.read_ahead = res["on"]
-    can_overlap = (rd.use_native_dense and rd.use_native_fetch and not rd.use_native_sparse
-                   and any(c != rd.dense_col for c in rd.read_cols))
+    # the one native vector read the columns' fetch can run beside
+    vec = (rd.dense_col if rd.use_native_dense and not rd.use_native_multivector
+           else rd.multivector_col if rd.use_native_multivector and not rd.use_native_dense
+           else None)
+    can_overlap = (vec is not None and rd.use_native_fetch and not rd.use_native_sparse
+                   and any(c != vec for c in rd.read_cols))
     rd.overlap_fetch = can_overlap and rust_fetch_overlap_enabled(res["on"])
     res = {**res, "overlap": rd.overlap_fetch, "overlap_setting": rust_fetch_overlap_setting()}
     _READ_AHEAD_CFG["resolved"] = res
@@ -9387,8 +9432,8 @@ def run_compute(
 
     corpus_date_fmts = normalize_date_fields(cfg.corpus.date_fields)
 
-    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
-     read_col_groups) = (
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_multivector,
+     use_native_fetch, read_col_groups) = (
         _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col,
                              id_col, filter_cols))
     # HERE, not in `profiling.configure()`: that runs after the reader threads
@@ -9470,7 +9515,7 @@ def run_compute(
             filter_cols=filter_cols, filter_users=filter_users, read_cols=read_cols,
             read_col_groups=read_col_groups, read_timing=read_timing,
             use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
-            use_native_sparse=use_native_sparse,
+            use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
             corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
             sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
             query_vocab=query_vocab, query_vocab_lut=query_vocab_lut)

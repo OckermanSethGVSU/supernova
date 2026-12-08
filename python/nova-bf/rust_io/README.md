@@ -19,6 +19,7 @@ Native downloading and decoding are enabled by default in nova-bf. Settings are 
 |---|---|---|---|
 | `rust_fetch_dense` | `NOVA_BF_RUST_FETCH_DENSE` | `true` | Native dense vector loading. |
 | `rust_fetch_sparse` | `NOVA_BF_RUST_FETCH_SPARSE` | `true` | Native sparse vector loading. |
+| `rust_fetch_multivector` | `NOVA_BF_RUST_FETCH_MULTIVECTOR` | `true` | Native multivector loading (offsets plus a float32 token matrix); off: the column is downloaded natively and decoded by PyArrow. |
 | `rust_fetch_columns` | `NOVA_BF_RUST_FETCH_COLUMNS` | `true` | Native downloading of other columns, decoded by PyArrow. |
 | `rust_fetch_overlap` | `NOVA_BF_RUST_FETCH_OVERLAP` | `auto` | Download (and decode) a file's other columns beside its native dense read, pinned to the same object version, instead of after it. Raises a reader's peak by those columns' bytes during the dense read. `auto`: on exactly when the scan reads ahead (`io_read_ahead` as resolved). |
 | `rust_fetch_concurrency` | `NOVA_BF_RUST_FETCH_CONC` | `128` | Concurrent ranged reads per process. |
@@ -63,12 +64,18 @@ indptr, indices, values, n_cols, null_rows, null_lists = rust_fetch.read_sparse(
     c, "s3://bucket/part-0.parquet", "sparse_embedding"
 )
 
+# Decode multivector (list<list<float>>) columns: per-document token offsets
+# and a (tokens, dim) matrix; widen=True gives float32 for float16 columns
+offsets, tokens, null_docs, empty_docs = rust_fetch.read_multivector(
+    c, "s3://bucket/part-0.parquet", "multivector_embedding", widen=True
+)
+
 # Know when a read no longer needs the network: `landed` is raised (from
 # rust_fetch's own threads, without the GIL) once every column chunk has
 # downloaded, while the last decodes may still run. nova-bf's read-ahead
 # (params.io_read_ahead) starts the next file's downloads there.
 landed = rust_fetch.Landed()
-c.read_dense_into(plan, dest, 8, landed=landed)   # read_sparse_into takes it too
+c.read_dense_into(plan, dest, 8, landed=landed)   # read_sparse_into / read_multivector_into take it too
 landed.wait()                                      # GIL released; Ctrl-C works
 ```
 
@@ -76,6 +83,7 @@ landed.wait()                                      # GIL released; Ctrl-C works
 
 - Linux only.
 - Native sparse decoding supports signed and unsigned 8-, 16-, and 32-bit indices, stored as 32-bit integers in the output. Legacy-only integer type annotations are not supported.
+- Native multivector decoding supports nested lists (including large lists) of FP16 or FP32 values with a consistent token dimension. Null and empty documents are supported. Unsupported layouts, including fixed-size inner lists, null or empty tokens, null values, and incompatible Parquet page layouts or encodings, fall back to PyArrow.
 - Callers must validate the Arrow schema before native decoding.
 - Clients are thread-safe but cannot be shared across forked processes.
 - Active reads must complete or be cancelled before interpreter shutdown.
@@ -114,5 +122,6 @@ maturin develop --release --features python,pool-poison
 | `src/core.rs` | Transport and staging-buffer management. |
 | `src/dense.rs` | Dense Parquet decoding. |
 | `src/sparse.rs` | Sparse Parquet decoding into CSR arrays. |
+| `src/multivector.rs` | Multivector Parquet decoding into token offsets and a token matrix, each chunk's pages decoded in parallel. |
 | `src/python.rs` | Python bindings. |
 | `tests/` | Tests, including adversarial Parquet layouts. |

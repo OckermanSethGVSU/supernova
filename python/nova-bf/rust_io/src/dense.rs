@@ -944,9 +944,9 @@ fn check_footer_thrift(footer: &[u8]) -> DResult<()> {
     Ok(())
 }
 
-struct Thrift<'a> {
-    b: &'a [u8],
-    pos: usize,
+pub(crate) struct Thrift<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Thrift<'a> {
@@ -968,7 +968,7 @@ impl<'a> Thrift<'a> {
         corrupt("varint too long in page header")
     }
 
-    fn zigzag(&mut self) -> DResult<i64> {
+    pub(crate) fn zigzag(&mut self) -> DResult<i64> {
         let u = self.uvarint()?;
         Ok((u >> 1) as i64 ^ -((u & 1) as i64))
     }
@@ -994,7 +994,7 @@ impl<'a> Thrift<'a> {
     }
 
     /// Next field header of the current struct: (field id, type), or None at STOP.
-    fn field(&mut self, last_id: &mut i16) -> DResult<Option<(i16, u8)>> {
+    pub(crate) fn field(&mut self, last_id: &mut i16) -> DResult<Option<(i16, u8)>> {
         let h = self.byte()?;
         if h == 0 {
             return Ok(None);
@@ -1012,7 +1012,7 @@ impl<'a> Thrift<'a> {
         Ok(Some((id, ty)))
     }
 
-    fn skip(&mut self, ty: u8, depth: u32) -> DResult<()> {
+    pub(crate) fn skip(&mut self, ty: u8, depth: u32) -> DResult<()> {
         if depth > 32 {
             return corrupt("page header nested too deeply");
         }
@@ -1598,7 +1598,7 @@ fn fill(v: &[u8], elem: usize, out: &mut [u8]) {
 /// value-at-a-time reference) on every input: the first out-of-range index
 /// in stream order is the one reported, runs past the first `n` values are
 /// ignored, and run-level errors surface in the same order.
-fn decode_dict_stoppable(
+pub(crate) fn decode_dict_stoppable(
     data: &[u8],
     dict: &[u8],
     elem: usize,
@@ -1688,7 +1688,7 @@ pub(crate) fn page_cap(n: usize, elem: usize) -> usize {
 
 /// The next length-prefixed level stream of a v1 data page, starting at `*p`:
 /// its byte range in `page`, with `*p` moved past it.
-fn take_levels(page: &[u8], p: &mut usize) -> DResult<(usize, usize)> {
+pub(crate) fn take_levels(page: &[u8], p: &mut usize) -> DResult<(usize, usize)> {
     if *p + 4 > page.len() {
         return corrupt("level length prefix truncated");
     }
@@ -1703,7 +1703,7 @@ fn take_levels(page: &[u8], p: &mut usize) -> DResult<(usize, usize)> {
 
 /// Where the level streams at the start of a v1 data page end (repetition,
 /// then definition if `has_def`), or None if they do not fit in `page`.
-fn v1_levels_end(page: &[u8], has_def: bool) -> Option<usize> {
+pub(crate) fn v1_levels_end(page: &[u8], has_def: bool) -> Option<usize> {
     let mut p = 0usize;
     take_levels(page, &mut p).ok()?;
     if has_def {
@@ -1714,7 +1714,7 @@ fn v1_levels_end(page: &[u8], has_def: bool) -> Option<usize> {
 
 /// Resize `v` to exactly `len` bytes, failing cleanly (not aborting the
 /// process) if the allocation is refused.
-fn sized(v: &mut Vec<u8>, len: usize) -> DResult<()> {
+pub(crate) fn sized(v: &mut Vec<u8>, len: usize) -> DResult<()> {
     if len > v.len() {
         v.try_reserve(len - v.len())
             .map_err(|_| DenseError::Unsupported(format!("cannot allocate {len} bytes for a page")))?;

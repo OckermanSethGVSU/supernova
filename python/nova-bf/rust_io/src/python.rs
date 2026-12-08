@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::{Dest, FetchConfig, FetchError, Fetcher, ReadOpts, S3Auth, S3Settings, Span};
 use crate::dense::{self, DenseError};
+use crate::multivector;
 use crate::sparse;
 
 create_exception!(
@@ -46,8 +47,10 @@ fn dense_to_py(e: DenseError) -> PyErr {
     }
 }
 
-/// One-shot flag raised once all column chunks have downloaded and released
-/// their download slots, even if decoding is still in progress.
+/// One-shot flag raised once all column chunks of a `read_dense_into` /
+/// `read_sparse_into` / `read_multivector_into` given it (`landed=`) have
+/// downloaded and released their download slots, even if decoding is still
+/// in progress.
 /// Raised without the GIL; `wait()` releases the GIL while blocking.
 /// Failed or cancelled reads leave the flag unset.
 /// `set()` raises the flag from Python.
@@ -686,6 +689,68 @@ impl Client {
         Ok((r.nnz, r.n_cols, r.null_rows, r.null_lists))
     }
 
+    /// Read the footer of `url` and plan decoding of top-level multivector
+    /// column `column` (list<list<float>>: a document per row, a token
+    /// vector per inner list): a HEAD, then one GET for the file tail;
+    /// `size`, if given, must match the HEAD. The plan is pinned to that
+    /// object version (its ETag). Raises UnsupportedLayout for a layout the
+    /// native decoder does not reproduce exactly.
+    #[pyo3(signature = (url, column, size=None))]
+    fn multivector_plan(&self, py: Python<'_>, url: String, column: String, size: Option<u64>) -> PyResult<MultiVectorPlan> {
+        self.check_pid()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let p = self
+            .wait(py, stop.clone(), multivector::plan_multivector_remote(&self.f, &url, &column, size, stop))?
+            .map_err(dense_to_py)?;
+        Ok(MultiVectorPlan { p: Arc::new(p) })
+    }
+
+    /// read_multivector_into(plan, offsets, values, chunks_in_flight=8, widen=False, landed=None)
+    ///     -> (n_tok, dim, null_docs, empty_docs)
+    ///
+    /// Fetch ETag-pinned column chunks and decode directly into caller buffers,
+    /// overlapping downloads with parallel page decoding.
+    ///
+    /// `offsets`: int64 array of n_rows + 1 document offsets in tokens.
+    /// `values`: writable buffer for at least plan.value_bound values.
+    /// `widen`: convert FP16 values to FP32.
+    /// `landed`: signals when all chunks have downloaded.
+    ///
+    /// Tokens are packed into `values[:n_tok * dim]`.
+    /// Raises UnsupportedLayout or CorruptParquet for unsupported or invalid
+    /// files. Output contents are unspecified on failure.
+    #[pyo3(signature = (plan, offsets, values, chunks_in_flight=8, widen=false, landed=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_multivector_into(
+        &self,
+        py: Python<'_>,
+        plan: &MultiVectorPlan,
+        offsets: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        chunks_in_flight: usize,
+        widen: bool,
+        landed: Option<&Landed>,
+    ) -> PyResult<(u64, u64, u64, u64)> {
+        self.check_pid()?;
+        if plan.p.url.is_empty() {
+            return Err(PyValueError::new_err(
+                "plan has no url (made from footer bytes): use Client.multivector_plan, or decode_multivector_into for an image",
+            ));
+        }
+        let mv = MvBuffers::get(offsets, values, None, "offsets and values")?;
+        let (f, p) = (self.f.clone(), plan.p.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let landed = landed.map(|l| l.l.clone());
+        let r = self.wait(
+            py,
+            stop.clone(),
+            multivector::read_multivector(f, p, mv.dest, chunks_in_flight, widen, stop, landed),
+        );
+        drop(mv);
+        let r = r?.map_err(dense_to_py)?;
+        Ok((r.n_tok, r.dim, r.null_docs, r.empty_docs))
+    }
+
     #[getter]
     fn concurrency(&self) -> usize {
         self.f.cfg.concurrency
@@ -727,8 +792,11 @@ impl Client {
     /// scratch buffer (`pages_via_scratch`) or read from an uncompressed chunk
     /// (`pages_uncompressed`); dense dictionary-encoded pages and their values
     /// (`dict_pages`, `dict_values`); the most chunk decodes ever running at
-    /// once (`peak_decodes`, dense and sparse); and the most backlog bytes
-    /// ever reserved by landed chunks waiting to decode (`peak_backlog_bytes`).
+    /// once (`peak_decodes`, dense, sparse and multivector); the most backlog
+    /// bytes ever reserved by landed chunks waiting to decode
+    /// (`peak_backlog_bytes`); multivector data pages decoded (`mv_pages`),
+    /// those holding a null or empty document (`mv_pages_general`), and the
+    /// most multivector page groups ever decoding at once (`peak_page_decodes`).
     fn decode_stats(&self) -> std::collections::HashMap<&'static str, u64> {
         self.f.stats.snapshot().into_iter().collect()
     }
@@ -997,12 +1065,199 @@ impl CsrBuffers {
     }
 }
 
+/// Footer-derived plan for decoding one file's multivector column; from
+/// `Client.multivector_plan` or `multivector_plan`. Read-only.
+#[pyclass(frozen, module = "rust_fetch")]
+struct MultiVectorPlan {
+    p: Arc<multivector::MultiVectorPlan>,
+}
+
+#[pymethods]
+impl MultiVectorPlan {
+    /// The object the plan was read from ("" for one from `multivector_plan`).
+    #[getter]
+    fn url(&self) -> &str {
+        &self.p.url
+    }
+    /// ETag of the object version the plan (and every read made with it)
+    /// is pinned to; None if the store reports none or the plan came from
+    /// footer bytes.
+    #[getter]
+    fn etag(&self) -> Option<String> {
+        self.p.etag.clone()
+    }
+    #[getter]
+    fn column(&self) -> &str {
+        &self.p.column
+    }
+    #[getter]
+    fn n_rows(&self) -> u64 {
+        self.p.n_rows
+    }
+    /// The stored value type: "float32" or "float16".
+    #[getter]
+    fn value_dtype(&self) -> &'static str {
+        self.p.value_dtype()
+    }
+    /// Upper bound on the values (n_tok * dim): every level in the footer.
+    /// The values buffer must hold this many.
+    #[getter]
+    fn value_bound(&self) -> u64 {
+        self.p.value_bound
+    }
+    #[getter]
+    fn num_row_groups(&self) -> usize {
+        self.p.chunks.len()
+    }
+    /// Column chunks a `Client.read_multivector_into` fetches (one per
+    /// non-empty row group).
+    #[getter]
+    fn num_chunks(&self) -> usize {
+        self.p.num_chunks()
+    }
+    /// Bytes of the largest column chunk: the biggest staging buffer a
+    /// `Client.read_multivector_into` of this plan takes.
+    #[getter]
+    fn max_chunk_bytes(&self) -> u64 {
+        self.p.max_chunk_bytes()
+    }
+    #[getter]
+    fn column_bytes(&self) -> u64 {
+        self.p.column_bytes()
+    }
+    #[getter]
+    fn codec(&self) -> &'static str {
+        self.p.codec()
+    }
+    /// (offset, length) of every column chunk the decode reads.
+    #[getter]
+    fn spans(&self) -> Vec<(u64, u64)> {
+        self.p.chunks.iter().map(|c| (c.offset, c.len)).collect()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "rust_fetch.MultiVectorPlan(column={:?}, n_rows={}, row_groups={}, value_bound={}, values={})",
+            self.p.column,
+            self.p.n_rows,
+            self.p.chunks.len(),
+            self.p.value_bound,
+            self.p.value_dtype()
+        )
+    }
+}
+
+/// multivector_plan(footer, column, file_size) -> MultiVectorPlan
+///
+/// Plan decoding of top-level multivector column `column` (list<list<float>>)
+/// from the raw thrift footer bytes (without length and magic). Raises
+/// UnsupportedLayout for a layout the native decoder does not reproduce
+/// exactly.
+#[pyfunction]
+fn multivector_plan(py: Python<'_>, footer: &[u8], column: String, file_size: u64) -> PyResult<MultiVectorPlan> {
+    let footer = footer.to_vec();
+    let p = py
+        .allow_threads(move || multivector::plan_multivector(&footer, &column, file_size))
+        .map_err(dense_to_py)?;
+    Ok(MultiVectorPlan { p: Arc::new(p) })
+}
+
+/// decode_multivector_into(plan, image, offsets, values, widen=False, threads=0)
+///     -> (n_tok, dim, null_docs, empty_docs)
+///
+/// Decode previously fetched column chunks into caller buffers with the GIL
+/// released, parallelizing across page groups.
+///
+/// `offsets`: int64 array of n_rows + 1 document offsets in tokens.
+/// `values`: writable buffer for at least plan.value_bound values.
+/// `widen`: convert FP16 values to FP32.
+/// `threads`: maximum decode threads (0 uses all cores).
+///
+/// Tokens are packed into `values[:n_tok * dim]`. Null and empty documents
+/// contain zero tokens and are counted separately. Dimension is zero if
+/// no tokens are present.
+///
+/// Raises UnsupportedLayout, CorruptParquet, or InvalidData.
+/// Output contents are unspecified on failure.
+#[pyfunction]
+#[pyo3(signature = (plan, image, offsets, values, widen=false, threads=0))]
+fn decode_multivector_into(
+    py: Python<'_>,
+    plan: &MultiVectorPlan,
+    image: &Bound<'_, PyAny>,
+    offsets: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+    widen: bool,
+    threads: usize,
+) -> PyResult<(u64, u64, u64, u64)> {
+    let img = PyBuffer::<u8>::get(image)
+        .map_err(|e| PyTypeError::new_err(format!("image must expose a byte buffer: {e}")))?;
+    if !img.is_c_contiguous() {
+        return Err(PyValueError::new_err("image buffer must be C-contiguous"));
+    }
+    let (img_addr, img_len) = (img.buf_ptr() as usize, img.len_bytes());
+    let mv = MvBuffers::get(offsets, values, Some((img_addr, img_len)), "image, offsets and values")?;
+    let d = mv.dest;
+    let p = plan.p.clone();
+    let r = py.allow_threads(move || {
+        // SAFETY: every buffer is pinned by its PyBuffer (alive until after
+        // this closure), C-contiguous, the outputs writable, and none overlap.
+        let image = unsafe { std::slice::from_raw_parts(img_addr as *const u8, img_len) };
+        let offs = unsafe { std::slice::from_raw_parts_mut(d.offsets as *mut i64, d.offsets_len) };
+        let vals = unsafe { std::slice::from_raw_parts_mut(d.values.addr as *mut u8, d.values.len as usize) };
+        multivector::decode_multivector(&p, image, offs, vals, widen, threads)
+    });
+    drop((img, mv));
+    let r = r.map_err(dense_to_py)?;
+    Ok((r.n_tok, r.dim, r.null_docs, r.empty_docs))
+}
+
+/// The output buffers of a multivector decode, pinned for the call:
+/// `offsets` an int64 array, `values` a writable byte buffer.
+struct MvBuffers {
+    dest: multivector::MvDest,
+    _guards: (PyBuffer<i64>, PyBuffer<u8>),
+}
+
+impl MvBuffers {
+    /// Borrow both outputs, refusing them if they overlap each other or
+    /// `other` (an input's (address, length)).
+    fn get(
+        offsets: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        other: Option<(usize, usize)>,
+        names: &str,
+    ) -> PyResult<Self> {
+        let ob = PyBuffer::<i64>::get(offsets)
+            .map_err(|e| PyTypeError::new_err(format!("offsets must be a C-contiguous int64 array: {e}")))?;
+        if ob.readonly() || !ob.is_c_contiguous() {
+            return Err(PyValueError::new_err("offsets must be writable and C-contiguous"));
+        }
+        let (o_addr, o_len) = (ob.buf_ptr() as usize, ob.item_count());
+        let (vb, vd) = writable_dest(values)?;
+        let mut ranges = vec![(o_addr, o_len * 8), (vd.addr, vd.len as usize)];
+        ranges.extend(other);
+        for i in 0..ranges.len() {
+            for j in i + 1..ranges.len() {
+                let (a, b) = (ranges[i], ranges[j]);
+                if a.1 > 0 && b.1 > 0 && a.0 < b.0 + b.1 && b.0 < a.0 + a.1 {
+                    return Err(PyValueError::new_err(format!("{names} must not overlap")));
+                }
+            }
+        }
+        let dest = multivector::MvDest { offsets: o_addr, offsets_len: o_len, values: vd };
+        Ok(Self { dest, _guards: (ob, vb) })
+    }
+}
+
 #[pymodule]
 fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chunk_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sparse_plan, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sparse_into, m)?)?;
     m.add_class::<SparsePlan>()?;
+    m.add_function(wrap_pyfunction!(multivector_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_multivector_into, m)?)?;
+    m.add_class::<MultiVectorPlan>()?;
     m.add("InvalidData", m.py().get_type::<InvalidData>())?;
     m.add_class::<Client>()?;
     m.add_class::<DensePlan>()?;
