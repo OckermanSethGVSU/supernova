@@ -52,10 +52,31 @@ ARROW = "arrow"
 FILE_MODES = (ARROW, "native")
 # nova-bf's rust_fetch defaults (io.py): in-flight GETs per process-wide client
 # (NOVA_BF_RUST_FETCH_CONC), bytes per GET (..._PART_MIB), column chunks in flight
-# per file (..._CHUNKS; dense: one per row group, sparse: two)
+# per file (..._CHUNKS; dense: one per row group, sparse: two). The harness reads
+# $NOVA_BF_RUST_FETCH_CHUNKS as nova-bf does (native_chunks_in_flight), so one setting
+# moves both readers.
 NATIVE_CONCURRENCY = 128
 NATIVE_PART_BYTES = 16 << 20
 NATIVE_CHUNKS_IN_FLIGHT = 8
+NOVABF_ENV_CHUNKS = "NOVA_BF_RUST_FETCH_CHUNKS"
+# nova-bf's params.rust_fetch_overlap: a native read's filter columns download
+# (and decode) beside the dense read, pinned to its object version, instead of
+# after it. Read from the same environment variable as nova-bf, so one setting
+# switches both readers: 1 / 0 / auto (default auto: on exactly when the readers
+# read ahead, native_overlap_for).
+NATIVE_OVERLAP_ENV = "NOVA_BF_RUST_FETCH_OVERLAP"
+# rust_fetch's default cap on the staging buffers a Client keeps between reads. The
+# harness's Clients start at it (or at their share of an explicit cap) and each read
+# raises it to what that read's chunks need (native_raise_staging), as nova-bf's does
+NATIVE_STAGING_POOL_BYTES = 1 << 30
+# nova-bf's params.io_read_ahead: two readers per download take turns downloading, so
+# one starts the next file as soon as the other's downloads have landed, while that one
+# finishes its file (reader_layout, _reader_main). The same environment variable as
+# nova-bf: 1 / 0 / auto (default auto, resolve_read_ahead).
+READ_AHEAD_ENV = "NOVA_BF_IO_READ_AHEAD"
+# nova-bf's READ_AHEAD_AUTO_MAX_COLUMN_BYTES: under auto, read-ahead is off when the
+# columns read besides the vectors take more than this compressed in the first file
+READ_AHEAD_AUTO_MAX_COLUMN_BYTES = 512 << 20
 # nova-bf reads with pyarrow when any of these is set (custom S3 endpoint);
 # native mode refuses instead (it never silently reads another way)
 NATIVE_ENDPOINT_ENV = ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT")
@@ -114,6 +135,10 @@ class Footer:
     mv_value_bits: int | None = None
     # the largest row group's total_compressed_size of the column (all its leaves)
     max_chunk_bytes: int | None = None
+    # every OTHER top-level column: name -> (total_compressed_size,
+    # total_uncompressed_size) over the file (all its leaves); what a filter
+    # column fetch downloads and, roughly, what pyarrow decodes it to
+    other_columns: dict | None = None
 
 
 def _cgroup_cpu_quota():
@@ -209,12 +234,16 @@ def footer_from_metadata(md, path, column):
         if schema.get_field_index(column) >= 0 else None
     mv_values = 0 if mv is not None else None
     max_chunk = 0
+    others = {}
     for i in range(md.num_row_groups):
         rg = md.row_group(i)
         rg_bytes = 0
         for j in range(rg.num_columns):
             cc = rg.column(j)
-            if cc.path_in_schema.split(".")[0] != column:
+            top = cc.path_in_schema.split(".")[0]
+            if top != column:
+                c, u = others.get(top, (0, 0))
+                others[top] = (c + cc.total_compressed_size, u + cc.total_uncompressed_size)
                 continue
             leaves.add(cc.path_in_schema)
             col_bytes += cc.total_compressed_size
@@ -244,7 +273,7 @@ def footer_from_metadata(md, path, column):
         dim = None  # per token, not per row: the decode finds it
     return Footer(md.num_rows, md.num_row_groups, col_bytes, dim, str(vtyp), bits,
                   rg_rows, kind, codec, sparse_nnz, sparse_bits, mv_values,
-                  mv.bit_width if mv is not None else None, max_chunk)
+                  mv.bit_width if mv is not None else None, max_chunk, others)
 
 
 def _mv_value_type(typ):
@@ -552,7 +581,7 @@ def _row_groups_into(open_src, md, path, column, dtype, batch_bytes, buffer_size
 def read_file(fs, path, column, dtype=None, stats=None, size=None,
               mode=ARROW, range_concurrency=NATIVE_CONCURRENCY,
               range_bytes=NATIVE_PART_BYTES, footers=None, rec=None, out=None,
-              batch_bytes=0, codec=None, extra_columns=(), extra=None):
+              batch_bytes=0, codec=None, extra_columns=(), extra=None, downloads=None):
     """Fetch and decode one Parquet file, optionally converting its dtype.
 
     ``native`` uses the Rust reader; ``arrow`` uses PyArrow for queries and
@@ -565,7 +594,15 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
 
     ``codec`` handles sparse and multivector data. ``extra_columns`` loads
     filter metadata alongside vectors, using a separate ETag-matched fetch
-    in native mode."""
+    in native mode.
+
+    ``downloads`` (read-ahead's ``FileDownloads``), if given, is raised as nova-bf's
+    ``_read_corpus_file`` raises it, for every modality: the last download of the file
+    gets ``downloads.main`` (a native dense / sparse read raises it as its last chunk
+    lands, before that chunk decodes; a native column fetch once its bytes are in,
+    before pyarrow decodes them; an arrow read once ``pq.read_table`` returns), a filter
+    column fetch run beside the dense read its own flag. The caller raises everything
+    once the read returns (``FileDownloads.finish``)."""
     if mode not in FILE_MODES:
         raise ValueError(f"read mode {mode!r} not in {FILE_MODES}")
     extra_columns = [c for c in extra_columns if c != column]
@@ -581,36 +618,9 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
         if mode == "native":
             # the native vector read cannot carry them: one more read of just these
             rec = rec if rec is not None else {}
-            x = read_native(fs, path, column, dtype, stats, size, range_concurrency,
-                            range_bytes, footers, rec, out)
-            t = now()
-            rec["payload_start"] = t
-            # as nova-bf: the dense column through the native decoder, every
-            # other column through rust_fetch's download + a pyarrow decode
-            # (Store.read_columns_fetched), pinned to the dense read's ETag
-            try:
-                table, image, fetched, t1, t2 = _native_fetch_columns(
-                    fs, path, extra_columns, range_concurrency, range_bytes,
-                    pin_etag=rec.get("native_etag"))
-            except NativeRefused as e:
-                raise NativeRefused(f"{path}: --read-mode native refused the filter "
-                                    f"columns ({e})") from e
-            _release_image(image, table)
-            del image
-            extra["table"] = table
-            if stats is not None:
-                stats.add("payload_fetch", t1 - t)
-                stats.add("payload_read_table", t2 - t1)
-                stats.add("payload_fetched_bytes", fetched)
-            rec.update(payload_fetch=t1 - t, payload_read_table=t2 - t1,
-                       payload_path="native-fetch")
-            t_end = now()
-            if stats is not None:
-                stats.add("payload_read", t_end - t)
-            rec["payload_end"] = t_end
-            rec["payload_read"] = t_end - t   # the filter-column read
-            rec["w_end"] = t_end   # the whole read: payload included
-            return x
+            return _read_native_filtered(fs, path, column, dtype, stats, size,
+                                         range_concurrency, range_bytes, footers, rec, out,
+                                         extra_columns, extra, downloads)
     if codec is not None:
         if mode == "native":
             if hasattr(codec, "decode_native"):
@@ -618,16 +628,17 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
                 # column's chunks and decodes them itself
                 return _read_native_sparse(fs, path, column, dtype, stats, size,
                                            range_concurrency, range_bytes, footers, rec,
-                                           out, codec)
+                                           out, codec, downloads)
             # nova-bf's path for a multivector column: rust_fetch downloads it,
             # pyarrow decodes
             return _read_native_fetched(fs, path, column, dtype, stats, size,
                                         range_concurrency, range_bytes, footers, rec, out,
-                                        codec)
+                                        codec, downloads)
         batch_bytes = 0
     if mode == "native":
         return read_native(fs, path, column, dtype, stats, size, range_concurrency,
-                           range_bytes, footers, rec, out)
+                           range_bytes, footers, rec, out,
+                           landed=downloads.main if downloads is not None else None)
     t0 = now()
     looked_up = size is None
     if looked_up:
@@ -653,6 +664,8 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
     if x is None:
         table = pq.read_table(path, filesystem=fs, columns=[column, *extra_columns])
         t_rt = now()
+        if downloads is not None:
+            downloads.main.set()
         if table.num_rows == 0:
             raise ValueError(f"{path}: empty file")
         if extra_columns:
@@ -687,6 +700,81 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
     if rec is not None:
         rec.update(w_start=t0, w_end=t3, fetch=t1 - t0, read_table=read_table,
                    convert=convert, widen=t3 - t2)
+    return x
+
+
+def _read_native_filtered(fs, path, column, dtype, stats, size, concurrency, part_bytes,
+                          footers, rec, out, columns, extra, downloads=None):
+    """Read dense vectors and filter columns using nova-bf's native read path,
+    with both reads pinned to the same ETag.
+
+    When overlap is enabled, fetch filter columns concurrently once the
+    dense read is planned; otherwise, fetch them afterward. Dense read
+    errors take precedence over filter column errors.
+
+    Record column download and decode times (`payload_fetch`,
+    `payload_read_table`), fetch start (`payload_start`), and time spent
+    inside (`payload_overlap`) and after (`payload_read`) the dense read.
+    """
+
+    def fetch(pin, landed=None):
+        try:
+            table, image, fetched, t1, t2 = _native_fetch_columns(
+                fs, path, columns, concurrency, part_bytes, pin_etag=pin,
+                on_landed=landed.set if landed is not None else None)
+        finally:
+            if landed is not None and landed is not main:
+                landed.set()
+        _release_image(image, table)  # give the image's pages back before returning
+        return table, fetched, t1, t2
+
+    job = None
+    main = downloads.main if downloads is not None else None
+    overlap = native_overlap_for(downloads is not None)
+
+    def start(plan):
+        nonlocal job
+        part = downloads.add() if downloads is not None else None
+        job = _Background(lambda: fetch(plan.etag, part))
+
+    try:
+        # the dense read is the file's last download when the columns run beside it
+        x = read_native(fs, path, column, dtype, stats, size, concurrency, part_bytes,
+                        footers, rec, out, on_plan=start if overlap else None,
+                        landed=main if overlap else None)
+    except BaseException:
+        if job is not None:   # the dense read's error wins, as when serial
+            job.discard()
+        raise
+    t = now()   # the dense read's end
+    try:
+        if job is None:
+            t_start = t
+            table, fetched, t1, t2 = fetch(rec.get("native_etag"), main)
+        else:
+            t_start = job.started
+            table, fetched, t1, t2 = job.result()
+    except NativeRefused as e:
+        raise NativeRefused(f"{path}: --read-mode native refused the filter "
+                            f"columns ({e})") from e
+    finally:
+        job = None
+        if main is not None:
+            main.set()
+    extra["table"] = table
+    t_end = now()
+    hidden = max(0.0, min(t2, t) - t_start)
+    if stats is not None:
+        stats.add("payload_fetch", t1 - t_start)
+        stats.add("payload_read_table", t2 - t1)
+        stats.add("payload_fetched_bytes", fetched)
+        stats.add("payload_read", t_end - t)
+        stats.add("payload_overlap", hidden)
+    rec.update(payload_start=t_start, payload_fetch=t1 - t_start, payload_read_table=t2 - t1,
+               payload_path="native-fetch", payload_overlap=hidden,
+               payload_end=t_end,
+               payload_read=t_end - t,   # the filter columns' time after the dense read
+               w_end=t_end)              # the whole read: payload included
     return x
 
 
@@ -732,6 +820,152 @@ def native_import():
     return rust_fetch
 
 
+def _env_bool(name, default=True):
+    """``$name`` as nova-bf parses a boolean (1/0, true/false, yes/no, on/off;
+    unset or empty: ``default``)."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (1/0, true/false), got {raw!r}")
+
+
+def native_overlap_setting():
+    """$NOVA_BF_RUST_FETCH_OVERLAP: True, False or "auto" (unset: auto, as nova-bf's
+    params.rust_fetch_overlap default)."""
+    if os.environ.get(NATIVE_OVERLAP_ENV, "").strip().lower() in ("", "auto"):
+        return "auto"
+    return _env_bool(NATIVE_OVERLAP_ENV)
+
+
+def native_overlap_for(read_ahead):
+    """Whether a native read's filter columns run beside its dense read, as nova-bf's
+    ``rust_fetch_overlap_enabled``: the setting when explicit, else (auto) the readers'
+    resolved ``read_ahead``. The overlap only pays through read-ahead (the file's
+    downloads all land before its decodes end, so the next file starts sooner); alone it
+    only holds the columns beside the dense read."""
+    setting = native_overlap_setting()
+    return bool(read_ahead) if setting == "auto" else bool(setting)
+
+
+def read_ahead_setting():
+    """$NOVA_BF_IO_READ_AHEAD: True, False or "auto" (unset: auto, as nova-bf's
+    params.io_read_ahead default)."""
+    if os.environ.get(READ_AHEAD_ENV, "").strip().lower() in ("", "auto"):
+        return "auto"
+    return _env_bool(READ_AHEAD_ENV)
+
+
+def resolve_read_ahead(first_footer, columns, setting=None):
+    """nova-bf's ``compute.resolve_read_ahead``: ``{"on", "setting", "why"}``.
+
+    An explicit ``setting`` (default ``read_ahead_setting()``) is taken as is. "auto" is
+    on unless ``columns`` (the columns read besides the vectors: the filter fields) take
+    more than READ_AHEAD_AUTO_MAX_COLUMN_BYTES compressed in the first file
+    (``first_footer.other_columns``). nova-bf counts the same columns: the filter fields,
+    not its id column (compute._scan_read_ahead), so both decide alike for a file."""
+    setting = read_ahead_setting() if setting is None else setting
+    if setting != "auto":
+        return {"on": bool(setting), "setting": setting, "why": "set"}
+    if not columns or first_footer is None:
+        return {"on": True, "setting": "auto", "why": "no columns besides the vectors"}
+    sizes = first_footer.other_columns or {}
+    n = sum(sizes.get(c, (0, 0))[0] for c in set(columns))
+    on = n <= READ_AHEAD_AUTO_MAX_COLUMN_BYTES
+    return {"on": on, "setting": "auto",
+            "why": f"other columns {n} B per file {'<=' if on else '>'} "
+                   f"{READ_AHEAD_AUTO_MAX_COLUMN_BYTES} B"}
+
+
+def read_ahead_enabled(first_footer=None, columns=()):
+    """Whether readers read ahead (``resolve_read_ahead``)."""
+    return resolve_read_ahead(first_footer, columns)["on"]
+
+
+def _new_landed():
+    """nova-bf io.py ``new_landed``: a ``rust_fetch.Landed`` (a native read raises it
+    from its own threads as its last chunk lands), or a ``threading.Event``."""
+    try:
+        return native_import().Landed()
+    except (ImportError, AttributeError, RuntimeError):
+        return threading.Event()
+
+
+def _native_landed(landed):
+    """``landed`` when a native read can raise it itself, else None."""
+    return landed if landed is not None and type(landed).__name__ == "Landed" else None
+
+
+class FileDownloads:
+    """nova-bf io.py ``FileDownloads``: when one file's downloads are over, for
+    read-ahead (``_reader_main``). ``main`` goes to the reader's last read (a native
+    read raises it as its last chunk lands, a column fetch once its bytes are in,
+    before pyarrow decodes them) and is raised by the reader at the latest once the
+    file's reads are over; a download run beside them (the filter columns' fetch
+    beside the dense read) takes its own flag from ``add()``, made before ``main``
+    can be raised. ``wait()`` until every flag is raised; ``finish()`` raises them
+    all."""
+
+    def __init__(self):
+        self.main = _new_landed()
+        self._parts = []
+
+    def add(self):
+        part = _new_landed()
+        self._parts.append(part)
+        return part
+
+    def done(self):
+        return self.main.is_set() and all(p.is_set() for p in list(self._parts))
+
+    def wait(self):
+        self.main.wait()
+        for p in list(self._parts):
+            p.wait()
+
+    def finish(self):
+        for p in list(self._parts):
+            p.set()
+        self.main.set()
+
+
+class _Background:
+    """nova-bf io.py ``Background``: ``fn()`` on its own thread, started at once;
+    ``result()`` waits and returns its value or raises its exception; ``discard()``
+    waits and drops both. ``started`` is the ``now()`` stamp it started at."""
+
+    def __init__(self, fn, name="bench-read-cols"):
+        self._fn, self._out, self._exc = fn, None, None
+        self._t = threading.Thread(target=self._run, name=name, daemon=True)
+        self.started = now()
+        self._t.start()
+
+    def _run(self):
+        try:
+            self._out = self._fn()
+        except BaseException as e:  # noqa: BLE001 - handed to result()
+            self._exc = e
+        finally:
+            self._fn = None
+
+    def result(self):
+        self._t.join()
+        out, exc, self._out, self._exc = self._out, self._exc, None, None
+        if exc is not None:
+            try:
+                raise exc
+            finally:
+                exc = None
+        return out
+
+    def discard(self):
+        self._t.join()
+        self._out = self._exc = None
+
+
 def native_url(fs, path):
     """``(url, region)`` rust_fetch reads ``path`` of ``fs`` by.
 
@@ -751,7 +985,8 @@ def native_url(fs, path):
     raise ValueError(f"--read-mode native reads local paths and s3:// only, not {kind}")
 
 
-# Tokio threads per reader process. Limit to 2 to avoid CPU oversubscription.
+# The fewest tokio threads a reader process's Client runs with (reader_tokio_threads
+# usually gives more: its share of nova-bf's tokio threads per download).
 READER_CLIENT_THREADS = 2
 READER_CLIENT_THREADS_ENV = "BENCH_READER_CLIENT_THREADS"
 
@@ -759,20 +994,28 @@ READER_CLIENT_THREADS_ENV = "BENCH_READER_CLIENT_THREADS"
 # None uses rust_fetch's default for inline reads and network tuning.
 _CLIENT_THREADS = None
 
-# rust_fetch's per-process cap on landed column chunks waiting for a decode thread
-# (its own default). Chunks being decoded are bounded by decode_threads instead, so
-# the backlog only has to let a landed chunk give its download slot back while the
-# decoders are busy: reader processes split it between them, but never below one
-# large column chunk's worth.
+# Default rust_fetch backlog for downloaded chunks awaiting decoding.
+# Active decodes are bounded separately by decode_threads. Each harness
+# reader receives at least the backlog available to a nova-bf reader.
+# Override: NOVA_BF_RUST_FETCH_BACKLOG_MIB.
 NATIVE_BACKLOG_BYTES = 1 << 30
-NATIVE_BACKLOG_MIN_BYTES = 256 << 20
-# --read-mode native: the decode scratch one decode thread holds besides its
-# chunk's staging buffer: a decompressed page (plus the chunk's dictionary),
-# about the chunk's decoded rows at most (a v1 page also carries its level
-# bytes, so a single-page chunk's scratch is slightly more). rust_fetch keeps at most one
-# scratch buffer per decode thread and drops any grown past this size, so it
-# is the allowance per decode thread (a page larger than it is not expected
-# from Parquet writers, whose pages are about a MiB).
+
+# Match nova-bf's rust_fetch settings and environment overrides.
+# Each harness process receives all of nova-bf's decode threads and
+# at least its proportional share of runtime threads.
+NOVABF_ENV_THREADS = "NOVA_BF_RUST_FETCH_THREADS"
+NOVABF_ENV_DECODE_THREADS = "NOVA_BF_RUST_FETCH_DECODE_THREADS"
+NOVABF_ENV_BACKLOG_MIB = "NOVA_BF_RUST_FETCH_BACKLOG_MIB"
+NOVABF_ENV_STAGING_MIB = "NOVA_BF_RUST_FETCH_STAGING_MIB"
+NOVABF_CLIENT_THREADS_MAX = 16     # nova_bf.io._NATIVE_THREADS_MAX
+NOVABF_DECODE_THREADS_MAX = 1024   # nova_bf.io._DECODE_THREADS_MAX
+
+# Minimum backlog allocation (rust_fetch accounts in KiB).
+NATIVE_BACKLOG_MIN_BYTES = 1 << 10
+# Per-decode-thread scratch memory for native reads, covering a decompressed
+# page and its dictionary in addition to the chunk's staging buffer.
+# rust_fetch retains one scratch buffer per thread and discards buffers
+# exceeding this size.
 NATIVE_DECODE_SCRATCH_BYTES = 64 << 20
 
 # Process-specific Client decode settings ({"decode_threads", "decode_backlog_bytes"}),
@@ -781,31 +1024,192 @@ NATIVE_DECODE_SCRATCH_BYTES = 64 << 20
 _CLIENT_DECODE = {}
 
 
-def reader_decode_settings(decode_threads, readers):
-    """Client decode settings for one of ``readers`` reader processes whose decode
-    share is ``decode_threads`` (its Arrow decode pool: the usable CPUs split across
-    the readers by ``reader_pool_threads``). rust_fetch's own default assumes one
-    process owns the machine, so many readers left at it would each decode on
-    nearly every core at once."""
-    return {"decode_threads": max(1, int(decode_threads)),
-            "decode_backlog_bytes": max(NATIVE_BACKLOG_MIN_BYTES,
-                                        NATIVE_BACKLOG_BYTES // max(1, readers))}
+def _novabf_env_int(name, default, lo=1, hi=None):
+    """``$name`` as nova-bf's ``_env_int`` reads it: an integer in [lo, hi], else
+    ``default`` (unset, or not such an integer: nova-bf warns and uses its default)."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        v = int(raw) if raw else default
+    except ValueError:
+        return default
+    return default if v < lo or (hi is not None and v > hi) else v
 
 
-def native_dense_read_transient(footer, decode=None):
-    """Estimate host memory used by a native dense read, excluding its output.
+def novabf_cpus():
+    """The CPUs nova-bf sizes its rust_fetch Client by (``nova_bf.io._usable_cpus``:
+    the CPU affinity)."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
 
-    Accounts for staging buffers during downloads, queued and active decodes,
-    and per-thread decoder scratch space. Uses the client's decode settings
-    or standalone reader defaults.
 
-    Staging memory is estimated using the largest column chunk, bounded by
-    download concurrency, backlog capacity, decode threads, and chunk count.
-    The backlog estimate assumes uniformly sized row groups except the last.
+def novabf_client_threads(cpus=None):
+    """nova-bf's Client tokio threads (``_native_threads``): $NOVA_BF_RUST_FETCH_THREADS,
+    else min(cpus, NOVABF_CLIENT_THREADS_MAX)."""
+    cpus = novabf_cpus() if cpus is None else int(cpus)
+    return _novabf_env_int(NOVABF_ENV_THREADS, min(cpus, NOVABF_CLIENT_THREADS_MAX))
 
-    Staging buffers may be retained across files. The estimate is based on
-    the reader's implementation rather than measured memory usage.
+
+def novabf_decode_threads(cpus=None):
+    """nova-bf's Client decode threads, all its readers together
+    (``_native_decode_threads``): $NOVA_BF_RUST_FETCH_DECODE_THREADS, else the CPUs
+    minus the tokio threads, but at least half of them."""
+    cpus = novabf_cpus() if cpus is None else int(cpus)
+    auto = min(max(1, cpus - novabf_client_threads(cpus), cpus // 2),
+               NOVABF_DECODE_THREADS_MAX)
+    return _novabf_env_int(NOVABF_ENV_DECODE_THREADS, auto, hi=NOVABF_DECODE_THREADS_MAX)
+
+
+def native_chunks_in_flight():
+    """Column chunks in flight per native read: $NOVA_BF_RUST_FETCH_CHUNKS, read as
+    nova-bf reads it (a positive integer, else its default), else
+    NATIVE_CHUNKS_IN_FLIGHT."""
+    return _novabf_env_int(NOVABF_ENV_CHUNKS, NATIVE_CHUNKS_IN_FLIGHT)
+
+
+def novabf_backlog_bytes():
+    """nova-bf's Client decode backlog (``_backlog_mib``): $NOVA_BF_RUST_FETCH_BACKLOG_MIB,
+    else NATIVE_BACKLOG_BYTES."""
+    return _novabf_env_int(NOVABF_ENV_BACKLOG_MIB, NATIVE_BACKLOG_BYTES >> 20) << 20
+
+
+def novabf_staging_bytes():
+    """nova-bf's explicit staging cap (``_staging_mib``): $NOVA_BF_RUST_FETCH_STAGING_MIB
+    (>= 0) in bytes, or None (unset: the harness's Clients keep rust_fetch's default)."""
+    v = _novabf_env_int(NOVABF_ENV_STAGING_MIB, -1, lo=0)
+    return None if v < 0 else v << 20
+
+
+def reader_backlog_bytes(procs, file_bytes=None):
+    """Allocate each reader at least its proportional share of nova-bf's
+    backlog and enough to hold the largest file's compressed column,
+    capped at the full shared backlog. This prevents backlog limits
+    from constraining harness readers more than nova-bf's readers.
+    If file_bytes is unknown, allocate the full backlog."""
+    total = novabf_backlog_bytes()
+    one = total if file_bytes is None else min(total, max(0, int(file_bytes)))
+    return max(NATIVE_BACKLOG_MIN_BYTES, total // max(1, int(procs)), one)
+
+
+def reader_decode_settings(decode_threads, procs, threads=None, file_bytes=None):
+    """Configure a reader's rust_fetch Client with explicit decode and
+    runtime thread counts and a per-process decode backlog.
+
+    Divide the configured staging pool evenly across reader processes,
+    allowing each read to raise its cap to meet its chunk memory needs.
     """
+    
+    procs = max(1, int(procs))
+    out = {"decode_threads": max(1, int(decode_threads)),
+           "decode_backlog_bytes": reader_backlog_bytes(procs, file_bytes)}
+    staging = novabf_staging_bytes()
+    if staging is not None:
+        out["staging_pool_bytes"] = staging // procs
+    if threads is not None:
+        out["threads"] = max(1, int(threads))
+    return out
+
+
+def reader_decode_threads(procs, cpus=None):
+    """Assign each reader process nova-bf's full decode thread count,
+    ensuring a single file can use the same decoding parallelism.
+    Total decode threads are therefore `procs` times nova-bf's count."""
+    return [novabf_decode_threads(cpus)] * max(1, int(procs))
+
+
+def reader_tokio_threads(procs, downloads=None, cpus=None):
+    """Assign each reader process at least its share of nova-bf's Tokio
+    threads per concurrent download, rounded up, subject to the minimum
+    from `reader_client_threads()`. Total threads are at least nova-bf's.
+    If `downloads` is None, assume one download per process."""
+    procs = max(1, int(procs))
+    downloads = procs if downloads is None else max(1, min(int(downloads), procs))
+    share = -(-novabf_client_threads(cpus) // downloads)
+    return [max(reader_client_threads(), share)] * procs
+
+
+def reader_client_settings(procs, cpus=None, file_bytes=None, downloads=None):
+    """Every reader process's Client settings (``reader_decode_settings``), one per
+    process: nova-bf's decode threads (``reader_decode_threads``), its backlog
+    (``reader_backlog_bytes``, ``file_bytes``: the largest file's column, compressed),
+    its share of an explicit staging cap, and its tokio threads (``reader_tokio_threads``
+    over ``downloads`` concurrent downloads; None: one per process)."""
+    procs = max(1, int(procs))
+    dec = reader_decode_threads(procs, cpus)
+    thr = reader_tokio_threads(procs, downloads, cpus)
+    return [reader_decode_settings(dec[i], procs, thr[i], file_bytes) for i in range(procs)]
+
+
+def reader_file_bytes(footers):
+    """The largest file's column bytes (compressed, every leaf) among ``footers`` (an
+    iterable of ``Footer``), what ``reader_backlog_bytes`` sizes a process's backlog by;
+    None when there is none."""
+    sizes = [f.column_bytes for f in footers if f is not None]
+    return max(sizes) if sizes else None
+
+
+def native_staging_need(max_chunk_bytes, n_chunks, decode=None, in_flight=None):
+    """Estimate staging memory for one native read using the reader's
+    download concurrency, decode backlog, and decode thread count.
+    Include chunks downloading, awaiting decoding, or actively decoding,
+    capped by the file's total chunk count. `decode=None` uses rust_fetch
+    defaults."""
+    if decode is None:
+        decode = {"decode_threads": usable_cpu_count(),
+                  "decode_backlog_bytes": NATIVE_BACKLOG_BYTES}
+    c, n = max(0, int(max_chunk_bytes)), max(1, int(n_chunks))
+    in_flight = native_chunks_in_flight() if in_flight is None else int(in_flight)
+    downloading = min(in_flight, n) * c
+    waiting = max(decode["decode_backlog_bytes"], c)
+    decoding = min(decode["decode_threads"], n) * c
+    return min(n * c, downloading + waiting + decoding)
+
+
+def native_staging_cap(max_chunk_bytes, n_chunks, decode=None):
+    """The staging cap a process's Client keeps after a read raised it
+    (``native_raise_staging``): its starting cap (an explicit share, else rust_fetch's
+    default NATIVE_STAGING_POOL_BYTES), raised to ``native_staging_need``."""
+    start = (decode or {}).get("staging_pool_bytes", NATIVE_STAGING_POOL_BYTES)
+    return max(start, native_staging_need(max_chunk_bytes, n_chunks, decode))
+
+
+def native_raise_staging(client, plan, n_chunks):
+    """Raise the client's staging cap to meet the read's memory needs,
+    matching nova-bf's behavior. Never lowers the cap.
+    No-op if the client lacks staging adjustment support or chunk sizes
+    are unavailable."""
+    raise_ = getattr(client, "raise_staging_pool_bytes", None)
+    chunk = getattr(plan, "max_chunk_bytes", None)
+    if raise_ is None or not chunk or not n_chunks:
+        return
+    raise_(int(native_staging_need(chunk, n_chunks, dict(_CLIENT_DECODE) or None)))
+
+
+def native_columns_read_bytes(footer, columns=()):
+    """Estimate peak host memory for native column reads, including compressed
+    chunks and the decoded PyArrow table held concurrently.
+    Dictionary-encoded columns may decode beyond their estimated size.
+    Returns 0 if no columns are requested or their footer metadata is absent."""
+    sizes = footer.other_columns or {}
+    return sum(c + u for c, u in (sizes.get(name, (0, 0)) for name in set(columns)))
+
+
+def native_dense_read_transient(footer, decode=None, columns=(), overlap=True):
+    """Estimate peak host memory for a native dense read, excluding its output,
+    using the reader's Client settings (`decode=None` uses rust_fetch defaults).
+
+    Include staging buffers for downloading, queued, and decoding chunks,
+    plus per-thread decode scratch. Bound chunk counts by the download
+    limit, backlog capacity, decode concurrency, and file's chunk count.
+    Use the largest chunk size or estimate it from row-group metadata.
+
+    For filtered reads, add auxiliary column memory when overlapping.
+    Otherwise, take the maximum of the dense read's peak and the auxiliary
+    read's memory plus retained staging buffers and decode scratch.
+
+    Staging buffers are retained between files up to the Client's cap.
+    This is a structural memory estimate, not an empirical measurement."""
     if decode is None:
         decode = {"decode_threads": usable_cpu_count(),
                   "decode_backlog_bytes": NATIVE_BACKLOG_BYTES}
@@ -820,13 +1224,19 @@ def native_dense_read_transient(footer, decode=None):
     last = max(0, footer.column_bytes - (groups - 1) * chunk)
     waiting = fit * chunk + (last if 0 < last < chunk and fit * chunk + last <= backlog else 0)
     held = min(groups * chunk,
-               (min(groups, NATIVE_CHUNKS_IN_FLIGHT) + decoding) * chunk + waiting)
+               (min(groups, native_chunks_in_flight()) + decoding) * chunk + waiting)
+    cols = native_columns_read_bytes(footer, columns)
     # an uncompressed chunk's pages are read in place: no scratch
     if (footer.compression or "").upper() == "UNCOMPRESSED":
-        return held
-    decoded = (rg_rows * footer.dim * footer.value_bits // 8
-               if footer.dim and footer.value_bits else chunk)
-    return held + decoding * min(decoded, NATIVE_DECODE_SCRATCH_BYTES)
+        scratch = 0
+    else:
+        decoded = (rg_rows * footer.dim * footer.value_bits // 8
+                   if footer.dim and footer.value_bits else chunk)
+        scratch = decoding * min(decoded, NATIVE_DECODE_SCRATCH_BYTES)
+    if overlap or not cols:
+        return held + scratch + cols
+    kept = min(held, native_staging_cap(chunk, groups, decode))
+    return max(held + scratch, kept + scratch + cols)
 
 
 def reader_client_threads():
@@ -860,14 +1270,45 @@ def native_client(region, concurrency, part_bytes):
         if _NATIVE["pid"] != os.getpid():
             _NATIVE["orphans"].append(_NATIVE["clients"])
             _NATIVE["pid"], _NATIVE["clients"] = os.getpid(), {}
-        key = (region, int(concurrency), int(part_bytes), threads, tuple(sorted(decode.items())))
+        # $NOVA_BF_RUST_FETCH_SLOW_FACTOR: the slow-part retry, as nova-bf's
+        # rust_fetch_slow_override reads it; part of the key, so a Client built with
+        # another value is never reused
+        slow = os.environ.get("NOVA_BF_RUST_FETCH_SLOW_FACTOR", "").strip()
+        key = (region, int(concurrency), int(part_bytes), threads, tuple(sorted(decode.items())),
+               float(slow) if slow else None)
         client = _NATIVE["clients"].get(key)
         if client is None:
             client = rust_fetch.Client(region=region, concurrency=int(concurrency),
                                        part_size=int(part_bytes),
-                                       **({"threads": threads} if threads else {}), **decode)
+                                       **({"threads": threads} if threads else {}), **decode,
+                                       **({"slow_factor": float(slow)} if slow else {}))
             _NATIVE["clients"][key] = client
         return client
+
+
+def native_fetch_stats():
+    """This process's rust_fetch download counters (``Client.fetch_stats``: gets, retries,
+    stalls, part timeouts, errors, ...), summed over its Clients, cumulative since each was
+    made; empty with a build that has none."""
+    with _NATIVE_LOCK:
+        clients = list(_NATIVE["clients"].values()) if _NATIVE["pid"] == os.getpid() else []
+    out = {}
+    for c in clients:
+        get = getattr(c, "fetch_stats", None)
+        for k, v in (get() if get is not None else {}).items():
+            out[k] = out.get(k, 0) + v
+    return out
+
+
+def add_fetch_stats(stats, before):
+    """Add this process's rust_fetch download counters since ``before`` (a
+    ``native_fetch_stats()`` snapshot) to ``stats`` as ``fetch_<name>``; returns the new
+    snapshot."""
+    now_ = native_fetch_stats()
+    if stats is not None:
+        for k, v in now_.items():
+            stats.add(f"fetch_{k}", v - before.get(k, 0))
+    return now_
 
 
 def native_drop_clients():
@@ -913,8 +1354,14 @@ def native_schema_mismatch(foot, plan):
     return None
 
 
-def _native_dense(fs, path, column, foot, concurrency, part_bytes, out, dtype):
+def _native_dense(fs, path, column, foot, concurrency, part_bytes, out, dtype,
+                  on_plan=None, landed=None):
     """Native dense read of one file; returns ``(x, plan, t_plan)``.
+
+    ``on_plan(plan)``, if given, is called once the read has passed every check
+    and is about to download the column chunks (nova-bf's ``on_pinned``): other
+    reads started there can pin ``plan.etag`` and run beside this one. ``landed``
+    (``FileDownloads``' flag) is raised by rust_fetch once every chunk has downloaded.
 
     ``plan`` is rust_fetch's ``dense_plan`` (a HEAD + the footer GET, ``size``
     None as nova-bf), checked against pyarrow's footer. Then ``read_dense_into``
@@ -935,6 +1382,7 @@ def _native_dense(fs, path, column, foot, concurrency, part_bytes, out, dtype):
         raise NativeRefused(why)
     if plan.n_rows == 0:
         raise ValueError(f"{path}: empty file")
+    native_raise_staging(client, plan, getattr(plan, "num_row_groups", None))
     stored = np.dtype(plan.dtype)
     shape = (plan.n_rows, plan.dim)
     if out is not None and (dtype is None or np.dtype(dtype) == stored):
@@ -942,8 +1390,12 @@ def _native_dense(fs, path, column, foot, concurrency, part_bytes, out, dtype):
         x = np.ndarray(shape, stored, buffer=out)  # x.base is out: nothing to publish
     else:
         x = arrow_array(shape, stored)
+    if on_plan is not None:
+        on_plan(plan)
+    kw = {"landed": _native_landed(landed)} if _native_landed(landed) is not None else {}
     try:
-        client.read_dense_into(plan, x.reshape(-1).view(np.uint8), NATIVE_CHUNKS_IN_FLIGHT)
+        client.read_dense_into(plan, x.reshape(-1).view(np.uint8), native_chunks_in_flight(),
+                               **kw)
     except refusals as e:
         raise NativeRefused(f"{type(e).__name__}: {e}") from e
     return x, plan, t_plan
@@ -1091,12 +1543,14 @@ def _column_ranges(image, size, columns, have_from=None):
     return [(s, e - s, s) for s, e in merged]
 
 
-def _native_fetch(fs, path, column, concurrency, part_bytes):
+def _native_fetch(fs, path, column, concurrency, part_bytes, on_landed=None):
     """One column: ``_native_fetch_columns(..., [column])``."""
-    return _native_fetch_columns(fs, path, [column], concurrency, part_bytes)
+    return _native_fetch_columns(fs, path, [column], concurrency, part_bytes,
+                                 on_landed=on_landed)
 
 
-def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=None):
+def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=None,
+                          on_landed=None):
     """nova-bf's ``Store.read_columns_fetched``; returns
     ``(table, image, fetched_bytes, t_fetched, t_read)``.
 
@@ -1106,7 +1560,8 @@ def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=N
     instead; transport errors and missing files raise as they are, because a
     benchmark must never silently switch readers. ``pin_etag`` (filter columns after
     a dense read) refuses an object whose ETag changed, so filter columns are never
-    paired with another version's vectors."""
+    paired with another version's vectors. ``on_landed()``, if given, is called once
+    the download is in, before the decode (io.py's ``on_landed``)."""
     rust_fetch = native_import()
     if any(c.startswith("__") for c in columns) or \
             any("=" in seg for seg in path.split("/")[:-1]):
@@ -1138,6 +1593,8 @@ def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=N
             raise NativeRefused("column ranges declined (ambiguous or unsupported metadata)")
         if ranges:
             client.read_ranges_into(url, image, ranges, if_match=pin)
+        if on_landed is not None:
+            on_landed()
     except BaseException as e:
         # whatever ends the fetch, give the image's pages back at once (the
         # error's traceback may keep this frame alive for a while)
@@ -1167,7 +1624,7 @@ def _native_fetch_columns(fs, path, columns, concurrency, part_bytes, pin_etag=N
 
 
 def _read_native_fetched(fs, path, column, dtype, stats, size, concurrency, part_bytes,
-                         footers, rec, out, codec):
+                         footers, rec, out, codec, downloads=None):
     """``read_native`` for a codec column rust_fetch does not decode (multivector):
     rust_fetch download, pyarrow decode, then ``codec.decode`` into the packed block
     (``out`` unless widened).
@@ -1183,8 +1640,9 @@ def _read_native_fetched(fs, path, column, dtype, stats, size, concurrency, part
     if size == 0:
         raise ValueError(f"{path}: empty file")
     try:
-        table, image, fetched, t1, t_rt = _native_fetch(fs, path, column, concurrency,
-                                                        part_bytes)
+        table, image, fetched, t1, t_rt = _native_fetch(
+            fs, path, column, concurrency, part_bytes,
+            on_landed=downloads.main.set if downloads is not None else None)
     except NativeRefused as e:
         raise NativeRefused(f"{path}: --read-mode native refused this file ({e}); "
                             "nova-bf would read it with pyarrow") from e
@@ -1250,7 +1708,7 @@ def native_sparse_mismatch(foot, plan):
 
 
 def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_bytes,
-                        footers, rec, out, codec):
+                        footers, rec, out, codec, downloads=None):
     """``read_native`` for a sparse column: nova-bf's ``Store.read_sparse_versioned``.
 
     ``sparse_plan`` (a HEAD + the footer GET), checked against pyarrow's footer, then
@@ -1298,13 +1756,16 @@ def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_
         raise refused(why)
     if plan.n_rows == 0:
         raise ValueError(f"{path}: empty file")
+    native_raise_staging(client, plan, getattr(plan, "num_chunks", None))
     t_read = []
+    landed = _native_landed(downloads.main if downloads is not None else None)
+    kw = {"landed": landed} if landed is not None else {}
 
     def read_into(indptr, indices, values):
         t = now()
         try:
             return client.read_sparse_into(plan, indptr, indices, values,
-                                           NATIVE_CHUNKS_IN_FLIGHT)
+                                           native_chunks_in_flight(), **kw)
         except refusals as e:
             raise refused(f"{type(e).__name__}: {e}") from e
         finally:
@@ -1341,14 +1802,15 @@ def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_
 
 def read_native(fs, path, column, dtype=None, stats=None, size=None,
                 concurrency=NATIVE_CONCURRENCY, part_bytes=NATIVE_PART_BYTES,
-                footers=None, rec=None, out=None):
+                footers=None, rec=None, out=None, on_plan=None, landed=None):
     """``read_file`` for ``mode="native"``: nova-bf's ``Store._read_dense_native``.
 
     Timing (same keys as arrow mode): ``fetch`` = uncached footer read + ``dense_plan``
     (HEAD + footer GET); ``read_table`` (= ``native_read``) = ``read_dense_into``, the
     chunk GETs and decode, pipelined inside rust_fetch so not separable; ``convert``
     ~0 (decoded in place); ``widen`` = host cast. Refused files, transport errors and
-    missing files raise: a run never reads another way."""
+    missing files raise: a run never reads another way. ``on_plan``, ``landed``: see
+    ``_native_dense``."""
     t0 = now()
     if size is None:
         size = fs.get_file_info(path).size
@@ -1361,7 +1823,7 @@ def read_native(fs, path, column, dtype=None, stats=None, size=None,
             footers[path] = foot
     try:
         x, plan, t1 = _native_dense(fs, path, column, foot, concurrency, part_bytes, out,
-                                    dtype)
+                                    dtype, on_plan, landed)
     except NativeRefused as e:
         raise NativeRefused(f"{path}: --read-mode native refused this file ({e}); "
                             "nova-bf would read it with pyarrow") from e
@@ -1459,21 +1921,21 @@ def pool_split_str(counts):
 PERMIT_POLL_S = 1.0
 
 
-def reader_layout(prefetch, workers, n_files, split=False):
+def reader_layout(prefetch, workers, n_files, split=False, read_ahead=False):
     """Return (downloads, readers, window) for prefetch > 0.
 
-    Downloads are capped by prefetch, workers, and file count.
-    The window limits files in flight until consumed.
+    Cap concurrent downloads by prefetch, workers, and file count.
+    Without split or read-ahead, readers = downloads and window = prefetch.
+    With split, use downloads + ceil(downloads / 2) readers to overlap
+    filter evaluation with downloads. Otherwise, read-ahead uses
+    2 * downloads readers, releasing download permits once bytes land.
+    Both layouts expand the window to max(prefetch, 2 * downloads).
 
-    Without split, readers = downloads and window = prefetch.
-    With split, filtering overlaps downloads using
-    downloads + ceil(downloads / 2) reader processes and a window
-    of max(prefetch, 2 * downloads), matching nova-bf's pipeline.
-
-    Use the unsplit layout when too few files remain for extra readers.
+    Fall back to the unsplit layout when too few files remain.
     """
     n = min(prefetch, workers, n_files)
-    readers = min(n + (n + 1) // 2, n_files) if split else n
+    readers = (min(n + (n + 1) // 2, n_files) if split
+               else min(2 * n, n_files) if read_ahead else n)
     if readers <= n:
         return n, n, prefetch
     return n, readers, min(max(prefetch, 2 * n), MAX_PREFETCH)
@@ -1768,19 +2230,26 @@ def _warm_up_fs(fs, path):
 
 
 def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, readers,
-                 prefix, n_slots, files, kw, permit=None):
+                 prefix, n_slots, files, kw, permit=None, evals=None, decode=None):
     """Reader process loop.
 
     Initialize Arrow pools, warm up reads, and map the shared-memory ring.
-    For each task, notify the parent, decode the file into its assigned
-    slot, and return metadata, timing, CPU usage, or an exception.
+    Decode each assigned file into its slot and report metadata, timings,
+    CPU usage, or errors to the parent.
 
-    For filtered reads, acquire a download permit before taking a task
-    and release it after decoding so downloads overlap filtering.
-    Record permit wait time separately from file processing.
+    Acquire a download permit before taking a task. Release it once all
+    downloads have landed with read-ahead, or after publishing the block
+    otherwise. Record permit wait time separately.
 
-    The parent handles SIGINT and cleanup. If the parent dies, remove
-    the shared-memory segments and exit.
+    For split filtered reads, `evals` limits concurrent filter evaluation,
+    compaction, and publication to nova-bf's build-thread count.
+    Record this wait as `filter_eval_wait`.
+
+    `decode` supplies per-process rust_fetch Client settings, derived
+    locally from `readers` if unspecified.
+
+    The parent handles SIGINT and cleanup. If it dies, remove the
+    shared-memory segments and exit.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     global _CLIENT_THREADS, _CLIENT_DECODE
@@ -1788,9 +2257,12 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
     ppid = os.getppid()
     if not io_threads:  # its share of Arrow's default IO pool, as this fresh process sees it
         io_threads = split_threads(pa.io_thread_count(), readers)[index]
-    decode_share, _ = configure_arrow_pools(cpu_threads, io_threads)
-    # native decodes get the same per-process CPU share as Arrow's decode pool
-    _CLIENT_DECODE = reader_decode_settings(decode_share, readers)
+    configure_arrow_pools(cpu_threads, io_threads)
+    # native decodes: nova-bf's decode threads, this process's backlog and tokio threads
+    _CLIENT_DECODE = dict(decode) if decode is not None else \
+        reader_client_settings(readers, downloads=readers)[index]
+    if "threads" in _CLIENT_DECODE:
+        _CLIENT_THREADS = _CLIENT_DECODE.pop("threads")
     _warm_up_reads()
     if files:
         _warm_up_fs(fs, files[0][0])
@@ -1809,8 +2281,17 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
     conn.send(("ready", os.getpid(), pa.cpu_count(), pa.io_thread_count(), flt_setup))
     fd = tasks.fileno()
     global _TASK_SLOT
+    read_ahead = bool(kw.get("read_ahead")) and permit is not None
     while True:
-        held, waited = False, None
+        held, waited, held_lock, eval_held = [False], None, threading.Lock(), [False]
+
+        # bound to this task's own `held` (a watcher thread still running after the
+        # loop has moved on must never release the next task's permit)
+        def downloaded(held=held, held_lock=held_lock):
+            with held_lock:
+                if held[0]:
+                    held[0] = False
+                    permit.release()
         if permit is not None:
             # timed, so a reader blocked here still notices that the parent is gone
             t_wait = now()
@@ -1818,7 +2299,7 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                 if os.getppid() != ppid:
                     _sweep_shm(prefix)
                     return
-            held, waited = True, (t_wait, now())
+            held[0], waited = True, (t_wait, now())
         try:
             task = _recv_task(fd)
         except OSError:
@@ -1828,8 +2309,7 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
             return
         tid, slot = task
         if tid < 0:
-            if held:  # a stop record: the next reader waiting for the permit reads the next one
-                permit.release()
+            downloaded()  # a stop record: the next reader waiting for the permit reads the next one
             return
         path, size, footer = files[tid]
         footer = foot_cache.get(path, footer)
@@ -1849,6 +2329,13 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
             footers = {path: footer} if footer is not None else {}
             extra = {} if flt is not None else None
             fkw = {"extra_columns": flt_fields, "extra": extra} if flt is not None else {}
+            dl = None
+            if read_ahead:
+                # the permit goes back as the file's last download lands
+                dl = FileDownloads()
+                fkw["downloads"] = dl
+                threading.Thread(target=_release_when_landed, args=(dl, downloaded),
+                                 name="permit-release", daemon=True).start()
             # With a filter the slot ends in a mask region: the read may only
             # write the vector region, so a block that does not fit (a file
             # that grew after start(), e.g. rewritten and re-read) fails the
@@ -1860,9 +2347,17 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                     mv = memoryview(slots[slot])[:kw["mask_offset"]]
                     vec_regions[slot] = (mv, buffer_address(mv))
                 out = vec_regions[slot][0]
-            x = read_fn(fs, path, kw["column"], kw["dtype"], stats, size, kw["mode"],
-                        kw["range_concurrency"], kw["range_bytes"], footers, rec=rec,
-                        out=out, **fkw)
+            # this process reads one file at a time: its Client's download counters over
+            # the read are the file's
+            fetch_before = native_fetch_stats()
+            try:
+                x = read_fn(fs, path, kw["column"], kw["dtype"], stats, size, kw["mode"],
+                            kw["range_concurrency"], kw["range_bytes"], footers, rec=rec,
+                            out=out, **fkw)
+            finally:
+                if dl is not None:
+                    dl.finish()
+                add_fetch_stats(stats, fetch_before)
             if footers.get(path) is not None:
                 foot_cache[path] = footers[path]
             t = now()
@@ -1874,9 +2369,8 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                 publish_to_slot(x, out, path)
             rec["publish_end"] = now()
             rec["publish"] = rec["publish_end"] - t
-            if held:  # decoded and in its slot: the next download may start
-                permit.release()
-                held = False
+            if not read_ahead:
+                downloaded()  # decoded and in its slot: the next download may start
             shape, dtype = x.shape, x.dtype.str
             n_rows = x.shape[0]
             del x
@@ -1885,6 +2379,14 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                 table = extra.pop("table")
                 if table.num_rows != n_rows:
                     raise RuntimeError(f"{path}: {table.num_rows} filter rows vs {n_rows} vectors")
+                if evals is not None:
+                    t_wait = now()
+                    while not evals.acquire(timeout=PERMIT_POLL_S):
+                        if os.getppid() != ppid:
+                            _sweep_shm(prefix)
+                            return
+                    stats.add("filter_eval_wait", now() - t_wait)
+                    eval_held[0] = True
                 rec["filter_start"] = now()
                 masks, info = filtered.evaluate(flt, table, stats, rec)
                 del table
@@ -1916,6 +2418,9 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
                                               kw["mask_capacity"], path, stats, rec):
                     info["masks_inline"] = np.ascontiguousarray(masks)  # overflow: in the reply
                 rec["filter_end"] = now()
+                if eval_held[0]:
+                    eval_held[0] = False
+                    evals.release()
                 filtered.finish_timing(stats, rec)
                 rec["filter_info"] = info
                 del masks
@@ -1925,13 +2430,23 @@ def _reader_main(tasks, conn, fs, read_fn, cpu_threads, io_threads, index, reade
             reply = ("ok", tid, shape, dtype, stats.as_dict(), rec, footers.get(path))
         except BaseException as e:  # noqa: BLE001 - shipped to the parent
             reply = ("err", tid, e, traceback.format_exc())
-        if held:  # the read failed before its file was decoded
-            permit.release()
+        downloaded()  # the read failed before its file was decoded
+        if eval_held[0]:   # the filter work failed
+            eval_held[0] = False
+            evals.release()
         try:
             _send_reply(conn, reply)
         except (OSError, EOFError):
             _sweep_shm(prefix)  # parent gone without its cleanup
             return
+
+
+def _release_when_landed(dl, release):
+    """A read-ahead reader's watcher: ``release()`` (its download permit) once every
+    download of the file has landed (``FileDownloads.wait``; the native reads raise
+    it from rust_fetch's threads, the GIL released while this waits)."""
+    dl.wait()
+    release()
 
 
 def _send_reply(conn, reply):
@@ -2029,10 +2544,14 @@ class _ProcReaders:
     """
 
     def __init__(self, n, fs, read_fn, cpu_threads, io_threads, slot_bytes, n_slots,
-                 files, kw, pin=None, downloads=None):
+                 files, kw, pin=None, downloads=None, evals=None):
         self.n, self.fs, self.read_fn = n, fs, read_fn
         self.downloads = downloads  # None: no split, each reader downloads and filters
         self.permit = None          # the split's shared semaphore (start)
+        # read-ahead with a filter: filter builds at once (nova-bf's build threads); None
+        # leaves them unbounded
+        self.evals = evals
+        self.eval_permit = None
         self.pin = pin  # --h2d pinned: _BlockRing registers its slots with it
         self.cpu_threads, self.io_threads = cpu_threads, io_threads
         self.slot_bytes, self.n_slots = slot_bytes, n_slots
@@ -2081,9 +2600,20 @@ class _ProcReaders:
             # back, so every reader starts again on a fresh semaphore
             self._stop_readers()
             self.permit = self.ctx.Semaphore(self.downloads)
+            self.eval_permit = self.ctx.Semaphore(self.evals) if self.evals else None
         # what each process's Arrow IO split and pool sizes are worked out over: one
-        # share per concurrent download (the split's extra processes repeat them)
+        # share per concurrent download (the split's extra processes repeat them). The
+        # Clients are worked out over every process (reader_client_settings): each gets
+        # nova-bf's decode threads and at least a download's share of its tokio threads;
+        # the backlog is at least each process's share and at least what one reader
+        # could fill of nova-bf's (reader_backlog_bytes), sized by the largest file's
+        # column (its size when a footer is missing). Each process: at least what one
+        # of nova-bf's readers can use of its Client
         per = self.downloads or self.n
+        sizes = [foot.column_bytes if foot is not None else size
+                 for _, size, foot in self.files]
+        client = reader_client_settings(self.n, file_bytes=max(sizes) if sizes else None,
+                                        downloads=per)
         new = []
         with _main_not_reimported():
             for i, slot in enumerate(self.procs):
@@ -2096,7 +2626,8 @@ class _ProcReaders:
                                      args=(self.chan[0], child, self.fs, self.read_fn,
                                            self.cpu_threads[i], self.io_threads[i], i % per,
                                            per, self.prefix, len(self.ring), self.files,
-                                           self.kw, self.permit))
+                                           self.kw, self.permit, self.eval_permit,
+                                           client[i]))
                 p.start()
                 child.close()
                 self.procs[i] = (p, parent)
@@ -2291,7 +2822,7 @@ class ParquetSource:
                  range_bytes=NATIVE_PART_BYTES, pa_cpu_threads=0,
                  pa_io_threads=0, read_fn=None, reader_pool="split",
                  codec=None, pin=None, extra_slots=0,
-                 filter_job=None, filter_compact=None, reader_split=True):
+                 filter_job=None, filter_compact=None, reader_split=True, read_ahead=None):
         if not 0 <= prefetch <= MAX_PREFETCH:
             raise ValueError(f"prefetch must be in [0, {MAX_PREFETCH}] (MAX_PREFETCH: "
                              "the reader task pipe and the block ring are sized for it)")
@@ -2312,10 +2843,33 @@ class ParquetSource:
         # no more readers (and ring slots, see start) than files to read. Filtered reads
         # split each file's download from its filter (reader_layout); the read settings
         # (Arrow pools, GET budget, DuckDB threads) are per concurrent download either way
+        # read-ahead: None follows $NOVA_BF_IO_READ_AHEAD (1 / 0 / auto), as nova-bf's
+        # readers do; auto looks at the first file's filter columns (resolve_read_ahead)
+        cols = list(filter_job.fields) if filter_job is not None else []
+        first = None
+        if prefetch and cols and (read_ahead if read_ahead is not None
+                                  else read_ahead_setting()) == "auto":
+            first = read_footer(fs, files[0].path, column)
+        res = resolve_read_ahead(first, cols, read_ahead)
+        self.read_ahead_setting, self.read_ahead_why = res["setting"], res["why"]
+        # `read_ahead` is what the readers actually do: off with no reader processes, and
+        # off with reader_split False (--no-reader-split: one reader process per download,
+        # no second reader to take turns with), whatever the setting says
+        self.read_ahead = res["on"] and prefetch > 0 and bool(reader_split)
+        if res["on"] and prefetch and not reader_split:
+            self.read_ahead_why = ("off: --no-reader-split (one reader process per download); "
+                                   f"setting {res['setting']}: {res['why']}")
         if prefetch:
             self.downloads, self.readers, self.window = reader_layout(
                 prefetch, self.workers, len(files),
-                split=bool(reader_split) and filter_job is not None)
+                split=bool(reader_split) and filter_job is not None,
+                read_ahead=self.read_ahead)
+            if self.read_ahead and self.readers <= self.downloads:
+                # reader_layout's fallback: too few files for a second reader per download
+                self.read_ahead = False
+                self.read_ahead_why = (f"off: {len(files)} file(s) for {self.downloads} "
+                                       "download(s), no file left for a second reader; "
+                                       f"setting {res['setting']}: {res['why']}")
         else:
             self.downloads, self.readers, self.window = 1, 1, 0
         self.range_concurrency = range_concurrency_for(self.downloads, range_concurrency,
@@ -2365,6 +2919,8 @@ class ParquetSource:
         self._keep_layout = None             # (offset, capacity): compaction's keep rows
         self._procs = None
         self.footers = {}  # arrow mode: path -> Footer, read once per file
+        if first is not None:
+            self.footers[files[0].path] = first
         self.stats = Stages()
         self.footer_read_s = None  # start()'s footer read, seconds
 
@@ -2411,7 +2967,8 @@ class ParquetSource:
         if self._procs is None:
             _check_fd_room(min(self.window, len(self.files)) + 1 + self.extra_slots)
             kw = dict(column=self.column, dtype=self.dtype, mode=self.read_mode_effective,
-                      range_concurrency=self.range_concurrency, range_bytes=self.range_bytes)
+                      range_concurrency=self.range_concurrency, range_bytes=self.range_bytes,
+                      read_ahead=self.read_ahead)
             slot_bytes = self.max_block_bytes()
             if self.filter_job is not None:
                 from bench.data.filters import reader as filtered
@@ -2445,7 +3002,11 @@ class ParquetSource:
                 slot_bytes=slot_bytes,
                 n_slots=n_slots,
                 files=[(r.path, r.size, self.footers.get(r.path)) for r in self.files], kw=kw,
-                pin=self.pin, downloads=self.downloads if self.reader_split else None)
+                pin=self.pin, downloads=self.downloads if self.reader_split else None,
+                # at most `downloads` filter evaluations at once, as nova-bf's io_workers
+                # build threads, whenever filtered readers are split (read-ahead or not)
+                evals=(self.downloads if self.reader_split and self.filter_job is not None
+                       else None))
         self._procs.start()
         return self
 
@@ -2504,8 +3065,48 @@ class ParquetSource:
 
     @property
     def reader_split(self):
-        """True when process readers overlap filtering with downloads (``reader_layout``)."""
+        """True when process readers take turns at the downloads, to overlap filtering or the
+        end of a file with downloads (``reader_layout``)."""
         return self.reader == "process" and self.readers > self.downloads
+
+    @property
+    def rust_fetch_overlap(self):
+        """Resolve effective filter-column overlap from NOVA_BF_RUST_FETCH_OVERLAP
+        (auto follows resolved read-ahead). Enabled only for native dense reads
+        with auxiliary filter columns, matching nova-bf's behavior."""
+        return (self.read_mode_effective == "native" and self.codec is None
+                and self.filter_job is not None and bool(list(self.filter_job.fields))
+                and native_overlap_for(self.read_ahead))
+
+    def client_decode(self):
+        """The rust_fetch Client decode settings a reader process gets
+        (``reader_decode_threads`` / ``reader_decode_settings``, as ``_ProcReaders.start``
+        works them out; every process gets the same), or None for the inline reader
+        (rust_fetch's own defaults)."""
+        if self.reader != "process":
+            return None
+        file_bytes = reader_file_bytes(self.read_footers().values())
+        s = dict(reader_client_settings(self.readers, file_bytes=file_bytes,
+                                        downloads=self.downloads)[0])
+        s.pop("threads", None)
+        return s
+
+    def client_threads(self):
+        """The tokio threads the reader processes' rust_fetch Clients run with: (total, one
+        entry per process: ``reader_tokio_threads``), or (None, None) for the inline reader
+        (rust_fetch's defaults)."""
+        if self.reader != "process":
+            return None, None
+        per = reader_tokio_threads(self.readers, self.downloads)
+        return sum(per), per
+
+    def decode_threads(self):
+        """The rust_fetch decode threads the reader processes run with: (total, one entry
+        per process), or (None, None) for the inline reader (rust_fetch's defaults)."""
+        if self.reader != "process":
+            return None, None
+        per = reader_decode_threads(self.readers)
+        return sum(per), per
 
     @property
     def shm_prefix(self):

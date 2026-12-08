@@ -5,37 +5,46 @@ bench tune EXPERIMENT.yaml [--max-files N] [--rounds N] [--within F] [--seed N]
                            [-- IO_TUNE_ARGS]
 
 Dense, sparse, and multivector experiments:
-- Measure network throughput by downloading objects without decoding.
-- Sweep the harness's download, decode, and shared-memory buffering pipeline.
+- Measure the network ceiling without decoding.
+- Sweep the harness's download, decode, and shared-memory pipeline.
 - Measure nova-bf's reader separately to avoid resource contention.
 
 The default sweep varies files in flight (4/8/16/32, 2/4 for multivector)
 and concurrent GETs (512/1024), using 16 MiB parts. Existing experiment
-settings are also tested. Arguments after `--` override the sweep grid.
+settings are included. Arguments after `--` override the sweep grid.
 
 Filtered experiments:
-- Sweep files in flight (4/8/16) and DuckDB threads per reader (auto/2, auto,
-  auto*2, auto = the harness default at each setting) for each filter-work
-  variant (bitmap, bitmap + union compaction, or gather).
-- Measure the full filtered reader pipeline, including filter evaluation,
-  compaction, and mask publication.
-- Tune nova-bf's reader separately for each search, without filter evaluation.
+- Sweep files in flight (4/8/16) and DuckDB threads per reader
+  (auto/2, auto, auto*2) for each filter-work variant.
+- Measure downloads, decoding, filter evaluation, compaction, and
+  mask publication.
+- Tune nova-bf's reader separately for each search, excluding filter
+  evaluation.
 - Report per-stage timings, bottlenecks, and memory failures.
 
 Settings run in seeded random order with three timed passes by default.
-File count defaults to `subset.files` or is sized to provide a sufficiently
-long pass and at least two waves of the largest concurrency setting.
+The automatic file count accommodates at least (2 + W) waves at the
+largest pipeline concurrency, including fill and drain (W = 3 by default;
+override with `-- --steady-min-waves W`). Explicit --max-files values
+are honored, but settings without a valid steady window are excluded
+from rankings and flagged before execution.
 
-Recommends the lowest-concurrency setting whose median throughput is within
-`--within` (default 3%) of the achievable throughput. For unfiltered reads,
-this target is bounded by the network ceiling.
+Recommend the lowest-concurrency setting within `--within` (default 3%)
+of achievable median throughput, bounded by the network ceiling for
+unfiltered reads. Flag close calls using measured pass variability or
+`-- --close-band` (default 10%) for single-pass screens. Refine these
+settings with three passes.
 
-nova-bf is measured at the recommended setting by default.
+Measure nova-bf at the recommended setting by default.
 `-- --novabf-points all` tests every setting; `none` disables it.
 
+Apply the experiment's io.read_ahead setting (default auto) and automatic
+column overlap to all readers, matching `bench run` and overriding
+environment variables and nova-bf's config.
+
 Outputs are saved to results/tune/<exp>/<UTC>_<sha>/.
-Recommended settings are printed as `io:` overrides for unfiltered
-experiments and `per_search:` overrides for filtered experiments.
+Recommendations are printed as `io:` overrides for unfiltered experiments
+and `per_search:` overrides for filtered experiments.
 Confirm recommendations with a short benchmark run.
 
 Remote execution:
@@ -253,16 +262,20 @@ def novabf_tune_config(exp: dict, out: str, write: bool = True) -> tuple[str, st
 
 def io_tune_argv(exp: dict, out: str, max_files: int | None, passes: int, within: float,
                  extra: list[str], seed: int | None = None,
-                 novabf_config: str | None = None, filtered: list[str] | None = None) -> list[str]:
+                 novabf_config: str | None = None, filtered: list[str] | None = None,
+                 min_files: int | None = None) -> list[str]:
     """The io_tune argv. `extra` (after `--`) comes last, so its flags override the defaults
     here (a `--prefetch` there replaces the grid's); the experiment's own point stays.
-    `filtered`: io_tune_filtered's filter flags (filtered_args), in place of --modality."""
+    `filtered`: io_tune_filtered's filter flags (filtered_args), in place of --modality.
+    Files: `max_files` exactly; else at least `min_files` (io_tune raises it to what the
+    largest setting's steady window needs); else a pass of MIN_PASS_S."""
     c, io = exp["corpus"], exp.get("io") or {}
     a = [corpus_url(exp), "--column", c["column"]]
     a += filtered if filtered is not None else ["--modality", exp["modality"]]
     if c.get("recursive"):
         a.append("--recursive")
-    a += (["--max-files", str(max_files)] if max_files else ["--min-pass-s", str(MIN_PASS_S)])
+    a += (["--max-files", str(max_files)] if max_files else
+          ["--min-files", str(min_files)] if min_files else ["--min-pass-s", str(MIN_PASS_S)])
     a += ["--out", out, "--passes", str(passes),
           "--within", str(within), "--range-scope", io.get("range_scope") or "total",
           "--extra-slots", str(extra_slots(exp))]
@@ -291,7 +304,9 @@ def yaml_change(exp: dict, rec: dict, chosen_from: str) -> str:
     """The `io:` change to apply by hand for the recommendation: its readers as
     files_in_flight (nova-bf's io_workers), its ring slots as window_per_reader x readers (the
     harness systems' --prefetch; nova-bf's own window is always 2 x io_workers). A setting whose
-    slots are not a whole multiple of its readers has no `io:` form: said so, no change given."""
+    slots are not a whole multiple of its readers has no `io:` form: said so, no change given.
+    The block replaces the whole `io:`, so every other key the experiment's `io:` sets (such as
+    read_ahead, which the tune ran with) is carried over unchanged."""
     from bench.data import io_tune
     io = exp.get("io") or {}
     kn = io_tune.experiment_knobs(rec)
@@ -304,19 +319,30 @@ def yaml_change(exp: dict, rec: dict, chosen_from: str) -> str:
                 "(these shadow io sweeps of files_in_flight).")
     v = {"files_in_flight": kn["files_in_flight"], "gets": rec["conc"], "part_mib": rec["part_mib"],
          "read_mode": io.get("read_mode") or "native", "range_scope": io.get("range_scope") or "total",
-         "window_per_reader": kn["window_per_reader"], "chosen_from": chosen_from}
-    flow = ", ".join(f"{k}: {x}" for k, x in v.items())
+         "window_per_reader": kn["window_per_reader"]}
+    v.update({k: x for k, x in io.items() if k not in v and k != "chosen_from" and x is not None})
+    v["chosen_from"] = chosen_from
+    flow = ", ".join(f"{k}: {_yaml_scalar(x)}" for k, x in v.items())
     lines = [f"YAML change ({exp_file(exp)}, apply by hand and record why):",
              f"  io: {{{flow}}}",
              "  (the shared I/O of every system; confirm with a short `bench run --set io....` "
              "per system)",
-             f"  (files_in_flight = reader processes = nova-bf io_workers; the harness systems' "
-             f"ring holds window_per_reader x that = {kn['slots']} files (--prefetch); "
-             "nova-bf's own window is always 2 x io_workers)"]
+             f"  (files_in_flight = concurrent downloads = nova-bf io_workers, one reader process "
+             f"each, two with read-ahead; the harness systems' ring holds window_per_reader x "
+             f"files_in_flight = {kn['slots']} files (--prefetch), at least 2 x files_in_flight "
+             "with read-ahead; nova-bf's own window is always 2 x io_workers)"]
     own = own_io_systems(exp)
     if own:
         lines.append(f"  NOTE: {', '.join(own)} set their own `io:`, which overrides this one")
     return "\n".join(lines)
+
+
+def _yaml_scalar(x) -> str:
+    """A value as a YAML flow mapping writes it: the strings YAML would read as a boolean
+    (a bare on / off) quoted."""
+    if isinstance(x, str) and x.lower() in ("on", "off", "yes", "no", "true", "false", "y", "n"):
+        return f'"{x}"'
+    return str(x)
 
 
 def _scrub(x):
@@ -336,6 +362,32 @@ def _run_dir(root: str) -> str:
     return d
 
 
+def read_ahead_env(exp: dict) -> dict:
+    """The read knobs as `bench run` sets them in every leg (leg.read_ahead_env: the
+    experiment's io.read_ahead, auto when unset, and the filter columns' overlap auto). The
+    io_tune child, its harness readers and the nova-bf reader it starts all inherit them, so
+    every reader resolves them alike. A different value already in the environment is
+    overridden, with a note (an equivalent spelling, such as `true` for 1, is not)."""
+    from bench import leg
+    env = leg.read_ahead_env(exp, {})
+    for k, v in env.items():
+        now = os.environ.get(k, "").strip()
+        if now and _knob_value(now) != _knob_value(v):
+            print(f"bench tune: note: {k}={now} in the environment is overridden by the "
+                  f"experiment ({k}={v})")
+    return env
+
+
+def _knob_value(v: str):
+    """A read knob's value as the readers resolve it: True, False or "auto"."""
+    v = v.strip().lower()
+    if v in ("", "auto"):
+        return "auto"
+    if v in ("1", "true", "yes", "on"):
+        return True
+    return False if v in ("0", "false", "no", "off") else v
+
+
 def cmd_io(a, exp) -> int:
     """Run io_tune, record it, print the YAML change."""
     from bench import runner
@@ -344,7 +396,10 @@ def cmd_io(a, exp) -> int:
     rel = (f"tune/{exp['name']}/{os.path.basename(out)}" if not a.out
            else _scrub(out))
     passes = tune_passes(a, exp)
-    max_files = a.max_files or (exp.get("subset") or {}).get("files")
+    # subset.files is a floor, not a cap: io_tune raises it to the files the largest
+    # setting's steady window needs (an explicit --max-files is taken as given)
+    max_files = a.max_files
+    min_files = None if max_files else (exp.get("subset") or {}).get("files")
     is_filtered = exp["modality"] == "filtered"
     if is_filtered:
         why = filtered_args_problem(exp, a.io_tune_args)
@@ -354,16 +409,19 @@ def cmd_io(a, exp) -> int:
         nbc = novabf_search_configs(exp, out, write=not a.dry_run)
         argv = io_tune_argv(exp, out, max_files, passes, a.within, a.io_tune_args, a.seed,
                             filtered=filtered_args(exp, out, not a.dry_run, nbc,
-                                                   bool(given_variants(a.io_tune_args))))
+                                                   bool(given_variants(a.io_tune_args))),
+                            min_files=min_files)
     else:
         nbc = novabf_tune_config(exp, out, write=not a.dry_run)
         argv = io_tune_argv(exp, out, max_files, passes, a.within, a.io_tune_args, a.seed,
-                            nbc[1] if nbc else None)
+                            nbc[1] if nbc else None, min_files=min_files)
     cmd = [sys.executable, "-m", io_tune_module(exp), *argv]
     if os.path.exists("/usr/bin/time"):
         cmd = ["/usr/bin/time", "-v", *cmd]   # peak memory and wall time in the log
+    ra_env = read_ahead_env(exp)
     if a.dry_run:
-        print("bench tune --dry-run: would run (cwd " + CB + "):\n  " + shlex.join(cmd))
+        print("bench tune --dry-run: would run (cwd " + CB + "):\n  "
+              + "".join(f"{k}={v} " for k, v in ra_env.items()) + shlex.join(cmd))
         if is_filtered:
             print("  " + filtered_size_line(argv))
         return 0
@@ -383,7 +441,7 @@ def cmd_io(a, exp) -> int:
         from bench import timing
         p = subprocess.Popen(cmd, cwd=CB, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, env={**os.environ, **timing.leg_env(exp),
-                                             **(nbc[2] if nbc else {})})
+                                             **(nbc[2] if nbc else {}), **ra_env})
         for line in p.stdout:
             sys.stdout.write(line)
             f.write(_scrub(line))
@@ -405,7 +463,7 @@ def cmd_io(a, exp) -> int:
     if txt:
         open(txt_path, "w").write(txt)
     if is_filtered:
-        return _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log)
+        return _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log, ra_env)
     change = yaml_change(exp, rec, rel) if rec else None
     with open(os.path.join(out, "tune.json"), "w") as f:
         json.dump(_scrub({"experiment": exp["name"], "modality": exp["modality"],
@@ -418,7 +476,9 @@ def cmd_io(a, exp) -> int:
                           "floor_order": s.get("floor_order"), "files_rule": s.get("files_rule"),
                           "passes": s.get("passes"), "warnings": s.get("warnings") or [],
                           "novabf_system": nbc[0] if nbc else None, "novabf": s.get("novabf"),
-                          "yaml_change": change, "chosen_from": rel}),
+                          "yaml_change": change, "chosen_from": rel,
+                          "read_ahead": (exp.get("io") or {}).get("read_ahead"),
+                          "env_added": ra_env}),
                   f, indent=1, sort_keys=True)
     if rc != 0 or not rec:
         print(f"bench tune: io_tune exit {rc}, no recommendation ({log})", file=sys.stderr)
@@ -428,13 +488,19 @@ def cmd_io(a, exp) -> int:
                 f"```\n{txt}```\n\n"
                 f"```\n{change}\n```\n")
     print("\n" + change)
+    def mbs(gbps):
+        return "no steady window" if gbps is None else f"{1000 * gbps:.0f} MB/s"
+
     for t in ((s.get("novabf") or {}).get("table") or []):
         h = t.get("harness")
+        pct = t.get("pct_of_harness")
         print(f"nova-bf ({nbc[0]}) own reader at io_workers {t['io_workers']} (window "
               f"{t['novabf_window']}), {t['conc']} GETs, {t['part_mib']} MiB: "
-              f"{1000 * t['GBps']:.0f} MB/s"
-              + (f" = {t['pct_of_harness']:.0%} of the harness's {1000 * h['GBps']:.0f} MB/s "
-                 f"({t['prefetch']} ring slots, run just before it)" if h else "")
+              f"{mbs(t.get('vector_GBps', t['GBps']))} (vectors)"
+              + ((f" = {pct:.0%} of the harness's {mbs(h.get('vector_GBps', h['GBps']))} (vectors) "
+                  if pct is not None else
+                  f", harness {mbs(h.get('vector_GBps', h['GBps']))} (vectors, not compared) ")
+                 + f"({t['prefetch']} ring slots, run just before it)" if h else "")
               + ("  BELOW THE HARNESS" if t.get("below") else "")
               + " (read alone: an upper bound of its read speed inside a search)")
     print(f"bench tune: results in {out} (no experiment file was edited)")
@@ -556,7 +622,7 @@ def filtered_yaml_change(exp: dict, variants: list[dict], novabf: list[dict],
     return "\n".join(lines)
 
 
-def _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log) -> int:
+def _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log, ra_env=None) -> int:
     """tune.json / tune.md and the printed changes of a filtered tune (one pick per harness
     variant and per nova-bf search). Exit 0 only when io_tune_filtered exited 0 and every one
     has a pick (filtered_missing, the same rule as bench launch's verdict)."""
@@ -579,7 +645,9 @@ def _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log) -> int:
                           "warnings": s.get("warnings") or [], "plan": s.get("plan"),
                           "containment": s.get("containment"),
                           "novabf_system": nbc[0] if nbc else None, "missing": missing,
-                          "yaml_change": change, "chosen_from": rel}),
+                          "yaml_change": change, "chosen_from": rel,
+                          "read_ahead": (exp.get("io") or {}).get("read_ahead"),
+                          "env_added": ra_env or {}}),
                   f, indent=1, sort_keys=True)
     if change:
         with open(os.path.join(out, "tune.md"), "w") as f:
@@ -706,8 +774,10 @@ def build_parser():
                     help=f"timed passes per setting, floor included (default {TUNE_PASSES_DEFAULT}, "
                          "or --set protocol.rounds=N; the median counts)")
     ap.add_argument("--max-files", type=runner.positive_int, default=None,
-                    help="tune on the first N corpus files (default: subset.files, else the "
-                         f"fewest files whose pass lasts {MIN_PASS_S} s at the line rate)")
+                    help="tune on the first N corpus files, exactly (default: subset.files, "
+                         "raised to the files the largest setting's steady window needs, else "
+                         f"the fewest files whose pass lasts {MIN_PASS_S} s at the line rate, "
+                         "at least that many too)")
     ap.add_argument("--within", type=float, default=WITHIN_DEFAULT,
                     help="bar = (1 - within) x min(network ceiling, best median) (default 0.03)")
     ap.add_argument("--seed", type=int, default=None,

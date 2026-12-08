@@ -93,6 +93,14 @@ def restore_arrow_pools():
     pa.set_cpu_count(cpu)
     pa.set_io_thread_count(io)
 
+
+@pytest.fixture(autouse=True)
+def read_ahead_off(monkeypatch):
+    """Readers without read-ahead ($NOVA_BF_IO_READ_AHEAD=0, inherited by reader
+    processes), so the layout tests see one reader per download; the read-ahead tests
+    turn it on themselves."""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "0")
+
 # ---- fixture data: generated on demand (the parquet files are not committed) ----------------
 FIXTURE_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "novabf")
 FIXTURE_KINDS = ("dense", "sparse", "multivector", "filtered")

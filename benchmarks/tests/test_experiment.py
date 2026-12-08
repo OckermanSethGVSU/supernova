@@ -478,6 +478,16 @@ def test_a_window_per_reader_sweep_reaches_harness_systems_only(tmp_path):
                             "{io.window_per_reader: [1, 2]}"))
 
 
+def test_a_read_ahead_sweep_sets_each_variants_leg_env(tmp_path):
+    """io.read_ahead is a sweepable io key (bare on / off normalised); a bad value is refused"""
+    e, v, _ = E.load_sweep(_sweep(tmp_path, "{system: cuvs, preset: stock}",
+                                  "{io.read_ahead: [on, off, auto]}"))
+    assert [x["setting"] for x in v] == [{"io.read_ahead": s} for s in ("on", "off", "auto")]
+    assert e["systems"]["cuvs-io.read_ahead-on"]["io"] == {"read_ahead": "on"}
+    with pytest.raises(E.ExperimentError, match="io.read_ahead"):
+        E.load_sweep(_sweep(tmp_path, "{system: cuvs, preset: stock}", "{io.read_ahead: [maybe]}"))
+
+
 def test_a_mode_sweep_drops_inherited_knobs_its_mode_refuses():
     # a base SPARe line with batched-only knobs; released variants must not inherit them, a
     # batched variant keeps them, and a grid that sets a refused knob itself is left as given

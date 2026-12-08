@@ -14,9 +14,10 @@ import numpy as np
 
 from bench.record import schema
 from bench.data.sources import (PRELOAD_BUFFER_BYTES,
-                          native_dense_read_transient, preload_batch_rows, preload_workers,
-                          reader_decode_settings, reader_layout, reader_pool_threads,
-                          usable_cpu_count)
+                          native_dense_read_transient, native_overlap_for, preload_batch_rows,
+                          preload_workers,
+                          read_ahead_enabled, reader_client_settings,
+                          reader_layout, usable_cpu_count)
 from bench.systems import cuvs_engine, pylate_engine, spare_engine
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
@@ -109,22 +110,27 @@ CUDA_HOST_ALLOWANCE = 2 * 2**30
 # a g5.8xlarge (MemAvailable 117.65 GiB) verifies at most 22 Pes2o-VE files with native
 # reads
 VERIFY_SAFETY = 1.25
-def native_read_transient(files, footers, decode=None):
+def native_read_transient(files, footers, decode=None, columns=(), overlap=True):
     """Host bytes rust_fetch's dense read holds beside the block, largest file,
     by a process whose Client has the ``decode`` settings (None: rust_fetch's
-    defaults, as an inline read's Client): ``native_dense_read_transient``.
+    defaults, as an inline read's Client), plus a filtered read's ``columns``
+    (fetched and decoded beside it with ``overlap``, else after it):
+    ``native_dense_read_transient``.
 
     Dense only: the sparse --verify guard charges its read in sparse_verify_need."""
-    return max(native_dense_read_transient(footers[r.path], decode) for r in files)
+    return max(native_dense_read_transient(footers[r.path], decode, columns, overlap)
+               for r in files)
 
 
-def native_read_bytes(files, footers, d, itemsize, slot=False, decode=None):
+def native_read_bytes(files, footers, d, itemsize, slot=False, decode=None, columns=(),
+                      overlap=True):
     """Host bytes one native read holds, for the largest file:
     ``native_read_transient`` (with the reading process's Client ``decode``
-    settings) plus the block itself unless ``slot`` (a reader process decoding
-    into its ring slot: the block is the ring's)."""
+    settings, the filter ``columns`` and whether they ``overlap`` the dense read)
+    plus the block itself unless ``slot`` (a reader process decoding into its
+    ring slot: the block is the ring's)."""
     block = 0 if slot else max(footers[r.path].num_rows for r in files) * d * itemsize
-    return native_read_transient(files, footers, decode) + block
+    return native_read_transient(files, footers, decode, columns, overlap) + block
 
 
 def preload_transient(files, footers, d, itemsize, threads=None):
@@ -148,11 +154,12 @@ def preload_transient(files, footers, d, itemsize, threads=None):
     return best
 
 
-def verify_memory_guard(args, files, footers, d, nq, host_dtype):
+def verify_memory_guard(args, files, footers, d, nq, host_dtype, columns=()):
     """Refuse a --verify run whose peak would not fit in host RAM (dense).
 
     Compares verify_memory_need x VERIFY_SAFETY with MemAvailable, before any
-    pass. Skipped where /proc/meminfo is missing."""
+    pass. Skipped where /proc/meminfo is missing. ``columns``: the corpus fields
+    a filtered run's readers fetch with every file (each read holds them)."""
     avail = mem_available_bytes()
     if avail is None:
         return
@@ -166,21 +173,30 @@ def verify_memory_guard(args, files, footers, d, nq, host_dtype):
     ring = transient = reader_bytes = 0
     if not args.prefetch:
         # inline reads in this process, plus the host widen
-        transient = native_read_bytes(files, footers, d, stored) + (
+        # an inline reader never reads ahead, so the columns overlap only when set on
+        transient = native_read_bytes(files, footers, d, stored, columns=columns,
+                                      overlap=native_overlap_for(False)) + (
             values * held if held != stored else 0)
     else:
         # filtered reads split each file's download from its filter: more files in
         # flight (ParquetSource's window) and more reader processes, the same reads
         # at once (downloads)
+        no_split = getattr(args, "no_reader_split", False)
+        # resolved as the source resolves it: auto looks at the first file's columns;
+        # --no-reader-split turns it off (ParquetSource); the columns' overlap follows it
+        # unless set
+        ahead = read_ahead_enabled(first, columns) and not no_split
         downloads, processes, window = reader_layout(
             args.prefetch, args.workers, len(files),
-            split=bool(getattr(args, "filter_config", None))
-            and not getattr(args, "no_reader_split", False))
-        # each reader process's Client decode settings (its share of the decode
-        # threads and of the backlog), at the largest share
-        cpu, _ = reader_pool_threads(getattr(args, "cpu_thread_count", 0) or 0, 0, downloads,
-                                     getattr(args, "reader_pool", "split") or "split")
-        decode = reader_decode_settings(max(cpu), downloads)
+            split=bool(getattr(args, "filter_config", None)) and not no_split,
+            read_ahead=ahead)
+        # each reader process's Client decode settings (nova-bf's decode threads, each
+        # holding a decoding chunk and its scratch; its backlog, sized by the largest
+        # file's column as the readers size it), the same for every process
+        file_bytes = max(footers[r.path].column_bytes for r in files)
+        decode = dict(reader_client_settings(processes, file_bytes=file_bytes,
+                                             downloads=downloads)[0])
+        decode.pop("threads", None)
         widened = values * held if held != stored else 0
         # --h2d-overlap / --d2h-overlap: one more slot each (the consumer
         # also holds the block uploading ahead / whose copy back is in
@@ -192,7 +208,9 @@ def verify_memory_guard(args, files, footers, d, nq, host_dtype):
         # that read's buffers in its own pools until the readers are closed: so
         # every process counts, not only the ones downloading at once
         reader_bytes = processes * (native_read_bytes(files, footers, d, stored,
-                                                      slot=not widened, decode=decode)
+                                                      slot=not widened, decode=decode,
+                                                      columns=columns,
+                                                      overlap=native_overlap_for(ahead))
                                     + widened)
     context = CUDA_HOST_ALLOWANCE if args.backend in ("gpu", "cuvs") else 0
     cosine = getattr(args, "metric", "ip") == "cosine"
@@ -274,6 +292,20 @@ def sparse_oracle_bytes(corpus, nnz, rows, nq, k, metric):
             + nq * (k + 1 + step) * SPARSE_MERGE_BYTES_PER_CELL + nq * (k + 1) * 12)
 
 
+def packed_reader_layout(args, n_files):
+    """(reader processes, window) of a sparse / multi-vector run's ParquetSource.
+
+    Read-ahead resolved as the source resolves it: no filter columns, so the
+    setting decides (auto is on); --no-reader-split turns it off. Each reader
+    process holds one file's read at a time, and the ring has a slot per file
+    in flight."""
+    no_split = getattr(args, "no_reader_split", False)
+    ahead = read_ahead_enabled(None, ()) and not no_split
+    _, readers, window = reader_layout(args.prefetch, args.workers, n_files,
+                                       read_ahead=ahead)
+    return readers, window
+
+
 def sparse_verify_memory_guard(args, files, footers, q, host_dtype):
     """verify_memory_guard for --modality sparse (arithmetic in sparse_verify_need).
 
@@ -325,8 +357,8 @@ def sparse_verify_need(args, files, footers, q, host_dtype):
     if not args.prefetch:
         in_passes = transient
     else:
-        readers = min(args.prefetch, args.workers, len(files))
-        ring = (min(args.prefetch, len(files)) + 1 + overlap_extra_slots(args)) * max(packed)
+        readers, window = packed_reader_layout(args, len(files))
+        ring = (min(window, len(files)) + 1 + overlap_extra_slots(args)) * max(packed)
         in_passes = ring + readers * transient
     passes = args.warmup + args.repeats
     shared = (3 * q.nbytes + 2 * q.nnz * 12 + passes * q.n_rows * args.k * 12
@@ -540,8 +572,8 @@ def mv_verify_need(args, files, footers, q, host_dtype):
     if not args.prefetch:
         in_passes = transient
     else:
-        readers = min(args.prefetch, args.workers, len(files))
-        ring = (min(args.prefetch, len(files)) + 1 + overlap_extra_slots(args)) * max(packed)
+        readers, window = packed_reader_layout(args, len(files))
+        ring = (min(window, len(files)) + 1 + overlap_extra_slots(args)) * max(packed)
         in_passes = ring + readers * transient
     passes = args.warmup + args.repeats
     shared = (3 * q.nbytes + passes * q.n_rows * args.k * 12 + VERIFY_PROCESS_ALLOWANCE

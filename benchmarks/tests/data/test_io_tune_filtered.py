@@ -24,6 +24,9 @@ pytest.importorskip("rust_fetch")
 
 D = 16
 ROWS = [300, 120, 260, 200]
+# enough files for a steady window at 2 downloads with one wave: (2 + 1) x 3, the reader
+# split's 2 + 1 reader processes each holding a file
+ROWS9 = ROWS + [180, 240, 150, 210, 170]
 NQ = 30
 DATES = {"corpus": {"d": "rfc3339"}, "queries": {"qd_lo": "rfc3339", "qd_hi": "rfc3339"}}
 SEARCHES = {
@@ -57,10 +60,19 @@ def _emb(x):
 def data(tmp_path_factory):
     """A corpus of dense vectors with filter payload columns, a query file with per-query
     filter values and a query_set selector, and a nova-bf config with both searches."""
-    root = tmp_path_factory.mktemp("ftune")
+    return _make_data(tmp_path_factory.mktemp("ftune"), ROWS)
+
+
+@pytest.fixture(scope="module")
+def data9(tmp_path_factory):
+    """`data` with ROWS9's files: a steady window at up to 2 downloads."""
+    return _make_data(tmp_path_factory.mktemp("ftune9"), ROWS9)
+
+
+def _make_data(root, rows):
     corpus = root / "corpus"
     corpus.mkdir()
-    for i, n in enumerate(ROWS):
+    for i, n in enumerate(rows):
         p = make_corpus(n, seed=300 + i)
         x = np.random.default_rng(i).standard_normal((n, D)).astype(np.float32)
         pq.write_table(p.append_column("emb", _emb(x)), str(corpus / f"part-{i:05d}.parquet"))
@@ -88,7 +100,7 @@ def _args(data, out, *extra):
     root, corpus, qpath, cfg = data
     return [str(corpus), "--column", "emb", "--out", str(out), "--filter-config", str(cfg),
             "--query-file", str(qpath), "--conc", "16", "--part-mib", "1", "--passes", "1",
-            "--warmup-files", "1", "--no-floor", *extra]
+            "--warmup-files", "1", "--no-floor", "--steady-min-waves", "1", *extra]
 
 
 def test_variants_parse_and_print_back():
@@ -150,13 +162,13 @@ def test_relative_thread_tokens_resolve_per_setting(monkeypatch):
     assert [(s["filter_threads"], s["threads_auto"]) for s in got] == [(2, False), (8, True)]
 
 
-def test_relative_thread_tokens_record_and_recommend_the_resolved_count(data, tmp_path,
+def test_relative_thread_tokens_record_and_recommend_the_resolved_count(data9, tmp_path,
                                                                         monkeypatch):
     """the sweep, the summary, the recommendation and its knob lines carry the integer a token
     resolved to, never the token"""
     monkeypatch.setattr(filter_setup, "usable_cpu_count", lambda: 4)
     out = tmp_path / "out"
-    assert F.main(_args(data, out, "--prefetch", "1", "--filter-threads", "auto/2", "auto*2",
+    assert F.main(_args(data9, out, "--prefetch", "1", "--filter-threads", "auto/2", "auto*2",
                         "--variant", "pq:bitmap", "--novabf-points", "none", "--seed", "1")) == 0
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     assert not [r for r in rows if r.get("error")]
@@ -238,14 +250,14 @@ def test_the_ring_size_is_the_ring_the_source_makes(data, tmp_path, variant):
     assert vs.filter_col_bytes == want > 0
 
 
-def test_every_variant_is_swept_over_files_in_flight_and_threads(data, tmp_path, monkeypatch):
+def test_every_variant_is_swept_over_files_in_flight_and_threads(data9, tmp_path, monkeypatch):
     """the real filtered reader per variant, each setting in its own process: every file read
     whole each pass, the filter evaluated (compaction only where the variant compacts), one
     recommendation per variant, its phases and bounding stage in the report, the run's size
     printed up front"""
     monkeypatch.setattr(filter_setup, "usable_cpu_count", lambda: 4)
     out = tmp_path / "out"
-    assert F.main(_args(data, out, "--prefetch", "1", "2", "--filter-threads", "auto", "1",
+    assert F.main(_args(data9, out, "--prefetch", "1", "2", "--filter-threads", "auto", "1",
                         "--variant", "pq:bitmap", "--variant", "pq:bitmap:union",
                         "--variant", "st:gather", "--seed", "5")) == 0
     rows = list(csv.DictReader(open(out / "sweep.csv")))
@@ -258,7 +270,7 @@ def test_every_variant_is_swept_over_files_in_flight_and_threads(data, tmp_path,
         # prefetch 1: auto = 4 // 1 = 4, and 1; prefetch 2: auto 2, and 1
         assert sorted((int(r["prefetch"]), int(r["filter_threads"])) for r in rs) == [
             (1, 1), (1, 4), (2, 1), (2, 2)], v
-        assert all(int(r["rows"]) == sum(ROWS) for r in rs)             # every file, whole
+        assert all(int(r["rows"]) == sum(ROWS9) for r in rs)             # every file, whole
         assert all(float(r["ph_eval"]) > 0 and float(r["ph_fcol_read"]) > 0 for r in rs)
         assert all(int(r["mask_overflows"]) == 0 and int(r["fallbacks"]) == 0 for r in rs)
         compacts = [float(r["ph_compact"]) for r in rs]
@@ -268,6 +280,7 @@ def test_every_variant_is_swept_over_files_in_flight_and_threads(data, tmp_path,
         # MB/s counts the filter columns too
         assert all(float(r["column_bytes"]) == float(r["vector_bytes"])
                    + float(r["filter_col_footer_bytes"]) for r in rs)
+        assert all(r["steady"] == "True" for r in rs)          # every setting is ranked
         assert all(float(r["GBps"]) > float(r["vector_GBps"]) for r in rs)
     assert all(int(r["kept_rows"]) < int(r["rows"]) for r in by["st:gather"])  # passing rows only
     s = json.load(open(out / "summary.json"))
@@ -291,11 +304,11 @@ def test_every_variant_is_swept_over_files_in_flight_and_threads(data, tmp_path,
     assert not list(out.glob(".setting.*"))                 # the settings' hand-off files
 
 
-def test_a_variant_that_cannot_run_fails_alone(data, tmp_path):
+def test_a_variant_that_cannot_run_fails_alone(data9, tmp_path):
     """gather on a per-query filter (the harness refuses it): that variant has no
     recommendation and says why; the others are swept"""
     out = tmp_path / "out"
-    assert F.main(_args(data, out, "--prefetch", "1", "--filter-threads", "1",
+    assert F.main(_args(data9, out, "--prefetch", "1", "--filter-threads", "1",
                         "--variant", "pq:gather", "--variant", "st:gather")) == 0
     s = json.load(open(out / "summary.json"))
     by = {v["variant"]: v for v in s["variants"]}
@@ -303,6 +316,18 @@ def test_a_variant_that_cannot_run_fails_alone(data, tmp_path):
     assert by["pq:gather"]["recommended"] is None and "static filters only" in by["pq:gather"]["error"]
     txt = open(out / "summary.txt").read()
     assert "== variant pq:gather: FAILED before its sweep" in txt
+
+
+def test_a_setting_short_of_files_is_named_before_the_run(data, tmp_path, capsys):
+    """4 files and 2 downloads without read-ahead: the split's 3 reader processes each hold a
+    file, so a pass needs (2 + 1) x 3 = 9; the warning names the setting before it runs"""
+    out = tmp_path / "out"
+    assert F.main(_args(data, out, "--prefetch", "2", "--filter-threads", "1",
+                        "--variant", "st:gather")) == 0
+    err = capsys.readouterr().err
+    assert "TOO FEW for 1 setting(s)" in err and "st:gather@2/16/1 (needs 9)" in err
+    s = json.load(open(out / "summary.json"))
+    assert any("st:gather@2/16/1 (needs 9)" in w for w in s["warnings"])
 
 
 def test_without_containment_the_tune_says_so_loudly(data, tmp_path, monkeypatch, capsys):
@@ -330,7 +355,7 @@ def _fake_cgroup_parent(tmp_path, monkeypatch):
     return parent
 
 
-def test_a_setting_killed_at_the_memory_cap_is_an_out_of_memory_row(data, tmp_path,
+def test_a_setting_killed_at_the_memory_cap_is_an_out_of_memory_row(data9, tmp_path,
                                                                      monkeypatch):
     """the kernel's kill inside a setting's cgroup, simulated on a fake cgroup: that setting is
     one out-of-memory row with its peak, its ring segments are removed, the other settings run
@@ -355,7 +380,7 @@ def test_a_setting_killed_at_the_memory_cap_is_an_out_of_memory_row(data, tmp_pa
         return p
     monkeypatch.setattr(F.contain.Cgroup, "popen", popen)
     out = tmp_path / "out"
-    assert F.main(_args(data, out, "--prefetch", "1", "2", "--filter-threads", "1",
+    assert F.main(_args(data9, out, "--prefetch", "1", "2", "--filter-threads", "1",
                         "--variant", "st:gather", "--seed", "1")) == 0
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     oom = [r for r in rows if r.get("oom") == "True"]
@@ -621,12 +646,12 @@ def test_novabf_is_swept_once_per_distinct_io_point():
 
 
 @pytest.mark.slow
-def test_novabf_reads_the_vectors_and_the_searchs_filter_fields(data, tmp_path):
+def test_novabf_reads_the_vectors_and_the_searchs_filter_fields(data9, tmp_path):
     """nova-bf's own read per search over the io settings, with its own pick: the search's
     filter fields read too, no filter evaluated; a config for another search (other fields) is
     an error row for that search, never a silent measurement"""
     pytest.importorskip("nova_bf.compute")
-    root, corpus, qpath, cfg = data
+    root, corpus, qpath, cfg = data9
     full = yaml.safe_load(cfg.read_text())
     per = {}
     for k in ("pq", "st"):
@@ -634,14 +659,14 @@ def test_novabf_reads_the_vectors_and_the_searchs_filter_fields(data, tmp_path):
         per[k] = tmp_path / f"nb_{k}.yaml"
         per[k].write_text(yaml.safe_dump(c))
     out = tmp_path / "out"
-    assert F.main(_args(data, out, "--prefetch", "1", "2", "--filter-threads", "1",
-                        "--passes", "2", "--variant", "pq:bitmap",
+    assert F.main(_args(data9, out, "--prefetch", "1", "2", "--filter-threads", "1",
+                        "--passes", "2", "--steady-min-waves", "1", "--variant", "pq:bitmap",
                         "--novabf-search-config", f"pq={per['pq']}",
                         "--novabf-search-config", f"st={per['pq']}")) == 0
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     nb = [r for r in rows if r["system"] == "novabf"]
     ok = [r for r in nb if r["search"] == "pq"]
-    assert len(ok) == 4 and all(r["rows"] == str(sum(ROWS)) and r["fallbacks"] == "0"
+    assert len(ok) == 4 and all(r["rows"] == str(sum(ROWS9)) and r["fallbacks"] == "0"
                                 and not r.get("error") for r in ok)
     assert sorted({r["io_workers"] for r in ok}) == ["1", "2"]
     assert all(float(r["GBps"]) > float(r["vector_GBps"]) for r in ok)   # filter columns count
@@ -652,6 +677,7 @@ def test_novabf_reads_the_vectors_and_the_searchs_filter_fields(data, tmp_path):
     assert by["pq"]["recommended"] and len(by["pq"]["table"]) == 2
     assert by["pq"]["fields"] == sorted(SEARCHES_FIELDS["pq"])
     assert by["st"]["recommended"] is None
+    assert isinstance(by["pq"]["close_calls"], list) and by["st"]["close_calls"] == []
     txt = open(out / "summary.txt").read()
     assert "READ ONLY, NO FILTER EVALUATION" in txt and "RECOMMENDED (nova-bf, pq)" in txt
     assert "vs harness pq:bitmap at its own pick" in txt
@@ -660,3 +686,66 @@ def test_novabf_reads_the_vectors_and_the_searchs_filter_fields(data, tmp_path):
 
 
 SEARCHES_FIELDS = {"pq": ["d", "s", "text"], "st": ["i", "s", "text"]}
+
+
+def test_the_bound_counts_the_permit_as_read_ahead_holds_it():
+    """without read-ahead a download holds its permit through the publish; with it only
+    until its downloads land, and the filter-build slots (downloads of them) are a stage.
+    Read-ahead shortens only the permit: a reader process still publishes what it read, so
+    its occupancy (read + filter) keeps the publish either way"""
+    t = {"downloads": 2, "readers": 3, "ph_vec_plan": 0.0, "ph_vec_read": 1.0,
+         "ph_fcol_read": 0.0, "ph_vec_publish": 1.0, "ph_eval": 3.0, "ph_dedup": 0.0,
+         "ph_compact": 0.0, "ph_mask_publish": 0.0}
+    off = F.bound(t)
+    assert off["read_s_per_file"] == off["permit_s_per_file"] == 2.0
+    assert off["download_cap_files_per_s"] == 1.0
+    assert off["reader_cap_files_per_s"] == pytest.approx(3 / 5)
+    assert off["bound"] == "filter readers"                       # 3 / 5 < 2 / 2
+    on = F.bound(dict(t, read_ahead=True))
+    assert on["permit_s_per_file"] == 1.0 and on["download_cap_files_per_s"] == 2.0
+    assert on["read_s_per_file"] == 2.0                           # the publish still counted
+    assert on["reader_cap_files_per_s"] == pytest.approx(3 / 5)   # not 3 / 4
+    assert on["bound"] == "filter readers"                        # 3 / 5 < 2 / 3 < 2 / 1
+    # filter builds bind once the readers have room: 6 readers -> 6 / 5 > 2 / 3
+    assert F.bound(dict(t, read_ahead=True, readers=6))["bound"] == "filter builds"
+
+
+@pytest.mark.slow
+def test_a_read_ahead_tune_records_its_knobs_and_compares_novabf_at_them(data9, tmp_path,
+                                                                        monkeypatch):
+    """read-ahead on for both systems: the harness rows record it (and the overlap, the
+    reader layout, the filter-build wait, the steady window beside the whole pass), nova-bf
+    resolves the same and is compared"""
+    pytest.importorskip("nova_bf.compute")
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    root, corpus, qpath, cfg = data9
+    full = yaml.safe_load(cfg.read_text())
+    nbc = tmp_path / "nb_pq.yaml"
+    nbc.write_text(yaml.safe_dump(dict(full, searches=[s for s in full["searches"]
+                                                       if s["name"] == "pq"])))
+    out = tmp_path / "out"
+    # a GPU-rate bar: no close calls for either system
+    assert F.main(_args(data9, out, "--prefetch", "1", "--filter-threads", "1",
+                        "--variant", "pq:bitmap", "--novabf-search-config", f"pq={nbc}",
+                        "--gpu-rate", "1e-6")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert not [r for r in rows if r.get("error")]
+    h = [r for r in rows if r["system"] != "novabf"]
+    nb = [r for r in rows if r["system"] == "novabf"]
+    assert h and nb
+    for r in h + nb:
+        assert (r["read_ahead"], r["rust_fetch_overlap"]) == ("True", "True")
+        # 9 files with 2 in flight (the read-ahead window, not the 1 download): a steady
+        # window of files 3..7
+        assert r["steady"] == "True" and r["steady_k"] == "2" and r["steady_files"] == "5"
+        assert float(r["GBps_pass"]) > 0 and float(r["GBps"]) > float(r["vector_GBps"])
+    for r in h:
+        assert (r["downloads"], r["reader_procs"], r["window"]) == ("1", "2", "2")
+        assert float(r["ph_eval_wait"]) >= 0
+    s = json.load(open(out / "summary.json"))
+    assert s["variants"][0]["sweep"][0]["bound"] in ("downloads", "filter readers",
+                                                     "filter builds")
+    (nbs,) = s["novabf_searches"]
+    assert nbs["basis"] == s["variants"][0]["basis"] == "gpu"
+    assert nbs["close_calls"] == s["variants"][0]["close_calls"] == []
+    assert "NOVA_BF_IO_READ_AHEAD=1" in open(out / "summary.txt").read()

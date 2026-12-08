@@ -293,3 +293,59 @@ def split_read(fs, path, *a, delays=None, default=0.0, filter_delays=None, filte
                                             filter_fail, filter_crash)
     _SPLIT_FILE[0] = name
     return slow_read(fs, path, *a, delays=delays, default=default, **kw)
+
+
+def read_ahead_probe(fs, path, *a, marks=None, after=None, hold_decode=False, wait_s=30.0,
+                     **kw):
+    """``read_file`` that stamps ``<name>.start`` into ``marks`` (a directory) as its read
+    starts, then checks that the read of ``after[basename]`` (the next file) starts while
+    this one is still unfinished -- only a reader that took its turn at the downloads can
+    start it:
+
+    - ``hold_decode``: the file's pyarrow decodes (its filter columns', a multivector
+      column's: they run after their download has landed) each wait up to ``wait_s`` for
+      the next file to start, and a ``<name>.late`` mark is left when it does not (the
+      download permit was still held through the decode);
+    - otherwise, once the read has returned (its downloads all landed, its decodes done),
+      it waits up to ``wait_s`` for the next file to start and raises if it does not."""
+    name = os.path.basename(path)
+    nxt = (after or {}).get(name)
+
+    def stamp(kind):
+        with open(os.path.join(marks, f"{name}.{kind}"), "w") as fh:
+            fh.write(repr(now()))
+
+    def next_started():
+        deadline = time.monotonic() + wait_s
+        while not os.path.exists(os.path.join(marks, f"{nxt}.start")):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    stamp("start")
+    real = sources.pq.read_table
+    if hold_decode:
+        def held(*x, **k):
+            if nxt is not None and not next_started():
+                stamp("late")
+            return real(*x, **k)
+        sources.pq.read_table = held   # this reader process only
+    try:
+        x = sources.read_file(fs, path, *a, **kw)
+    finally:
+        sources.pq.read_table = real
+    if not hold_decode and nxt is not None and not next_started():
+        raise RuntimeError(f"{nxt} did not start while {name} finished")
+    return x
+
+
+def client_decode_probe(fs, path, *a, **kw):
+    """``read_file`` that records the reader process's rust_fetch Client decode settings
+    (``sources._CLIENT_DECODE``) and its pid in the file's record."""
+    x = sources.read_file(fs, path, *a, **kw)
+    rec = kw.get("rec")
+    if rec is not None:
+        rec["client_decode"] = dict(sources._CLIENT_DECODE)
+        rec["pid"] = os.getpid()
+    return x

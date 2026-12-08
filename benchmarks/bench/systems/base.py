@@ -281,7 +281,7 @@ def resolve(name: str, entry) -> dict:
     # sweep variant's grid io (sweep_io, set by bench sweep) over both
     own_io = check_sweep_io(entry.pop("io", None), f"systems.{name}.io")
     io = {**(own_io or {}), **(check_sweep_io(entry.pop("sweep_io", None),
-                                              f"systems.{name}.sweep_io") or {})}
+                                              f"systems.{name}.sweep_io", read_ahead=True) or {})}
     knobs = dict(spec.presets[preset])
     for k, v in entry.items():
         if k not in spec.knobs:
@@ -350,22 +350,50 @@ def check_per_search(spec: SystemSpec, ps, where: str) -> dict | None:
 
 # the `io:` keys a sweep may grid per variant (`io.<key>`); passed on exactly like `io:`
 SWEEP_IO_KEYS = {"files_in_flight": int, "gets": int, "part_mib": int, "read_mode": str,
-                 "range_scope": str, "window_per_reader": int}
+                 "range_scope": str, "window_per_reader": int, "read_ahead": str}
 # the nova-bf config variable each io key reaches (bench/leg.py NOVABF_CONFIG_ENV)
 SWEEP_IO_NOVABF_VAR = {"files_in_flight": "NOVABF_IO_WORKERS", "gets": "NOVABF_RUST_FETCH_CONC",
                        "part_mib": "NOVABF_RUST_FETCH_PART_MIB"}
 
+# Apply the experiment's read-ahead setting to every system through
+# the same environment variable, overriding nova-bf's config.
+# Unset or TODO defaults to auto.
+READ_AHEAD_ENV = "NOVA_BF_IO_READ_AHEAD"
+READ_AHEAD_VALUES = {"auto": "auto", "on": "1", "off": "0"}
 
-def check_sweep_io(io, where):
+# Column overlap always follows read-ahead across all systems.
+OVERLAP_ENV = "NOVA_BF_RUST_FETCH_OVERLAP"
+
+
+def check_read_ahead(v, where: str) -> str:
+    """io.read_ahead as auto / on / off (YAML reads a bare on / off as true / false)."""
+    if isinstance(v, bool):
+        v = "on" if v else "off"
+    if v not in READ_AHEAD_VALUES:
+        raise SystemError_(f"{where}: one of {list(READ_AHEAD_VALUES)}, not {v!r}")
+    return v
+
+
+def check_sweep_io(io, where, read_ahead: bool = False):
+    """A system's io overrides (its `io:`, a per-search `io`, or a sweep variant's grid io).
+    read_ahead is allowed only in a sweep variant's grid io: in a run it is experiment-level
+    (`io.read_ahead`), so every system reads with the same setting."""
     if io is None:
         return None
     if not isinstance(io, dict) or not io or set(io) - set(SWEEP_IO_KEYS):
         raise SystemError_(f"{where}: a mapping of {sorted(SWEEP_IO_KEYS)}")
+    io = dict(io)
     for k, v in io.items():
+        if k == "read_ahead":
+            if not read_ahead:
+                raise SystemError_(f"{where}.read_ahead: experiment-level only (`io.read_ahead`), "
+                                   "so every system reads with the same setting")
+            io[k] = check_read_ahead(v, f"{where}.{k}")
+            continue
         t = SWEEP_IO_KEYS[k]
         if isinstance(v, bool) or not isinstance(v, t) or (t is int and v < 1):
             raise SystemError_(f"{where}.{k}: {'a positive integer' if t is int else 'a string'}, not {v!r}")
-    return dict(io)
+    return io
 
 
 def check_knob(spec: SystemSpec, k: str, v, where: str):

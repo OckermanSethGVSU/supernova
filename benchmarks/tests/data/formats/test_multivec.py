@@ -1132,6 +1132,25 @@ def test_mv_overlap_guard_hand_arithmetic(bits, widen):
         guards._mv_overlap_guard(a, src, footers, 5, need - 1, need)
 
 
+def test_mv_verify_need_charges_read_ahead_readers(mv_corpus, tmp_path, monkeypatch):
+    """with read-ahead the readers are two per download (sources.reader_layout) and the
+    ring holds the bigger window; off, one reader per download and a window of prefetch"""
+    cdir, qp, _, _ = mv_corpus
+    refs, footers = _feet(cdir)
+    q, _ = multivec.load_queries(qp, COL)
+    a = run.parse_args(base_args(cdir, qp, tmp_path / "r.csv", "--regime", "stream",
+                                 "--backend", "cpu", "--verify", "--prefetch", "1",
+                                 "--workers", "1"))
+    n = len(refs)
+    assert n >= 2
+    off = guards.mv_verify_need(a, refs, footers, q, np.float32)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    on = guards.mv_verify_need(a, refs, footers, q, np.float32)
+    packed = max(multivec.CODEC.block_bytes(footers[r.path], np.float32) for r in refs)
+    assert off["in_passes"] == 2 * packed + 1 * off["transient"]
+    assert on["in_passes"] == 3 * packed + 2 * on["transient"]
+
+
 def test_mv_verify_need_and_guard(mv_corpus, tmp_path, monkeypatch):
     cdir, qp, _, _ = mv_corpus
     refs, footers = _feet(cdir)

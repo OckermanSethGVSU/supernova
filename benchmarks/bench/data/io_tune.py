@@ -1,64 +1,61 @@
 #!/usr/bin/env python3
 """io_tune: benchmark corpus I/O independently of GPU search.
 
-Run on the benchmark node before timed experiments (`bench tune` runs this
+Run on the benchmark node before timed experiments (`bench tune` does this
 automatically):
 
     python -m bench.data.io_tune s3://bucket/corpus/ --column embedding --recursive \\
         --max-files 200 --out tune/
     python -m bench.data.io_tune --config my-nova-bf.yaml --max-files 200 --out tune/
 
-`--config` loads corpus paths, include/exclude patterns, column names, and
-I/O settings from a nova-bf config. Configured I/O settings are included
-in the sweep, and CLI flags override them. Side-column sizes are obtained
-from Parquet footers. A config whose searches are all sparse (or all
-multivector) sets the modality and its column.
-
-`--modality` (dense, sparse, multivector) picks the read path the harness
-legs of that modality use; see `CODECS` for where each one's timed read
-ends.
+`--config` loads corpus paths, column names, modality, and I/O settings from
+a nova-bf config. Configured settings are included in the sweep; CLI flags
+take precedence. Auxiliary column sizes are obtained from Parquet footers.
 
 Measurements (settings run in seeded random order):
 
 1. Network ceiling:
-   Download whole objects using concurrent ranged GETs and reusable buffers,
-   without decoding. Memory usage is approximately 2 * GETs * part size,
-   independent of object size. The highest median throughput defines the
-   ceiling. Skip with `--no-floor`.
+   Download whole objects using concurrent ranged GETs and reusable buffers
+   without decoding. Memory usage is approximately 2 * GETs * part size.
+   The highest median steady-state throughput defines the ceiling.
+   Skip with `--no-floor`.
 
 2. Harness reader sweep:
-   Measure the actual `ParquetSource` pipeline, including native downloads,
-   decoding, and shared-memory buffering. Sweep prefetch, workers, GET
-   concurrency, part size, and explicit `--point` settings. Each setting
-   receives a warm-up followed by `--passes` timed passes. Failed settings
-   and those exceeding available RAM are recorded as errors.
+   Measure the ParquetSource pipeline, including downloads, decoding, and
+   shared-memory buffering. Sweep prefetch, readers, GET concurrency,
+   part size, and explicit `--point` settings. Each setting receives a
+   warm-up followed by `--passes` timed passes.
 
 3. nova-bf comparison:
-   Measure `nova_bf.compute.read_corpus` in a separate process using its
-   actual reader configuration. Test the recommended setting by default,
-   or every setting with `--novabf-points all`.
-   At each compared setting the harness runs again (warm-up and timed
-   passes), its readers and ring are released, and only then does nova-bf
-   start, warm up on the same files and run its timed passes: the two never
-   hold memory at the same time. Compare nova-bf against these paired harness
-   measurements, not the original sweep measurements.
+   Measure nova-bf's actual corpus reader at the recommended setting,
+   or every setting with `--novabf-points all`. Repeat the harness
+   measurements at each compared setting, releasing its resources before
+   starting nova-bf. Compare against these paired measurements.
 
 4. Recommendation:
    Select the least resource-intensive setting (files in flight, GETs,
    readers, then part size) meeting the throughput target:
 
-   - With a GPU rate: GPU rate * (1 + headroom).
+   - With GPU rate: GPU rate * (1 + headroom).
    - Otherwise: (1 - within) * min(network ceiling, best pipeline median).
 
-   Settings within their measured pass spread of the target are reported
-   as close calls.
+   Report settings within their measured variability of the target as
+   close calls. Single-pass screens use `--close-band` instead.
+   Refine close calls with at least three passes.
+
+Memory containment:
+   Each reader setting runs in a separate, memory-capped cgroup when
+   available. OOM settings are recorded without interrupting the sweep.
+   Without cgroup support, estimated memory usage determines whether
+   a setting can run.
 
 Outputs (`--out`):
-    floor.csv       Network ceiling measurements.
-    sweep.csv       Per-pass measurements (harness, harness_paired, novabf).
-    summary.json    Measurements and recommendation.
-    summary.txt     Human-readable summary.
-    novabf_*.log    nova-bf reader logs.
+    floor.csv         Network ceiling measurements.
+    sweep.csv         Per-pass harness, paired harness, and nova-bf results.
+    *_receipts.jsonl  File receipts, NIC samples, and object timings.
+    summary.json      Measurements and recommendation.
+    summary.txt       Human-readable summary.
+    novabf_*.log      nova-bf reader logs.
 
 Equivalent I/O settings (R readers, W slots per reader, C GETs, M MiB):
 
@@ -77,11 +74,36 @@ Equivalent I/O settings (R readers, W slots per reader, C GETs, M MiB):
         rust_fetch_sparse: true     (sparse)
         rust_fetch_columns: true    (multivector)
 
-Harness prefetch must be divisible by the reader count to represent it
-in an experiment config. nova-bf always uses a window of 2 * io_workers,
-independent of harness prefetch.
+Harness prefetch must be divisible by the reader count. nova-bf uses
+a window of 2 * io_workers regardless of harness prefetch.
 
-The harness uses reader processes while nova-bf uses reader threads.
+Read-ahead and column overlap:
+   Both readers honor NOVA_BF_IO_READ_AHEAD and NOVA_BF_RUST_FETCH_OVERLAP.
+   Read-ahead doubles the reader count without increasing concurrent
+   downloads, expanding the harness window to max(prefetch, 2 * downloads).
+   Equivalent resolved settings are collapsed. Paired comparisons require
+   matching effective reader settings.
+
+Steady-state throughput:
+   Exclude the first and last k file receipts to avoid pipeline fill and
+   drain, where k is the number of files held by the reader pipeline.
+   Measure throughput using the bytes received within this window and
+   the mean receipt times of its first and last k files.
+
+   Require N >= (2 + W) * k files, where W is `--steady-min-waves`
+   (default 3). Settings without a valid steady window are recorded but
+   excluded from rankings and comparisons. Whole-pass measurements are
+   retained separately.
+
+   Check steady-state throughput against NIC receive counters. Flag
+   discrepancies exceeding NIC_TOLERANCE and exclude settings exceeding
+   NIC_MARGIN. Apply the same estimator to all three measurement paths.
+
+Reader equivalence:
+   The harness uses separate reader processes, while nova-bf uses threads
+   sharing one rust_fetch Client. Each harness client receives at least
+   the resources available to an individual nova-bf reader.
+
 Confirm recommended settings with actual search runs. GPU computation,
 host-to-device transfers, and result merging are not measured.
 """
@@ -94,12 +116,16 @@ import glob
 import itertools
 import json
 import os
+import pickle
 import queue
 import random
 import re
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -109,6 +135,7 @@ import numpy as np
 if not __package__:  # run as a plain script: put the repo root on sys.path so `bench` imports
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bench.data import contain
 from bench.data import sources
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
@@ -322,11 +349,17 @@ def floor_buffer_bytes(nf, conc, part_bytes, biggest):
     return max(1, min(biggest, share * part_bytes))
 
 
-def floor_one(files, url, client, nf, conc, part_mib, passes, iface, mem_margin=0.15):
-    """One floor setting: `nf` objects downloaded at once, each read front to back in ranges,
-    two ranges in flight per object (the next one is already streaming while the current one
-    completes, so an object never waits on a gap between ranges), into the thread's own reused
-    buffers; bytes discarded. Returns one row per pass."""
+def floor_one(files, url, client, nf, conc, part_mib, passes, iface, mem_margin=0.15,
+              min_waves=None):
+    """Benchmark the network ceiling with `nf` concurrent object downloads,
+    two ranges in flight per object, and reusable thread-local buffers.
+    Downloaded bytes are discarded.
+
+    Returns one row per pass with NIC-checked steady-state throughput
+    (GBps, k = nf), whole-pass throughput (GBps_pass), per-object timings
+    (file_spans), slowest object duration (max_file_s), pool teardown time
+    (tail_idle_s), and download counters (fetch_*)."""
+
     nf = max(1, min(nf, len(files)))
     buf_len = floor_buffer_bytes(nf, conc, part_mib << 20, max(r.size for r in files))
     nbuf = nf * BUFFERS_PER_THREAD
@@ -337,9 +370,10 @@ def floor_one(files, url, client, nf, conc, part_mib, passes, iface, mem_margin=
     bufs = [np.ones(buf_len, dtype=np.uint8) for _ in range(nbuf)]  # pre-faulted
     free, lock = list(range(nf)), threading.Lock()
 
-    def fetch(ref, ranges):
+    def fetch(ref, ranges, done=None):
         with lock:
             slot = free.pop()
+        began = time.perf_counter()
         try:
             u = url[ref.path]
             # one HEAD per object, and every range pinned to that version, as one whole-object
@@ -359,37 +393,61 @@ def floor_one(files, url, client, nf, conc, part_mib, passes, iface, mem_margin=
                 pending.append(ranges.submit(one, off, min(buf_len, ref.size - off), b))
             for f in pending:
                 f.result()
+            if done is not None:   # the object is in: its completion, as the pipeline's receipt
+                end = time.perf_counter() - done[0]
+                done[1].append((end, ref.path))
+                done[2].append([ref.path, round(began - done[0], 4), round(end, 4)])
         finally:
             with lock:
                 free.append(slot)
 
-    def run(batch):
+    def run(batch, done=None):
         with ThreadPoolExecutor(nbuf) as ranges, ThreadPoolExecutor(nf) as ex:
-            list(ex.map(lambda r: fetch(r, ranges), batch))
+            list(ex.map(lambda r: fetch(r, ranges, done), batch))
 
     rows = []
     try:
         run(files[:nf])  # untimed warm-up: connections, TLS
         total = sum(r.size for r in files)
+        size = {r.path: r.size for r in files}
         for p in range(passes):
-            rx0, t0 = nic_rx(iface), time.perf_counter()
-            run(files)
-            wall = time.perf_counter() - t0
-            rows.append({"files_in_flight": nf, "conc": conc, "part_mib": part_mib, "pass": p,
-                         "wall_s": wall, "bytes": total, "GBps": total / wall / 1e9,
-                         "buffer_MiB": buf_len / 2**20, "buffers": nbuf,
-                         "nic_rx_GBps": (nic_rx(iface) - rx0) / wall / 1e9})
-            print(f"  floor  files {nf:>3}  pass {p}: {rows[-1]['GBps']:6.3f} GB/s "
-                  f"(nic {rows[-1]['nic_rx_GBps']:.3f})", flush=True)
+            got, spans = [], []
+            stats = getattr(client, "fetch_stats", None)
+            fs0 = stats() if stats is not None else None
+            with NicTrace(iface) as nic:
+                rx0, t0, m0 = nic_rx(iface), time.perf_counter(), time.monotonic()
+                run(files, (t0, got, spans))
+                wall = time.perf_counter() - t0
+                rx = nic_rx(iface) - rx0
+            rows.append(with_steady(
+                {"files_in_flight": nf, "conc": conc, "part_mib": part_mib, "pass": p,
+                 "wall_s": wall, "bytes": total, "buffer_MiB": buf_len / 2**20, "buffers": nbuf,
+                 "nic_rx_GBps": rx / wall / 1e9,
+                 "max_file_s": max((e - b for _, b, e in spans), default=None),
+                 "tail_idle_s": wall - max((e for _, _, e in spans), default=wall),
+                 **fetch_deltas(fs0, stats() if stats is not None else None),
+                 "stall_timeout_s": getattr(client, "stall_timeout_s", None),
+                 "slow_factor": getattr(client, "slow_factor", None),
+                 "file_spans": spans},
+                got, nf, size, total, wall, min_waves, nic, m0))
+            r = rows[-1]
+            print(f"  floor  files {nf:>3}  pass {p}: " + _rate(r["GBps"]) + " GB/s steady, "
+                  f"{r['GBps_pass']:6.3f} whole pass (nic {r['nic_rx_GBps']:.3f}); slowest "
+                  f"object {r['max_file_s'] or 0:.1f} s, tail {r['tail_idle_s']:.1f} s, "
+                  f"stalls {r['fetch_stalls']} retries {r['fetch_retries']}"
+                  + nic_note(r),
+                  flush=True)
     finally:
         del bufs
     return rows
 
 
-def floor(files, fs, in_flight, conc, part_mib, passes, iface, region, mem_margin=0.15):
-    """The network ceiling per files in flight, in the order given, through one rust_fetch
-    client. A setting that fails (the client or the URLs included) becomes an error row; the
-    others still run, and io_tune never stops on the floor."""
+def floor(files, fs, in_flight, conc, part_mib, passes, iface, region, mem_margin=0.15,
+          min_waves=None):
+    """Measure the network ceiling at each files-in-flight setting using
+    one rust_fetch client. Record failures as error rows without
+    interrupting the sweep."""
+
     rows, setup = [], None
     for nf in in_flight:
         try:
@@ -399,7 +457,7 @@ def floor(files, fs, in_flight, conc, part_mib, passes, iface, region, mem_margi
                 setup = url, sources.native_client(
                     region or native_url(fs, files[0].path)[1], conc, part_mib << 20)
             rows += floor_one(files, setup[0], setup[1], nf, conc, part_mib, passes, iface,
-                              mem_margin)
+                              mem_margin, min_waves)
         except Exception as e:  # one bad setting (e.g. out of memory) must not end the tune
             print(f"  floor  files {nf}: FAILED {type(e).__name__}: {e}", flush=True)
             rows.append({"files_in_flight": nf, "conc": conc, "part_mib": part_mib,
@@ -408,16 +466,20 @@ def floor(files, fs, in_flight, conc, part_mib, passes, iface, region, mem_margi
 
 
 # ---------------------------------------------------------------- 2. sweep
-def drain(source, files, n_files=None, first=None):
+def drain(source, files, n_files=None, first=None, deliveries=None):
     """One pass through the reader pipeline; the consumer holds nothing. `first` (a list), when
-    given, gets the seconds to the first block appended."""
+    given, gets the seconds to the first block appended; `deliveries` (a list) one
+    (seconds since the pass started, path) per block, as the consumer receives it."""
     rows = 0
     t0 = time.perf_counter()
     it = source.stream(n_files) if n_files else iter(source)
     try:
         for b in it:
+            t = time.perf_counter() - t0
             if first is not None and not first:
-                first.append(time.perf_counter() - t0)
+                first.append(t)
+            if deliveries is not None:
+                deliveries.append((t, b.path))
             rows += source._rows(b.vectors)   # a packed sparse / multivector block counts its rows
             del b  # releases the ring slot
     finally:
@@ -427,6 +489,389 @@ def drain(source, files, n_files=None, first=None):
     return rows
 
 
+# Minimum steady-state waves, excluding pipeline fill and drain:
+# N >= (2 + waves) * k, where k is the files-in-flight count.
+# Override: --steady-min-waves.
+STEADY_MIN_WAVES = 3
+STEADY_MIN_WAVES_SCREEN = 3
+
+# Single-pass screens lack measured variability, so settings within this
+# fraction of the throughput target are flagged for refinement.
+# Override: --close-band.
+SCREEN_CLOSE_BAND = 0.10
+
+# Minimum corpus files selected automatically for each tuning stage.
+# Explicit --max-files values below this minimum trigger a warning.
+# Override: --steady-min-files.
+STEADY_MIN_FILES = 100
+STEADY_MIN_FILES_SCREEN = 0
+
+# Warn when estimated steady throughput exceeds either the NIC's
+# window throughput or peak throughput by NIC_TOLERANCE.
+# Exclude settings exceeding NIC_MARGIN from rankings.
+NIC_TOLERANCE = 0.02
+NIC_MARGIN = 0.15
+
+# Minimum fraction of window bytes carried by the NIC to apply the
+# throughput check, avoiding false positives for local reads.
+NIC_MIN_SHARE = 0.05
+
+# NIC sampling interval and peak throughput measurement window.
+NIC_SAMPLE_S = 0.2
+NIC_PEAK_SPAN_S = 1.0
+
+# Per-pass audit data written to receipts files rather than CSVs.
+AUDIT_KEYS = ("receipts", "nic_samples", "file_spans")
+
+
+def steady_min_waves(passes, given=None):
+    """The waves a tune's steady windows need: `given` (--steady-min-waves) when set, else
+    STEADY_MIN_WAVES_SCREEN for a single-pass screen and STEADY_MIN_WAVES otherwise."""
+    if given is not None:
+        return int(given)
+    return STEADY_MIN_WAVES_SCREEN if passes == 1 else STEADY_MIN_WAVES
+
+
+def close_band(passes, given=None):
+    """The band around the bar that makes a setting a close call (close_calls): `given`
+    (--close-band) when set, else SCREEN_CLOSE_BAND for a single-pass screen and 0 otherwise
+    (the passes' own spread decides)."""
+    if given is not None:
+        return float(given)
+    return SCREEN_CLOSE_BAND if passes == 1 else 0.0
+
+
+def steady_min_files(passes, given=None):
+    """The fewest files a tune picks: `given` (--steady-min-files) when set, else
+    STEADY_MIN_FILES_SCREEN for a single-pass screen and STEADY_MIN_FILES otherwise."""
+    if given is not None:
+        return int(given)
+    return STEADY_MIN_FILES_SCREEN if passes == 1 else STEADY_MIN_FILES
+
+
+def steady_k(downloads, window, read_ahead, readers=None):
+    """The files a pipeline holds in flight, the steady window's k: the files its reader
+    processes hold, one each, at most the window (files beyond the readers wait in the task
+    queue, not started). `readers`: the source's reader processes (with read-ahead two per
+    download; with the filtered reader split the downloads plus the files waiting for or in
+    filter evaluation, read-ahead or not). When not given (nova-bf's reader): two per
+    download with read-ahead, else the downloads."""
+    if readers is None:
+        readers = 2 * downloads if read_ahead else downloads
+    held = max(downloads, readers)
+    return int(min(held, window) if window else held)
+
+
+def setting_k(cfg, split=False, read_ahead=False):
+    """steady_k of a setting before it runs: its layout (effective_layout) with files to
+    spare, read-ahead as resolved for its reads (`read_ahead`)."""
+    d, r, w = effective_layout(cfg, 1 << 30, split, read_ahead)
+    return steady_k(d, w, read_ahead and r > d, r)
+
+
+def setting_min_files(cfg, waves, split=False, read_ahead=False):
+    """The files one pass of a setting must read for a steady window of `waves` waves: the
+    fill, the waves and the drain, (2 + waves) x setting_k."""
+    return (2 + waves) * setting_k(cfg, split, read_ahead)
+
+
+def steady_window(deliveries, k, nbytes, min_waves=None):
+    """Estimate steady-state throughput from file receipts with `k` files
+    in flight, excluding the first and last k receipts (pipeline fill
+    and drain).
+
+    Divide the remaining bytes and file count by the gap between the
+    mean receipt time of the first k receipts and that of the window's
+    last k receipts. Averaging across waves reduces sensitivity to
+    individual file completion times. Also report throughput measured
+    between the window's individual endpoints (steady_GBps_span).
+
+    Return window timings, byte and file counts, and throughput metrics.
+    Return steady=False with steady_why if N < (2 + min_waves) * k.
+    """
+    waves = STEADY_MIN_WAVES if min_waves is None else max(1, int(min_waves))
+    ts = sorted(deliveries)
+    n, k = len(ts), max(1, int(k))
+    inner = n - 2 * k
+    if inner < waves * k:
+        return {"steady": False, "steady_waves": waves,
+                "steady_why": f"{n} files: fewer than {(2 + waves) * k} "
+                              f"({2 + waves} x {k} files in flight), no steady window"}
+    win = ts[k:n - k]                       # receipts k+1 .. N-k
+    cum = sum(nbytes[p] for _, p in win)
+    t_lo = sum(t for t, _ in ts[:k]) / k    # the fill wave's mean receipt
+    t_hi = sum(t for t, _ in win[-k:]) / k  # the window's last wave's mean receipt
+    gap = t_hi - t_lo
+    span = win[-1][0] - ts[k - 1][0]        # the k-th receipt to the (N-k)-th
+    if gap <= 0 or span <= 0:
+        return {"steady": False, "steady_waves": waves,
+                "steady_why": "the window's receipts share one timestamp"}
+    return {"steady": True, "steady_waves": waves, "steady_s": gap, "steady_t_lo": t_lo,
+            "steady_t_hi": t_hi, "steady_files": inner, "steady_bytes": cum,
+            "steady_GBps": cum / gap / 1e9, "steady_files_per_s": inner / gap,
+            "steady_GBps_span": cum / span / 1e9}
+
+
+class NicTrace:
+    """The NIC's receive counter (nic_rx) sampled on the monotonic clock every `dt` seconds
+    while the block runs (and once at each end), so a steady window can be checked against
+    the bytes the NIC took over the same seconds (nic_check). Unusable without an iface."""
+
+    def __init__(self, iface, dt=NIC_SAMPLE_S):
+        self.iface, self.dt = iface, dt
+        self.samples = []   # (time.monotonic(), bytes received)
+        self._stop = threading.Event()
+        self._t = None
+
+    def _sample(self):
+        self.samples.append((time.monotonic(), nic_rx(self.iface)))
+
+    def _run(self):
+        while not self._stop.wait(self.dt):
+            self._sample()
+
+    def __enter__(self):
+        if self.iface:
+            self._sample()
+            self._t = threading.Thread(target=self._run, daemon=True)
+            self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._t is not None:
+            self._stop.set()
+            self._t.join()
+            self._sample()
+
+    def usable(self):
+        return bool(self.iface) and len(self.samples) >= 2
+
+    def at(self, t):
+        """Bytes received by monotonic time `t`, interpolated between samples (clamped to
+        the first / last)."""
+        s = self.samples
+        if t <= s[0][0]:
+            return s[0][1]
+        for (t0, b0), (t1, b1) in zip(s, s[1:]):
+            if t <= t1:
+                return b0 + (b1 - b0) * (t - t0) / (t1 - t0) if t1 > t0 else b1
+        return s[-1][1]
+
+    def rate(self, a, b):
+        """Bytes per second received between monotonic times `a` and `b`, None if b <= a."""
+        return (self.at(b) - self.at(a)) / (b - a) if b > a else None
+
+    def peak(self, a, b, span=NIC_PEAK_SPAN_S):
+        """The busiest `span` seconds between `a` and `b` (bytes per second): over every
+        pair of samples at least `span` apart (the nearest such), inside [a, b]; None when
+        none fits."""
+        s = [x for x in self.samples if a <= x[0] <= b]
+        best, j = None, 0
+        for i in range(len(s)):
+            j = max(j, i + 1)
+            while j < len(s) and s[j][0] - s[i][0] < span:
+                j += 1
+            if j >= len(s):
+                break
+            r = (s[j][1] - s[i][1]) / (s[j][0] - s[i][0])
+            best = r if best is None else max(best, r)
+        return best
+
+    def since(self, t0, t1):
+        """The samples between monotonic `t0` and `t1` as (seconds since t0, bytes since
+        the first of them), for the receipts file."""
+        s = [x for x in self.samples if t0 <= x[0] <= t1]
+        return [[round(t - t0, 4), b - s[0][1]] for t, b in s] if s else []
+
+
+def nic_check(st, nic, t0, wall):
+    """Compare estimated steady-state throughput against the NIC's measured
+    window throughput and busiest second of the pass.
+
+    Flag estimates above the NIC peak or exceeding its window rate by
+    NIC_TOLERANCE. Exclude estimates exceeding either rate by NIC_MARGIN.
+    Skip validation without usable samples or when NIC traffic falls
+    below NIC_MIN_SHARE of the window's bytes (e.g., local reads)."""
+
+    if nic is None or t0 is None or not nic.usable():
+        return {}
+    out = {"nic_peak_1s_GBps": None, "nic_steady_GBps": None, "steady_nic_flag": None,
+           "steady_nic_excluded": False}
+    peak = nic.peak(t0, t0 + wall)
+    out["nic_peak_1s_GBps"] = peak / 1e9 if peak is not None else None
+    if st.get("steady"):
+        r = nic.rate(t0 + st["steady_t_lo"], t0 + st["steady_t_hi"])
+        out["nic_steady_GBps"] = r / 1e9 if r is not None else None
+        g, flags = st["steady_GBps"], []
+        if (out["nic_steady_GBps"] or 0) < NIC_MIN_SHARE * g:
+            return out
+        peak, same = out["nic_peak_1s_GBps"], out["nic_steady_GBps"]
+        if peak is not None and g > peak:
+            flags.append(f"steady {g:.3f} GB/s > the NIC's busiest second {peak:.3f}")
+        if same is not None and g > same * (1 + NIC_TOLERANCE):
+            flags.append(f"steady {g:.3f} GB/s > the NIC's {same:.3f} over "
+                         f"the same window (+{NIC_TOLERANCE:.0%})")
+        out["steady_nic_excluded"] = any(x is not None and g > x * (1 + NIC_MARGIN)
+                                         for x in (peak, same))
+        out["steady_nic_flag"] = "; ".join(flags) or None
+    return out
+
+
+def with_steady(row, deliveries, k, nbytes, whole_bytes, wall, min_waves=None, nic=None,
+                t0=None):
+    """Add whole-pass and steady-state throughput metrics to `row`.
+    GBps and files_per_s report only steady-state rates, remaining None
+    when no valid steady window exists.
+
+    Include NIC validation when available. Store file receipts and NIC
+    samples in AUDIT_KEYS for separate audit files."""
+    st = steady_window(deliveries, k, nbytes, min_waves)
+    row.update(GBps_pass=whole_bytes / wall / 1e9, files_per_s_pass=len(deliveries) / wall,
+               steady_k=int(k), **st)
+    row.update({"nic_peak_1s_GBps": None, "nic_steady_GBps": None, "steady_nic_flag": None,
+                "steady_nic_excluded": False, **nic_check(st, nic, t0, wall)})
+    row["GBps"] = st["steady_GBps"] if st["steady"] else None
+    row["files_per_s"] = st["steady_files_per_s"] if st["steady"] else None
+    row["receipts"] = [[round(t, 4), p, nbytes.get(p)] for t, p in sorted(deliveries)]
+    if nic is not None and t0 is not None and nic.usable():
+        row["nic_samples"] = nic.since(t0, t0 + wall)
+    return row
+
+
+def nic_note(r):
+    """A pass's progress-line note on its NIC check: EXCLUDED beyond NIC_MARGIN, a flag
+    (warning only) within it, empty when the NIC agrees."""
+    if not r.get("steady_nic_flag"):
+        return ""
+    return (f"  NIC {'EXCLUDED' if r.get('steady_nic_excluded') else 'FLAG (kept)'}: "
+            f"{r['steady_nic_flag']}")
+
+
+def nic_warnings(rows, what="pass(es)"):
+    """Warnings naming the passes whose steady rate the NIC contradicts (steady_nic_excluded),
+    whose settings are listed but never ranked, recommended, compared or used as the ceiling
+    (summarise), and, separately, the passes only flagged (steady_nic_flag within NIC_MARGIN:
+    kept and ranked)."""
+    ok = [r for r in rows if "error" not in r and r.get("steady_nic_flag")]
+    out = []
+    for bad, tail in (
+            ([r for r in ok if r.get("steady_nic_excluded")],
+             f" by more than {NIC_MARGIN:.0%}), at {{}}: beyond the steady window's own spread, "
+             "so their window is biased and those settings are not ranked, recommended, "
+             "compared or used as the ceiling; their GBps stays in the CSV (steady_nic_flag) "
+             "and the receipts file"),
+            ([r for r in ok if not r.get("steady_nic_excluded")],
+             f", by at most {NIC_MARGIN:.0%}), at {{}}: within the steady window's own "
+             "pass-to-pass spread, so they still count; see steady_nic_flag and the receipts "
+             "file")):
+        if not bad:
+            continue
+        names = []
+        for r in bad:
+            n = "/".join(str(r[k]) for k in ("prefetch", "workers", "files_in_flight", "conc",
+                                             "part_mib") if r.get(k) is not None)
+            if n not in names:
+                names.append(n)
+        out.append(f"{len(bad)} {what} read a steady rate above the NIC's "
+                   f"({bad[0]['steady_nic_flag']}" + tail.format(", ".join(names)))
+    return out
+
+
+def write_rows(path, rows):
+    """`rows` to the CSV `path` without AUDIT_KEYS, and those (each pass's receipts and NIC
+    samples, with the row's identifying fields) as JSON lines to `<path stem>_receipts.jsonl`
+    beside it (both rewritten)."""
+    fields = sorted({k for r in rows for k in r if k not in AUDIT_KEYS})
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    audit = os.path.splitext(path)[0] + "_receipts.jsonl"
+    with open(audit, "w") as f:
+        for r in rows:
+            if not any(k in r for k in AUDIT_KEYS):
+                continue
+            ident = {k: v for k, v in r.items() if k not in AUDIT_KEYS
+                     and (k in AUDIT_IDENT or k.startswith("steady") or k.startswith("nic"))}
+            f.write(json.dumps({**ident, **{k: r.get(k) for k in AUDIT_KEYS}},
+                               default=json_default) + "\n")
+
+
+# the fields a receipts-file line carries besides the steady and NIC ones: what identifies
+# the pass
+AUDIT_IDENT = ("system", "search", "variant", "filter_search", "prefetch", "workers", "conc",
+               "part_mib", "files_in_flight", "filter_threads", "pass", "started", "wall_s",
+               "downloads", "window", "read_ahead", "rust_fetch_overlap", "GBps",
+               "GBps_pass")
+
+
+# rust_fetch's download counters (Client.fetch_stats) a pass row records, as fetch_<name>:
+# GETs, retried attempts, attempts cut for making no progress (stalls), for running far
+# slower than recent parts (slow_retries) or by the part timeout, other failed attempts,
+# parts and HEADs that failed for good
+FETCH_STATS = ("gets", "retries", "stalls", "slow_retries", "part_timeouts", "errors",
+               "failed_parts", "head_failures")
+FETCH_STAT_KEYS = tuple(f"fetch_{k}" for k in FETCH_STATS)
+
+
+def fetch_deltas(before, after):
+    """`fetch_<name>` for each FETCH_STATS counter: after - before (Client.fetch_stats
+    snapshots; None, every one blank, with a build that has no such counters)."""
+    if before is None or after is None:
+        return {k: None for k in FETCH_STAT_KEYS}
+    return {f"fetch_{k}": after.get(k, 0) - before.get(k, 0) for k in FETCH_STATS}
+
+
+def _rate(gbps, width=6):
+    """A GB/s figure for a printed line, `-` when there is none (no steady window)."""
+    return f"{gbps:{width}.3f}" if gbps is not None else f"{'-':>{width}}"
+
+
+def reader_knobs(src):
+    """The read knobs a source's readers run with (both systems read them from the same
+    environment): read-ahead as resolved (and its setting and reason) and the filter
+    columns' overlap, effective (auto follows read-ahead; off in arrow read mode, and
+    with no filter columns), and its setting; the readers' rust_fetch decode threads in
+    all (nova-bf's Client's count per process) and per process."""
+    total, per = src.decode_threads() if hasattr(src, "decode_threads") else (None, None)
+    return {"read_ahead": bool(src.read_ahead), "read_ahead_setting": src.read_ahead_setting,
+            "read_ahead_why": src.read_ahead_why,
+            "rust_fetch_decode_threads": total,
+            "reader_rust_fetch_decode_threads": sources.pool_split_str(per) if per else None,
+            "rust_fetch_overlap": bool(src.rust_fetch_overlap),
+            "rust_fetch_overlap_setting": sources.native_overlap_setting()}
+
+
+def effective_layout(cfg, n_files, split=False, read_ahead=False):
+    """(downloads, reader processes, window) a setting runs with (sources.reader_layout)."""
+    return sources.reader_layout(cfg["prefetch"], cfg["workers"], n_files, split=split,
+                                 read_ahead=read_ahead)
+
+
+def collapse_settings(settings, n_files, split=False, read_ahead=False, extra_keys=()):
+    """The settings that run differently: one per (downloads, window, GETs, part size, and
+    `extra_keys`). Each group keeps the same representative whatever the settings' order:
+    one an experiment's io can express (experiment_knobs: a whole window_per_reader) when the
+    group has one, so the pick prints as `io:` rather than NOT EXPRESSIBLE; then the smallest
+    nominal prefetch, then the fewest workers (then GETs, part size and `extra_keys`, all
+    equal inside a group). The kept settings stay in the order their groups
+    first appear. Returns (kept, collapsed), collapsed a list of (setting, the kept setting
+    it runs as)."""
+    groups = {}
+    for t in settings:
+        d, _, w = effective_layout(t, n_files, split, read_ahead)
+        groups.setdefault((d, w, t["conc"], t["part_mib"], *(t[k] for k in extra_keys)),
+                          []).append(t)
+    kept, gone = [], []
+    for g in groups.values():
+        rep = min(g, key=lambda t: (experiment_knobs(t)["window_per_reader"] is None,
+                                    t["prefetch"], t["workers"], t["conc"], t["part_mib"],
+                                    *(t[k] for k in extra_keys)))
+        kept.append(rep)
+        gone += [(t, rep) for t in g if t is not rep]
+    return kept, gone
+
+
 def ring_bytes(src, n_files):
     """Bytes of the source's shared-memory ring: one slot per file in flight (at most the file
     count), one for the block the consumer holds, plus the overlap slots."""
@@ -434,24 +879,31 @@ def ring_bytes(src, n_files):
 
 
 def reader_transient_bytes(src, footers):
-    """Estimate reader memory usage outside the shared-memory ring.
+    """Estimate reader memory usage outside the shared-memory ring (advisory under a cgroup
+    cap, a refusal only without one: see sweep_one).
 
     Dense: staging buffers for downloads, pending and active decodes, and
-    decoder scratch space, based on the largest file and per-reader decode limits.
+    decoder scratch space, based on the largest file and per-reader decode limits. A filtered
+    source's readers also fetch and decode the filter columns
+    (``sources.native_columns_read_bytes``): beside each dense read when the overlap is on
+    (``src.rust_fetch_overlap``, held with it), else after it.
 
-    Sparse and multivector: compressed column data plus one decoded block.
+    Sparse and multivector: compressed column data plus one decoded block per reader
+    process (each holds its file's read; with read-ahead there are two per download).
     For native sparse reads, the block allowance covers retained staging buffers.
     """
     if src.codec is None:
         if src.reader == "process":
-            procs, cpu = src.readers, max(src.reader_pa_threads[0])
-            decode = sources.reader_decode_settings(cpu, src.downloads)
+            # each process's decode threads and backlog (as the readers get them)
+            procs, decode = src.readers, src.client_decode()
         else:
             procs, decode = 1, None
-        return procs * max(sources.native_dense_read_transient(f, decode)
+        columns = src.filter_job.fields if getattr(src, "filter_job", None) else ()
+        return procs * max(sources.native_dense_read_transient(f, decode, columns,
+                                                               bool(src.rust_fetch_overlap))
                            for f in footers.values())
     biggest = max(f.column_bytes for f in footers.values())
-    return src.downloads * (biggest + src.max_block_bytes())
+    return src.readers * (biggest + src.max_block_bytes())
 
 
 def release(src):
@@ -466,10 +918,16 @@ def release(src):
     return left
 
 
-def sweep_one(cfg, args, fs, files, footers, iface, system="harness"):
+def sweep_one(cfg, args, fs, files, footers, iface, system="harness", mem_cap_bytes=None):
     """Time one I/O setting: warm up, then `args.passes` passes. A failure becomes an error row.
     The rows are tagged `system`. The source is released on return; a reader or ring segment
-    that outlives it becomes an error row marked `unreleased`."""
+    that outlives it becomes an error row marked `unreleased`.
+
+    `mem_cap_bytes`: the cgroup cap this setting runs under (run_setting), or None when it is
+    uncapped. Capped, the ring + reader estimate is advisory: a setting it says exceeds the cap
+    still runs and its rows carry `mem_estimate_note` (the cgroup enforces memory and records
+    an overrun as an out-of-memory row). Uncapped, the estimate is the only guard against the
+    kernel's out-of-memory killer, so a setting over it is refused (an error row)."""
     # as a GPU leg builds it: the stored dtype (the GPU legs widen on the device), the
     # experiment's GET scope, and the ring slots its overlapped copies hold
     src = ParquetSource(args.corpus, args.column, cfg["prefetch"], cfg["workers"], None,
@@ -480,56 +938,87 @@ def sweep_one(cfg, args, fs, files, footers, iface, system="harness"):
                         reader_pool=args.reader_pool, extra_slots=args.extra_slots,
                         codec=CODECS[args.modality])
     src.footers.update(footers)
-    out = []
+    out, noted = [], {}
     base_gb, _ = mem_used_gb()
     mp = MemPeak().__enter__()
     try:
         ring = ring_bytes(src, len(files))
         ring_gb = ring / 1e9
-        # the ring lives in /dev/shm and is pre-faulted, so it takes RAM, not only tmpfs room:
-        # a setting whose ring (plus what the readers hold while decoding) would not fit is an
-        # error row, never an out-of-memory kill. Only the harness is counted: a paired nova-bf
-        # pass (compare_one) starts after this source's memory is released
+        # the ring lives in /dev/shm and is pre-faulted, so it takes RAM, not only tmpfs room
+        # (the tmpfs room itself is checked when the source makes the ring). Only the harness is
+        # counted: a paired nova-bf pass (compare_one) starts after this source's memory is
+        # released
         need = ring + reader_transient_bytes(src, footers)
-        avail = mem_available_bytes()
-        if avail is not None and need > (1 - args.mem_margin) * avail:
-            raise MemoryError(f"ring {ring / 2**30:.1f} GiB + readers "
-                              f"{(need - ring) / 2**30:.1f} GiB > {1 - args.mem_margin:.0%} of "
-                              f"MemAvailable ({avail / 2**30:.1f} GiB)")
+        est = (f"ring {ring / 2**30:.1f} GiB + readers {(need - ring) / 2**30:.1f} GiB")
+        if mem_cap_bytes is not None:
+            if need > mem_cap_bytes:
+                noted = {"mem_estimate_note": f"estimate {est} is over the setting's memory cap "
+                                              f"({mem_cap_bytes / 2**30:.1f} GiB); advisory, "
+                                              "the cap enforces"}
+                print(f"  NOTE: memory {noted['mem_estimate_note']}", flush=True)
+        else:
+            avail = mem_available_bytes()
+            if avail is not None and need > (1 - args.mem_margin) * avail:
+                raise MemoryError(f"{est} > {1 - args.mem_margin:.0%} of MemAvailable "
+                                  f"({avail / 2**30:.1f} GiB)")
         t0 = time.perf_counter()
         src.start()  # spawn readers, ring (untimed)
         start_s = time.perf_counter() - t0
         if args.warmup_files:
             drain(src, files, min(args.warmup_files, len(files)))  # untimed
+        knobs = reader_knobs(src)
+        waves = getattr(args, "steady_min_waves", None)
+        # what these readers fetch per file: the vector column only (no filter here)
+        nbytes = {r.path: footers[r.path].column_bytes for r in files}
+        # the files the pipeline holds in flight: the steady window's k
+        k = steady_k(src.downloads, src.window, src.read_ahead, src.readers)
         for p in range(args.passes):
             started = time.time()
-            rx0, c0, t0 = nic_rx(iface), os.times(), time.perf_counter()
-            first = []
-            rows = drain(src, files, None, first)
-            wall = time.perf_counter() - t0
-            c1, rx = os.times(), nic_rx(iface) - rx0
+            with NicTrace(iface) as nic:
+                rx0, c0, t0, m0 = nic_rx(iface), os.times(), time.perf_counter(), time.monotonic()
+                first, got = [], []
+                rows = drain(src, files, None, first, got)
+                wall = time.perf_counter() - t0
+                c1, rx = os.times(), nic_rx(iface) - rx0
             st = src.stats
             col_bytes = st.get("bytes") or sum(footers[r.path].column_bytes for r in files)
             wcpu = st.get("worker_cpu_user") + st.get("worker_cpu_sys")
-            out.append({**cfg, "system": system, "started": started, "readers": src.readers, "per_reader_conc": src.range_concurrency,
-                        "pass": p, "wall_s": wall, "rows": rows, "column_bytes": col_bytes,
-                        "GBps": col_bytes / wall / 1e9, "nic_rx_GBps": rx / wall / 1e9,
-                        "files_per_s": len(files) / wall,
-                        "reader_cores": wcpu / wall if wcpu else None,
-                        "parent_cores": ((c1.user - c0.user) + (c1.system - c0.system)) / wall,
-                        "fallbacks": int(st.get("native_fallbacks")),
-                        "ring_GB": ring_gb, "start_s": start_s,
-                        "first_block_s": first[0] if first else None,
-                        "mem_base_GB": base_gb, "mem_peak_GB": mp.peak})
-            print(f"  prefetch {cfg['prefetch']:>3} workers {src.readers:>3} conc {cfg['conc']:>5} "
-                  f"part {cfg['part_mib']:>3} MiB  pass {p}: {out[-1]['GBps']:6.3f} GB/s  "
-                  f"{out[-1]['files_per_s']:6.1f} files/s  reader cores "
-                  f"{out[-1]['reader_cores'] or 0:4.1f}  mem peak {mp.peak or 0:5.1f} GB",
+            # `readers` = concurrent downloads (nova-bf's io_workers); the processes that take
+            # turns at them are `reader_procs`, the ring's slots `window`
+            out.append(with_steady(
+                {**cfg, "system": system, "started": started, "readers": src.downloads,
+                 "downloads": src.downloads, "reader_procs": src.readers, "window": src.window,
+                 **knobs, "per_reader_conc": src.range_concurrency,
+                 "pass": p, "wall_s": wall, "rows": rows, "column_bytes": col_bytes,
+                 "GBps": col_bytes / wall / 1e9, "nic_rx_GBps": rx / wall / 1e9,
+                 "files_per_s": len(files) / wall,
+                 "reader_cores": wcpu / wall if wcpu else None,
+                 "parent_cores": ((c1.user - c0.user) + (c1.system - c0.system)) / wall,
+                 "fallbacks": int(st.get("native_fallbacks")),
+                 "ring_GB": ring_gb, "start_s": start_s,
+                 "first_block_s": first[0] if first else None,
+                 "mem_base_GB": base_gb, "mem_peak_GB": mp.peak, **noted,
+                 # the readers' rust_fetch download counters over the pass
+                 # (blank with a rust_fetch build that has no such counters)
+                 **{k_: (int(v) if (v := st.as_dict().get(k_)) is not None else None)
+                    for k_ in FETCH_STAT_KEYS}},
+                got, k, nbytes, col_bytes, wall, waves, nic, m0))
+            r = out[-1]
+            r["vector_GBps"] = r["GBps"]   # the vectors are all these readers fetch
+            print(f"  prefetch {cfg['prefetch']:>3} downloads {src.downloads:>3} procs "
+                  f"{src.readers:>3} window {src.window:>3} conc {cfg['conc']:>5} "
+                  f"part {cfg['part_mib']:>3} MiB  pass {p}: {_rate(r['GBps'])} GB/s"
+                  + ("" if r["steady"] else
+                     f" (NO STEADY WINDOW; whole pass {r['GBps_pass']:.3f})")
+                  + f"  {_rate(r['files_per_s'], 6)} files/s  reader cores "
+                  f"{r['reader_cores'] or 0:4.1f}  mem peak {mp.peak or 0:5.1f} GB"
+                  + nic_note(r)
+                  + (f"  STALLS {r['fetch_stalls']}" if r.get("fetch_stalls") else ""),
                   flush=True)
     except Exception as e:  # one bad setting (e.g. out of memory) must not end the sweep
         print(f"  prefetch {cfg['prefetch']} workers {cfg['workers']} conc {cfg['conc']} "
               f"part {cfg['part_mib']}: FAILED {type(e).__name__}: {e}", flush=True)
-        out.append({**cfg, "system": system, "error": f"{type(e).__name__}: {e}"})
+        out.append({**cfg, "system": system, "error": f"{type(e).__name__}: {e}", **noted})
     finally:
         mp.__exit__(None, None, None)
         left = release(src)
@@ -586,12 +1075,20 @@ class NovabfChild:
     the setting's, or missing a deadline, which kills it) becomes an error row from `close`; the
     harness passes it is paired with go on."""
 
-    def __init__(self, cfg, a, files, footers, iface, popen=None):
+    def __init__(self, cfg, a, files, footers, iface, popen=None, expect=None):
         self.pt = novabf_point(cfg)
         self.base = {**cfg, "system": "novabf", "io_workers": self.pt["readers"],
                      "novabf_window": 2 * self.pt["readers"]}
         self.iface, self.n_files = iface, len(files)
-        self.col_bytes = sum(footers[r.path].column_bytes for r in files)
+        self.footers, self.files = footers, files
+        self.expect, self.min_waves = expect, getattr(a, "steady_min_waves", None)
+        self.cfg_path = a.novabf_config
+        # per file: the vector column; what nova-bf's readers fetch besides it (its id
+        # column and filter fields, as it reports them) is added once it has started
+        self.vec_bytes = {r.path: footers[r.path].column_bytes for r in files}
+        self.nbytes, self.side_cols = dict(self.vec_bytes), []
+        self.col_bytes = self.vector_bytes = sum(self.vec_bytes.values())
+        self.knobs = {}
         self.rows, self.error, self.end, self.proc = [], None, {}, None
         self.tag = (f"nova-bf io_workers {self.pt['readers']:>3} conc {self.pt['conc']:>5} "
                     f"part {self.pt['part_mib']:>3} MiB")
@@ -631,8 +1128,49 @@ class NovabfChild:
                     f"({a.novabf_config}) does not take "
                     + "/".join("${%s}" % v for v in NOVABF_IO_VARS)
                     + ", or a NOVA_BF_RUST_FETCH_* variable overrides it")
+            # the bytes nova-bf's readers fetch per file: the vectors, its id column and
+            # its filter fields (compressed, from the footers), for its steady window
+            side = set(self.got.get("filter_fields") or [])
+            if self.got.get("id_column"):
+                side.add(self.got["id_column"])
+            side.discard(a.column)
+            self.side_cols = sorted(side)
+            self.nbytes = {r.path: footers[r.path].column_bytes
+                           + sum((footers[r.path].other_columns or {}).get(c, (0, 0))[0]
+                                 for c in self.side_cols) for r in files}
+            self.col_bytes = sum(self.nbytes.values())
+            self.base.update(side_columns=",".join(self.side_cols) or None)
+            # the read knobs as nova-bf resolved them (environment over its config, auto
+            # from its first file): a comparison at other knobs than the harness's is no
+            # comparison. Read-ahead, and the columns' overlap that follows it under auto,
+            # are resolved by a scan, so they are known here only after a warm-up; each
+            # pass record carries its own (one_pass checks them there). Both are compared
+            # as effective values; the overlap's setting is recorded beside
+            self.knobs = {"read_ahead": self.got.get("io_read_ahead"),
+                          "read_ahead_setting": self.got.get("io_read_ahead_setting"),
+                          "read_ahead_why": self.got.get("io_read_ahead_why"),
+                          "rust_fetch_overlap": self.got.get("rust_fetch_overlap"),
+                          "rust_fetch_overlap_setting": rf.get("overlap")}
+            self.base.update(self.knobs)
+            self._check_knobs(self.knobs, skip=tuple(k for k in KNOB_KEYS
+                                                     if self.knobs.get(k) is None))
         except Exception as e:
             self._fail(e)
+
+    def _check_knobs(self, knobs, skip=()):
+        """Raise when nova-bf resolved any KNOB_KEYS knob (but `skip`, and those the harness
+        expects None: nothing to compare) other than the harness's (`expect`)."""
+        if self.expect is None:
+            return
+        diff = {k: (self.expect.get(k), knobs.get(k)) for k in KNOB_KEYS
+                if k not in skip and self.expect.get(k) is not None
+                and self.expect.get(k) != knobs.get(k)}
+        if diff:
+            raise ValueError(
+                "nova-bf resolved other read knobs than the harness ("
+                + "; ".join(f"{k}: harness {h}, nova-bf {n}" for k, (h, n) in diff.items())
+                + "): set NOVA_BF_IO_READ_AHEAD / NOVA_BF_RUST_FETCH_OVERLAP for both, "
+                f"or align params.io_read_ahead / rust_fetch_overlap in {self.cfg_path}")
 
     def _pump(self):
         """The child's output: records to the queue, the rest to the log; None at its end."""
@@ -671,17 +1209,37 @@ class NovabfChild:
                       NB_PASS_TIMEOUT_X * ((harness_row or {}).get("wall_s") or 0))
         try:
             base_gb, _ = mem_used_gb()
-            with MemPeak() as mp:
+            with MemPeak() as mp, NicTrace(self.iface) as nic:
                 started, rx0 = time.time(), nic_rx(self.iface)
                 self.proc.stdin.write("pass\n")
                 self.proc.stdin.flush()
                 rec = self._read("pass", timeout)
                 rx = nic_rx(self.iface)
             wall, rf = rec["wall_s"], self.got.get("rust_fetch") or {}
-            self.rows.append({
-                **self.base, "pass": p, "started": started, "wall_s": wall, "rows": rec["rows"],
-                "column_bytes": self.col_bytes, "GBps": self.col_bytes / wall / 1e9,
-                "nic_rx_GBps": (rx - rx0) / wall / 1e9, "files_per_s": rec["files"] / wall,
+            got = [tuple(x) for x in rec.get("deliveries") or []]
+            if len(got) != rec["files"]:
+                raise RuntimeError(f"nova-bf recorded {len(got)} receipts for {rec['files']} "
+                                   "files (an older novabf_read.py?)")
+            # the knobs as THIS pass resolved them (read-ahead is resolved per scan)
+            names = {"read_ahead": "io_read_ahead", "read_ahead_setting": "io_read_ahead_setting",
+                     "read_ahead_why": "io_read_ahead_why",
+                     "rust_fetch_overlap": "rust_fetch_overlap"}
+            knobs = {**self.knobs, **{k: rec[v] for k, v in names.items() if v in rec}}
+            self._check_knobs(knobs)
+            # the files nova-bf holds in flight: two per io_worker with read-ahead (its
+            # window), else its io_workers downloads
+            k = steady_k(self.pt["readers"], self.got.get("window") or 2 * self.pt["readers"],
+                         knobs.get("read_ahead"))
+            vec = steady_window(got, k, self.vec_bytes, self.min_waves)
+            fstats = rec.get("fetch_stats")
+            self.rows.append(with_steady({
+                **self.base, **knobs, "pass": p, "started": started, "wall_s": wall,
+                "rows": rec["rows"],
+                # bytes: what nova-bf's readers fetch (vectors + side columns); vector_*: the
+                # vectors alone, the like-for-like basis against the harness
+                "column_bytes": self.col_bytes, "vector_bytes": self.vector_bytes,
+                "vector_GBps": vec["steady_GBps"] if vec["steady"] else None,
+                "nic_rx_GBps": (rx - rx0) / wall / 1e9,
                 "process_cores": rec["cpu_s"] / wall, "first_block_s": rec["first_block_s"],
                 "fallbacks": rec["fallbacks"], "mem_base_GB": base_gb, "mem_peak_GB": mp.peak,
                 "rust_fetch_dense": rf.get("dense"), "rust_fetch_sparse": rf.get("sparse"),
@@ -691,13 +1249,26 @@ class NovabfChild:
                 "rust_fetch_decode_threads": rf.get("decode_threads"),
                 "rust_fetch_backlog_mib": rf.get("backlog_mib"),
                 # rust_fetch's decode counters over the pass (peaks: since its client was made)
-                **{f"rust_fetch_{k}": v for k, v in (rec.get("decode_stats") or {}).items()},
+                **{f"rust_fetch_{k_}": v for k_, v in (rec.get("decode_stats") or {}).items()},
+                # its download counters over the pass (blank with a build without them)
+                **fetch_deltas({} if fstats is not None else None, fstats),
+                "rust_fetch_stall_timeout_s": rf.get("stall_timeout_s"),
+                "rust_fetch_slow_factor": rf.get("slow_factor"),
                 "pa_io_threads": self.got.get("io_thread_count"),
-                "pa_cpu_threads": self.got.get("cpu_thread_count")})
+                "pa_cpu_threads": self.got.get("cpu_thread_count")},
+                got, k, self.nbytes, self.col_bytes, wall, self.min_waves, nic,
+                rec.get("t0_mono")))
             r = self.rows[-1]
-            print(f"  {self.tag}  pass {p}: {r['GBps']:6.3f} GB/s  {r['files_per_s']:6.1f} "
+            print(f"  {self.tag}  pass {p}: {_rate(r['GBps'])} GB/s (vectors "
+                  f"{_rate(r['vector_GBps'], 0)})"
+                  + ("" if r["steady"] else f" (NO STEADY WINDOW; whole pass "
+                                            f"{r['GBps_pass']:.3f})")
+                  + f"  {_rate(r['files_per_s'])} "
                   f"files/s  process cores {r['process_cores']:4.1f}  mem peak "
-                  f"{mp.peak or 0:5.1f} GB", flush=True)
+                  f"{mp.peak or 0:5.1f} GB"
+                  + nic_note(r)
+                  + (f"  STALLS {r['fetch_stalls']}" if r.get("fetch_stalls") else ""),
+                  flush=True)
         except Exception as e:
             self._fail(e)
 
@@ -731,31 +1302,227 @@ class NovabfChild:
         return self.rows
 
 
-def compare_one(cfg, a, fs, files, footers, iface):
+def compare_one(cfg, a, fs, files, footers, iface, cont=None):
     """Measure the harness and nova-bf sequentially at the same setting.
 
         Each runs its own warm-up and timed passes without sharing memory
-        or I/O resources. If the harness fails to release its memory,
+        or I/O resources, each in its own process (memory-capped when
+        `cont` is given). If the harness fails to release its memory,
         record an error instead of running nova-bf.
 
         Returns (harness rows, nova-bf rows), tagging harness rows as
         `harness_paired`.
     """
-    h = sweep_one(cfg, a, fs, files, footers, iface, system="harness_paired")
+    h = run_setting(cfg, a, fs, files, footers, iface, cont, system="harness_paired")
     if any(r.get("unreleased") for r in h):
         return h, [{**cfg, "system": "novabf",
                     "error": "RuntimeError: not started: the harness's memory was not released"}]
     by_pass = {r["pass"]: r for r in h if "error" not in r}
-    nb = NovabfChild(cfg, a, files, footers, iface)
+    # the harness's read knobs (every pass of a setting has the same): nova-bf must match them
+    # The columns' overlap is not compared: the harness here reads no filter columns, so it
+    # has nothing to overlap and records it off, while nova-bf truthfully records its own
+    # (its id column can be fetched beside the vectors)
+    expect = next(({k: r.get(k) for k in KNOB_KEYS} for r in h if "error" not in r), None)
+    if expect is not None:
+        expect["rust_fetch_overlap"] = None
+    cap = setting_cap(a) if cont is not None else None
+    cg = (cont.cgroup(f"novabf-{cfg['prefetch']}-{cfg['conc']}-{cfg['part_mib']}", cap)
+          if cont is not None else None)
+    nb = NovabfChild(cfg, a, files, footers, iface, popen=cg.popen if cg is not None else None,
+                     expect=expect)
+    res = None
     try:
         for p in range(a.passes):
             nb.one_pass(p, by_pass.get(p))
     finally:
         n = nb.close(a.passes)
+        if cg is not None and cg.proc is not None:
+            res = cg.close()
+    if res and res.get("remove_error"):
+        print(f"  WARNING: {res['remove_error']}", flush=True)
+    if res and res["oom_killed"]:
+        msg = oom_error(res)
+        print(f"  {nb.tag}: {msg}", flush=True)
+        n = [{**nb.base, **contained_extra(cont, res, cap), "oom": True, "error": msg}]
     return h, n
 
 
+# ---------------------------------------------------------------- 2c. one setting, one process
+# A setting runs in its own process (`python -m <tune module> CHILD_FLAG spec rows`), inside a
+# memory-capped cgroup (bench/data/contain.py) when one is available: a setting that runs out
+# of memory is killed alone and recorded, and the tune goes on. The process start, imports and
+# the ring are set up in the child before its warm-up, outside the timed passes.
+# io_tune_filtered runs its settings the same way, through these helpers.
+CHILD_FLAG = "--setting-child"
+# where the ring-segment cleanup looks (a killed setting's, dead processes'): the readers'
+# shared-memory directory; tests point it at a temporary directory (the variable, or
+# $BENCH_TUNE_SHM_DIR for a tune started as a separate process)
+SHM_DIR = os.environ.get("BENCH_TUNE_SHM_DIR") or sources.SHM_DIR
+
+
+def _gb(b):
+    return b / 2**30 if b is not None else None
+
+
+def json_default(o):
+    return o.item() if hasattr(o, "item") else str(o)
+
+
+def contained_extra(cont, res, cap=None) -> dict:
+    """The containment fields of a setting's rows: its own cap (set from MemAvailable just
+    before it started) and its cgroup's peak."""
+    if cont is None:
+        return {"contained": False}
+    cap = (res or {}).get("cap_bytes") or cap
+    return {"contained": True, "mem_cap_GiB": _gb(cap),
+            "cg_peak_GiB": _gb((res or {}).get("peak_bytes")),
+            **({"cg_remove_error": res["remove_error"]} if (res or {}).get("remove_error")
+               else {})}
+
+
+def setting_cap(a) -> int | None:
+    """The memory cap for the next setting: MemAvailable now less the margin (the same formula
+    as at detection), so what earlier settings or other work hold is not counted twice."""
+    return contain.default_cap(a.mem_margin)
+
+
+def oom_error(res) -> str:
+    peak = _gb(res.get("peak_bytes"))
+    return (f"OutOfMemory: killed at the memory cap ({_gb(res['cap_bytes']):.1f} GiB"
+            + (f"; peak {peak:.1f} GiB" if peak is not None else "") + ")")
+
+
+def sweep_dead_rings(shm_dir=None) -> tuple[list[str], list[str]]:
+    """Remove the ring segments (`shm_dir`, default SHM_DIR; SHM_PREFIX<pid>-...) whose
+    creating process is gone, e.g. a setting killed with its driver: (removed, could not
+    remove). Segments of live processes are left alone."""
+    removed, left = [], []
+    pat = re.compile(rf"{re.escape(sources.SHM_PREFIX)}(\d+)-")
+    for p in glob.glob(os.path.join(shm_dir or SHM_DIR, glob.escape(sources.SHM_PREFIX) + "*")):
+        m = pat.match(os.path.basename(p))
+        if not m or contain.pid_alive(int(m.group(1))):
+            continue
+        try:
+            os.unlink(p)
+            removed.append(p)
+        except OSError:
+            left.append(p)
+    return removed, left
+
+
+def sweep_leftover_shm(pid, shm_dir=None) -> list[str]:
+    """Remove the ring segments a killed setting process (pid) left in `shm_dir` (default
+    SHM_DIR); returns those that could not be removed."""
+    left = []
+    pre = glob.escape(f"{sources.SHM_PREFIX}{pid}-")
+    for p in glob.glob(os.path.join(shm_dir or SHM_DIR, pre + "*")):
+        try:
+            os.unlink(p)
+        except OSError:
+            left.append(p)
+    return left
+
+
+def exit_on_sigterm(signum, frame):
+    """SIGTERM as an exit, so the driver's cleanup (finally blocks) runs."""
+    raise SystemExit(128 + signum)
+
+
+def child_main(spec_path, rows_path, fn) -> int:
+    """A setting's own process: `fn` over the pickled setting, its rows to `rows_path`
+    (written whole, then renamed into place)."""
+    with open(spec_path, "rb") as f:
+        d = pickle.load(f)
+    native_import()
+    rows = fn(**d)
+    tmp = rows_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rows, f, default=json_default)
+    os.replace(tmp, rows_path)
+    return 0
+
+
+def run_child(module, spec, base, cg_label, label, out_dir, cont, cap, shm_dir=None,
+              tag_rows=True):
+    """One setting in its own process (`python -m module CHILD_FLAG ...`, which must call
+    child_main), inside a cgroup capped at `cap` when `cont` is given. Returns its rows (each
+    with contained_extra when `tag_rows`); a setting killed at the cap is one out-of-memory row
+    (`oom`) with its measured peak, a process that died otherwise one error row. A dead
+    setting's ring segments are removed (an `unreleased` error row for any that could not be).
+    `base` is the start of those rows, `label` names the setting in the printed line."""
+    d = tempfile.mkdtemp(prefix=".setting.", dir=out_dir)
+    spec_path, rows_path = os.path.join(d, "spec.pkl"), os.path.join(d, "rows.json")
+    with os.fdopen(os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        pickle.dump(spec, f)
+    argv = [sys.executable, "-m", module, CHILD_FLAG, spec_path, rows_path]
+    cg, res, proc = None, None, None
+    try:
+        if cont is not None:
+            cg = cont.cgroup(cg_label, cap)
+            proc = cg.popen(argv, cwd=BENCH_ROOT)
+        else:
+            proc = subprocess.Popen(argv, cwd=BENCH_ROOT)
+        rc = proc.wait()
+    except Exception as e:  # noqa: BLE001  the setting could not start: its row says why
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(d, ignore_errors=True)
+        return [{**base, **contained_extra(cont, None, cap),
+                 "error": f"{type(e).__name__}: {e} (the setting's process did not start)"}]
+    finally:
+        # also on an interrupt while waiting: close kills a contained setting still running
+        if cg is not None and cg.proc is not None:
+            res = cg.close()
+        elif proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    rows = None
+    if os.path.exists(rows_path):
+        with open(rows_path) as f:
+            rows = json.load(f)
+    shutil.rmtree(d, ignore_errors=True)
+    extra = contained_extra(cont, res, cap)
+    if res and res.get("remove_error"):
+        print(f"  WARNING: {res['remove_error']}", flush=True)
+    if rows is not None and not (res and res["oom_killed"]):
+        return [{**r, **extra} for r in rows] if tag_rows else rows
+    # the process died: its readers are gone with it (the cgroup's group kill, or their own
+    # parent check), but its ring segments stay in the shared-memory directory until removed
+    left = sweep_leftover_shm(proc.pid, shm_dir)
+    if res and res["oom_killed"]:
+        msg = oom_error(res)
+        print(f"  {label}: {msg}", flush=True)
+        out = [{**base, **extra, "oom": True, "error": msg}]
+    else:
+        why = (" (SIGKILL with no memory cap: possibly the kernel's out-of-memory killer)"
+               if rc == -9 and cont is None else "")
+        out = [{**base, **extra, "error": f"ChildExit: the setting's process exited {rc} "
+                                          f"without results{why}"}]
+    if left:
+        out.append({**base, **extra, "unreleased": True,
+                    "error": f"RuntimeError: still held after the kill: {', '.join(left)}"})
+    return out
+
+
+def run_setting(cfg, a, fs, files, footers, iface, cont, system="harness"):
+    """sweep_one at `cfg` in its own process (run_child), capped when `cont` is given. A normal
+    run's rows are exactly sweep_one's; only a setting that did not finish (killed at its cap,
+    or its process dead) gets the containment fields."""
+    cap = setting_cap(a) if cont is not None else None
+    return run_child(
+        "bench.data.io_tune",
+        {"cfg": cfg, "args": a, "fs": fs, "files": files, "footers": footers, "iface": iface,
+         "system": system, "mem_cap_bytes": cap},
+        {**cfg, "system": system}, f"{system}-{cfg['prefetch']}-{cfg['conc']}-{cfg['part_mib']}",
+        f"{system} prefetch {cfg['prefetch']} workers {cfg['workers']} conc {cfg['conc']} "
+        f"part {cfg['part_mib']}", a.out, cont, cap, tag_rows=False)
+
+
 SETTING_KEYS = ["prefetch", "workers", "conc", "part_mib"]
+# the read knobs both systems must share for a comparison (recorded on every row), as
+# effective values: read-ahead as resolved, the columns' overlap as it follows it (or is set)
+KNOB_KEYS = ["read_ahead", "rust_fetch_overlap"]
 
 
 def novabf_settings(mode, settings, rec):
@@ -768,25 +1535,32 @@ def novabf_settings(mode, settings, rec):
 
 def novabf_table(nb_rows, paired_rows, ceiling, within):
     """One row per compared setting (failed ones left out): nova-bf's median beside the median
-    of the harness passes run just before it, at exactly that setting. `below`: nova-bf is
-    more than `within` under that harness median."""
+    of the harness passes run just before it, at exactly that setting. The two are compared
+    on their vectors' steady rate (`vector_GBps`, the harness's GBps when its rows have none):
+    nova-bf may also fetch an id column the harness does not, so its GBps counts more bytes.
+    `below`: nova-bf is more than `within` under that harness median. A setting without a
+    steady window on either side is listed but not compared (pct_of_harness None)."""
     harness = {tuple(t[k] for k in SETTING_KEYS): t for t in summarise(paired_rows, SETTING_KEYS)}
     out = []
     for t in summarise(nb_rows, SETTING_KEYS):
         key = tuple(t[k] for k in SETTING_KEYS)
         rs = [r for r in nb_rows if "error" not in r and tuple(r[k] for k in SETTING_KEYS) == key]
         h = harness.get(key)
+        mine = t.get("vector_GBps", t["GBps"]) if t.get("steady", True) else None
+        theirs = (h.get("vector_GBps", h["GBps"]) if h and h.get("steady", True) else None)
+        pct = mine / theirs if mine is not None and theirs else None
         out.append({**t, "io_workers": rs[0]["io_workers"], "novabf_window": rs[0]["novabf_window"],
-                    "files_per_s": statistics.median(r["files_per_s"] for r in rs),
+                    "files_per_s": _median_all(r.get("files_per_s") for r in rs),
                     "process_cores": statistics.median(r["process_cores"] for r in rs),
                     "first_block_s": _median_or_none(r.get("first_block_s") for r in rs),
                     "mem_peak_GB": max((r.get("mem_peak_GB") or 0) for r in rs),
                     "maxrss_GB": max((r.get("maxrss_GB") or 0) for r in rs),
                     "fallbacks": sum(r.get("fallbacks") or 0 for r in rs),
                     "torch_imported": any(r.get("torch_imported") for r in rs),
-                    "harness": h, "pct_of_harness": t["GBps"] / h["GBps"] if h else None,
-                    "pct_of_ceiling": t["GBps"] / ceiling if ceiling else None,
-                    "below": bool(h) and t["GBps"] < (1 - within) * h["GBps"]})
+                    "harness": h, "pct_of_harness": pct,
+                    "pct_of_ceiling": (t["GBps"] / ceiling
+                                       if ceiling and t["GBps"] is not None else None),
+                    "below": pct is not None and pct < 1 - within})
     return out
 
 
@@ -795,17 +1569,21 @@ def novabf_lines(nbt, within):
     out = []
     for t in nbt:
         h = t["harness"]
-        hs = (f"{1000 * h['GBps']:.0f} MB/s [{1000 * h['GBps_min']:.0f}, "
-              f"{1000 * h['GBps_max']:.0f}], {h['reader_cores']:.1f} reader cores, first file "
-              f"{h['first_block_s'] or 0:.3f} s" if h else "no harness passes")
+        hs = ((f"{_mbs(h)}, {h['reader_cores']:.1f} reader cores, first file "
+               f"{h['first_block_s'] or 0:.3f} s") if h else "no harness passes")
         out.append(f"  {t['prefetch']} ring slots / {t['workers']} readers, {t['conc']} GETs, "
                    f"{t['part_mib']} MiB: harness {hs}")
+        vec = t.get("vector_GBps")
         out.append(f"    nova-bf io_workers {t['io_workers']} (window {t['novabf_window']} files): "
-                   f"{1000 * t['GBps']:.0f} MB/s [{1000 * t['GBps_min']:.0f}, "
-                   f"{1000 * t['GBps_max']:.0f}]"
-                   + (f" = {t['pct_of_harness']:.0%} of the harness" if h else "")
+                   + _mbs(t)
+                   + (f" (vectors {1000 * vec:.0f} MB/s)" if vec is not None else "")
+                   + (f" = {t['pct_of_harness']:.0%} of the harness (vectors)"
+                      if t["pct_of_harness"] is not None else
+                      (" (not compared: NIC flag)" if t.get("nic_flag") or h.get("nic_flag")
+                       else " (not compared: no steady window)") if h else "")
                    + (f", {t['pct_of_ceiling']:.0%} of the ceiling" if t["pct_of_ceiling"] else "")
-                   + f"; {t['files_per_s']:.1f} files/s; {t['process_cores']:.1f} cores"
+                   + (f"; {t['files_per_s']:.1f} files/s" if t["files_per_s"] is not None else "")
+                   + f"; {t['process_cores']:.1f} cores"
                    + (f"; first file {t['first_block_s']:.3f} s" if t["first_block_s"] is not None
                       else "")
                    + f"; max RSS {t['maxrss_GB']:.1f} GB; fallbacks {t['fallbacks']}"
@@ -813,10 +1591,39 @@ def novabf_lines(nbt, within):
     return out
 
 
+def _mbs(t):
+    """A summarised setting's `median [min, max]` MB/s, or its whole-pass median marked as
+    such when it has no steady window (or a NIC-flagged one)."""
+    if t.get("nic_flag"):
+        g = t.get("GBps_nic_flagged")
+        return ("NIC FLAG" + (f" ({1000 * g:.0f} MB/s, not ranked)" if g is not None
+                              else " (not ranked)"))
+    if t.get("GBps") is None:
+        wp = t.get("GBps_pass")
+        return ("no steady window" + (f" (whole pass {1000 * wp:.0f} MB/s, not ranked)"
+                                      if wp is not None else ""))
+    return (f"{1000 * t['GBps']:.0f} MB/s [{1000 * t['GBps_min']:.0f}, "
+            f"{1000 * t['GBps_max']:.0f}]")
+
+
+def steady_warnings(rows, what="pass(es)"):
+    """One warning naming the passes that had no steady window (GBps blank; their settings
+    are listed but never ranked, recommended or compared)."""
+    bad = [r for r in rows if "error" not in r and r.get("steady") is False]
+    if not bad:
+        return []
+    return [f"{len(bad)} {what} had no steady window ({bad[0].get('steady_why')}): their "
+            "GBps is left blank and their settings are not ranked, recommended or compared "
+            "(the whole pass is in GBps_pass); use more files (--max-files / --min-pass-s) "
+            "or fewer --steady-min-waves"]
+
+
 def novabf_warnings(nbt, within):
     return [f"nova-bf's reader is {1 - t['pct_of_harness']:.0%} below the harness at "
             f"{t['prefetch']} ring slots / {t['workers']} readers / {t['conc']} GETs / "
-            f"{t['part_mib']} MiB ({1000 * t['GBps']:.0f} vs {1000 * t['harness']['GBps']:.0f} "
+            f"{t['part_mib']} MiB (vectors' steady rate "
+            f"{1000 * t.get('vector_GBps', t['GBps']):.0f} vs "
+            f"{1000 * t['harness'].get('vector_GBps', t['harness']['GBps']):.0f} "
             f"MB/s, harness then nova-bf, never together; more than --within {within:.0%}; read alone, an upper "
             "bound of its in-search read speed)"
             for t in nbt if t["below"]]
@@ -825,7 +1632,12 @@ def novabf_warnings(nbt, within):
 # ---------------------------------------------------------------- 3. report
 def summarise(rows, keys):
     """One row per setting (grouped by `keys`): median, min and max GB/s over its passes,
-    a setting with any error row left out."""
+    a setting with any error row left out. A setting with any pass without a steady window,
+    or with a pass whose steady rate the NIC contradicts (steady_nic_excluded; a pass only
+    flagged, steady_nic_flag within NIC_MARGIN, still counts), is `steady` False
+    with GBps / GBps_min / GBps_max / files_per_s None (never ranked, see ranked); the flagged
+    passes' median stays in GBps_nic_flagged and their flag in `nic_flag`, for the report.
+    GBps_pass (the whole-pass median) is kept for every setting."""
     failed = {tuple(r[k] for k in keys) for r in rows if "error" in r}
     groups = {}
     for r in rows:
@@ -834,14 +1646,31 @@ def summarise(rows, keys):
             groups.setdefault(k, []).append(r)
     res = []
     for k, rs in groups.items():
+        nic_flag = next((r["steady_nic_flag"] for r in rs if r.get("steady_nic_excluded")),
+                        None)
+        steady = (all(r.get("steady", True) and r.get("GBps") is not None for r in rs)
+                  and nic_flag is None)
+        g = [r["GBps"] for r in rs] if steady else None
         res.append({**dict(zip(keys, k)), "n": len(rs),
-                    "GBps": statistics.median(r["GBps"] for r in rs),
-                    "GBps_min": min(r["GBps"] for r in rs),
-                    "GBps_max": max(r["GBps"] for r in rs),
+                    "GBps": statistics.median(g) if steady else None,
+                    "GBps_min": min(g) if steady else None,
+                    "GBps_max": max(g) if steady else None,
+                    "GBps_pass": _median_or_none(r.get("GBps_pass") for r in rs),
                     "wall_s": statistics.median(r["wall_s"] for r in rs),
+                    "steady": steady,
+                    **({"steady_why": next(r.get("steady_why") for r in rs
+                                           if r.get("steady") is False)} if not steady
+                       and any(r.get("steady") is False for r in rs) else {}),
+                    **({"nic_flag": nic_flag,
+                        "GBps_nic_flagged": _median_or_none(r.get("GBps") for r in rs)}
+                       if nic_flag else {}),
+                    **({"vector_GBps": _median_all(r.get("vector_GBps") for r in rs)}
+                       if "vector_GBps" in rs[0] else {}),
+                    **{k: rs[0][k] for k in ("downloads", "window", "reader_procs",
+                                             *KNOB_KEYS) if k in rs[0]},
                     **({"readers": rs[0]["readers"], "ring_GB": rs[0]["ring_GB"],
                         "reader_cores": statistics.median(r["reader_cores"] or 0 for r in rs),
-                        "files_per_s": statistics.median(r["files_per_s"] for r in rs),
+                        "files_per_s": _median_all(r.get("files_per_s") for r in rs),
                         "mem_peak_GB": max((r.get("mem_peak_GB") or 0) for r in rs),
                         "mem_base_GB": min((r.get("mem_base_GB") or 0) for r in rs),
                         "first_block_s": _median_or_none(r.get("first_block_s") for r in rs)}
@@ -854,9 +1683,29 @@ def _median_or_none(xs):
     return statistics.median(xs) if xs else None
 
 
+def _median_all(xs):
+    """The median, or None when any value is missing (a pass without a steady window)."""
+    xs = list(xs)
+    return statistics.median(xs) if xs and all(x is not None for x in xs) else None
+
+
+def ranked(table):
+    """The settings a recommendation, a ceiling or a comparison may use: those with a steady
+    window in every pass (summarise)."""
+    return [t for t in table if t.get("steady", True) and t.get("GBps") is not None]
+
+
 def ceiling_of(ftable):
-    """The network ceiling: the best floor setting's median GB/s; None without a floor."""
-    return max((t["GBps"] for t in ftable), default=None)
+    """The network ceiling: the best steady floor setting's median GB/s (its steady window,
+    as the pipeline's GBps); None without one."""
+    return max((t["GBps"] for t in ranked(ftable)), default=None)
+
+
+def ceiling_pass_of(ftable):
+    """The whole-pass ceiling: the best floor setting's whole-pass median (start-up and drain
+    included), recorded beside the steady ceiling; None without a floor."""
+    return max((t["GBps_pass"] for t in ftable if t.get("GBps_pass") is not None),
+               default=None)
 
 
 def experiment_knobs(t):
@@ -878,17 +1727,24 @@ def knob_lines(t, range_scope, modality="dense"):
            f"part_mib: {m}" if w else
            f"  experiment io: NOT EXPRESSIBLE: {s} ring slots over {r} readers is not a whole "
            "number of slots per reader (io.window_per_reader)")
-    return [exp,
+    return ([exp,
             f"  harness: --read-mode native --prefetch {s} --workers {r} "
             f"--range-concurrency {c} --range-scope {range_scope} --range-mib {m}",
             f"  nova-bf params: io_workers: {r}, rust_fetch_{NOVABF_NATIVE_KEY[modality]}: true, "
             f"rust_fetch_concurrency: {c}, rust_fetch_part_mib: {m} (nova-bf's own window is "
-            f"2 x io_workers = {2 * r} files, not the {s} ring slots measured here)"]
+            f"2 x io_workers = {2 * r} files, not the {t.get('window') or s} ring slots "
+            "measured here)"]
+           + ([f"  read-ahead on (NOVA_BF_IO_READ_AHEAD): {r} downloads, "
+               f"{t.get('reader_procs')} reader processes, a {t.get('window')}-slot ring"]
+              if t.get("read_ahead") else []))
 
 
 def cost(t):
-    """How costly a setting is: files in flight, then GETs, reader processes, part size."""
-    return (t["prefetch"], t["conc"], t["readers"], t["part_mib"])
+    """How costly a setting is, from what it runs with: files in flight (its ring's slots,
+    `window`), then GETs, concurrent downloads, part size; the nominal prefetch and workers
+    only break ties, so the order never depends on the table's."""
+    return (t.get("window") or t["prefetch"], t["conc"], t.get("downloads") or t["readers"],
+            t["part_mib"], t["prefetch"], t.get("workers") or 0)
 
 
 def recommend(table, need, within, ceiling=None, mem_cap=None, passes=None):
@@ -900,7 +1756,9 @@ def recommend(table, need, within, ceiling=None, mem_cap=None, passes=None):
     can say NOT SUSTAINED). Otherwise bar = (1 - within) x min(ceiling, best median): within
     `within` of the best achieved, capped by the network ceiling when that reads lower (basis
     "ceiling", else "best"). A higher ceiling never lowers the bar, so it never makes the pick
-    cheaper, and the pick never costs more than with no ceiling at all."""
+    cheaper, and the pick never costs more than with no ceiling at all. Settings without a
+    steady window in every pass are skipped (ranked): their rate is not comparable."""
+    table = ranked(table)
     if passes:
         table = [t for t in table if t["n"] == passes]
     if mem_cap:
@@ -920,50 +1778,141 @@ def recommend(table, need, within, ceiling=None, mem_cap=None, passes=None):
 FLOOR_BELOW = ("floor read below the pipeline: ceiling likely under-measured; the pick is based "
                "on it")
 FLOOR_NONE = "every floor setting failed: no network ceiling; the bar is the best median's"
+FLOOR_UNSTEADY = ("no floor setting had a steady window in every pass: no network ceiling; the "
+                  "bar is the best median's")
 
 
 def floor_warnings(no_floor, floor_rows, ceiling, table):
-    """What to shout about the floor: every floor setting failed, or the ceiling it measured
-    reads below the best pipeline median (impossible for a true ceiling)."""
+    """What to shout about the floor: every floor setting failed, none had a steady window,
+    or the (steady) ceiling it measured reads below the best steady pipeline median
+    (impossible for a true ceiling)."""
     out = []
-    if not no_floor and floor_rows and all("error" in r for r in floor_rows):
+    ok = [r for r in floor_rows if "error" not in r]
+    if not no_floor and floor_rows and not ok:
         out.append(FLOOR_NONE)
-    if ceiling is not None and table and ceiling < max(t["GBps"] for t in table):
-        out.append(f"{FLOOR_BELOW} ({1000 * ceiling:.0f} < {1000 * max(t['GBps'] for t in table):.0f} MB/s)")
+    elif not no_floor and ok and ceiling is None:
+        out.append(FLOOR_UNSTEADY)
+    best = max((t["GBps"] for t in ranked(table or [])), default=None)
+    if ceiling is not None and best is not None and ceiling < best:
+        out.append(f"{FLOOR_BELOW} ({1000 * ceiling:.0f} < {1000 * best:.0f} MB/s)")
     return out
 
 
-def close_calls(table, bar):
+def close_calls(table, bar, band=0.0, mem_cap=None, passes=None):
     """The settings whose median is within their own pass-to-pass spread (max - min) of the
-    bar: another run could put them on the other side of it."""
+    bar, or within `band` x bar of it (close_band: a single-pass screen has no spread):
+    another run could put them on the other side of it. Only the settings recommend could
+    pick count: ranked, with all `passes` timed passes (when given) and a peak memory under
+    `mem_cap` GB (when given)."""
+    table = ranked(table)
+    if passes:
+        table = [t for t in table if t["n"] == passes]
+    if mem_cap:
+        table = [t for t in table if (t.get("mem_peak_GB") or 0) <= mem_cap]
     return [t for t in table
-            if abs(t["GBps"] - bar) <= t.get("GBps_max", t["GBps"]) - t.get("GBps_min", t["GBps"])]
+            if abs(t["GBps"] - bar) <= max(t.get("GBps_max", t["GBps"])
+                                           - t.get("GBps_min", t["GBps"]), band * bar)]
 
 
-def format_table(table, ceiling, n_files, mem_cap=None, bar=None):
+def close_call_head(band):
+    """The report's close-call line's lead: what made them close calls."""
+    return ("close call (median within its own pass spread of the bar"
+            + (f", or within {band:.0%} of it: a single pass has no spread" if band else "")
+            + "; refine these): ")
+
+
+def format_table(table, ceiling, n_files, mem_cap=None, bar=None, band=0.0, passes=None):
     """The sweep table, fastest first: one line per setting (its ring slots, --prefetch, and
     reader processes) with its median, min and max MB/s
-    over the passes, % of the network ceiling, files read per pass and median wall seconds."""
-    close = {id(t) for t in close_calls(table, bar)} if bar is not None else set()
+    over the passes (steady windows), % of the network ceiling (steady too), files read per
+    pass and median wall seconds. Settings without a steady window come last, MB/s blank,
+    marked as not ranked."""
+    close = ({id(t) for t in close_calls(table, bar, band, mem_cap, passes)}
+             if bar is not None else set())
     out = [f"{'ring slots':>15} {'gets':>5} {'part_mib':>8} {'readers':>7} {'MB/s':>7} "
            f"{'min':>7} {'max':>7} {'% ceiling':>9} {'files':>5} {'wall s':>7} {'mem peak GB':>11}"]
-    for t in sorted(table, key=lambda t: -t["GBps"]):
-        pct = f"{100 * t['GBps'] / ceiling:.0f} %" if ceiling else "-"
+
+    def mb(x):
+        return f"{1000 * x:7.0f}" if x is not None else f"{'-':>7}"
+    for t in sorted(table, key=lambda t: (t.get("GBps") is None, -(t.get("GBps") or 0))):
+        steady = t.get("GBps") is not None
+        pct = f"{100 * t['GBps'] / ceiling:.0f} %" if ceiling and steady else "-"
         over = mem_cap and (t.get("mem_peak_GB") or 0) > mem_cap
-        out.append(f"{t['prefetch']:>15} {t['conc']:>5} {t['part_mib']:>8} {t['readers']:>7} "
-                   f"{1000 * t['GBps']:7.0f} {1000 * t['GBps_min']:7.0f} "
-                   f"{1000 * t.get('GBps_max', t['GBps']):7.0f} {pct:>9} {n_files:>5} "
+        # the ring's actual slots (read-ahead widens it past --prefetch); readers = downloads
+        slots = t.get("window") or t["prefetch"]
+        out.append(f"{slots:>15} {t['conc']:>5} {t['part_mib']:>8} {t['readers']:>7} "
+                   f"{mb(t['GBps'])} {mb(t.get('GBps_min', t['GBps']))} "
+                   f"{mb(t.get('GBps_max', t['GBps']))} {pct:>9} {n_files:>5} "
                    f"{t['wall_s']:7.2f} {t['mem_peak_GB'] or 0:11.1f}"
-                   + ("  OVER MEMORY CAP" if over else "") + ("  close call" if id(t) in close else ""))
+                   + ("  OVER MEMORY CAP" if over else "") + ("  close call" if id(t) in close else "")
+                   + ("" if steady else
+                      f"  NIC FLAG, not ranked ({t['nic_flag']})" if t.get("nic_flag") else
+                      "  NO STEADY WINDOW, not ranked"
+                      + (f" (whole pass {1000 * t['GBps_pass']:.0f} MB/s)"
+                         if t.get("GBps_pass") is not None else "")))
     return out
 
 
-def pick_files(files, max_files, min_pass_s, line_gbps, min_count):
-    """The files to tune on and why: the first `max_files` when given; else the shortest prefix
-    whose bytes take `min_pass_s` seconds at the line rate, and at least `min_count` files (two
-    waves of the largest files in flight); else all."""
+def novabf_min_files(io_workers, waves):
+    """The files one pass of nova-bf's own reader at `io_workers` must read for a steady
+    window of `waves` waves: (2 + waves) x its files in flight (steady_k as its reader runs:
+    2 x io_workers with read-ahead, else io_workers). Read-ahead is counted unless
+    $NOVA_BF_IO_READ_AHEAD sets it off."""
+    ahead = sources.read_ahead_setting() is not False
+    return (2 + waves) * steady_k(io_workers, 2 * io_workers, ahead)
+
+
+def min_pick(most, waves, min_files, split=False, novabf=None):
+    """The fewest files a tune picks: the fill, the steady window's `waves` and the drain
+    at the largest files in flight (setting_min_files at `most` downloads; read-ahead counted
+    unless it is set off, so its window of 2 x downloads; `split`: the filtered reader
+    split's extra reader processes), and at least `min_files`. `novabf`: the largest
+    io_workers nova-bf's own reader is swept at (None: not swept), whose steady window
+    (novabf_min_files) the files must cover too."""
+    most_cfg = {"prefetch": most, "workers": most}
+    ahead = sources.read_ahead_setting() is not False
+    nb = novabf_min_files(novabf, waves) if novabf else 0
+    return max(setting_min_files(most_cfg, waves, split, ahead), nb, min_files)
+
+
+def short_pass_warnings(n_files, min_files, n_available, needs=None, waves=None):
+    """Warnings about too few files per pass, before anything runs.
+
+    `needs`: {setting label: the files one pass of it must read for a steady window of
+    `waves` waves (setting_min_files)}. A setting needing more than `n_files` has no steady
+    window in any pass and is never ranked: one loud warning names those settings and the
+    --max-files that gives them one (or says the corpus, `n_available` files, is too short).
+    And a warning when --max-files cut the files below `min_files` while the corpus had
+    more: each pass then holds few waves and its steady rate rests on few receipts."""
+    out = []
+    short = {k: v for k, v in (needs or {}).items() if v > n_files}
+    if short:
+        top = max(short.values())
+        fix = (f"use --max-files {top} (or more)" if top <= n_available else
+               f"the corpus has only {n_available} files: use fewer --steady-min-waves or drop "
+               "these settings")
+        out.append(f"{n_files} files per pass is TOO FEW for {len(short)} setting(s), which get "
+                   f"no steady window of {waves} wave(s) and will NOT BE RANKED: "
+                   + ", ".join(f"{k} (needs {v})" for k, v in short.items()) + f"; {fix}")
+    if n_files < min(min_files, n_available):
+        out.append(f"{n_files} files per pass, fewer than the {min_files} a tune of this many "
+                   "passes picks (--steady-min-files): each steady rate rests on few waves; use "
+                   "more files for a confirm run")
+    return out
+
+
+def pick_files(files, max_files, min_pass_s, line_gbps, min_count, min_files=0):
+    """The files to tune on and why: the first `max_files` when given; else with `min_files`
+    (--min-files) the first max(min_files, min_count) files; else the shortest prefix
+    whose bytes take `min_pass_s` seconds at the line rate, and at least `min_count` files (the
+    fill, the steady window's waves and the drain of the largest files in flight); else all."""
     if max_files:
         return files[:max_files], f"max_files {max_files}"
+    if min_files:
+        n = min(len(files), max(min_files, min_count))
+        return files[:n], (f"{n} files: --min-files {min_files}"
+                           + (f", raised to the {min_count} the largest setting's steady window "
+                              "needs" if min_count > min_files else ""))
     if min_pass_s:
         need, got, n = line_gbps * 1e9 * min_pass_s, 0, 0
         for r in files:
@@ -997,9 +1946,13 @@ def build_parser():
     ap.add_argument("--max-files", type=int, default=0,
                     help="tune on the first N files (path order); 0 = --min-pass-s decides, "
                          "else all")
+    ap.add_argument("--min-files", type=int, default=0, metavar="N",
+                    help="with no --max-files: the first N files, or more when the largest "
+                         "setting's steady window (or --steady-min-files) needs more; "
+                         "--min-pass-s is then not used")
     ap.add_argument("--min-pass-s", type=float, default=0,
                     help="with no --max-files: the fewest files whose bytes take this many "
-                         "seconds at the line rate (and two waves of the largest files in "
+                         "seconds at the line rate (and three waves of the largest files in "
                          "flight); 0 = all files")
     ap.add_argument("--line-gbps", type=float, default=None,
                     help="the NIC line rate for --min-pass-s (default: this instance type's, "
@@ -1007,6 +1960,17 @@ def build_parser():
     ap.add_argument("--out", required=True)
     ap.add_argument("--passes", type=int, default=3,
                     help="timed passes per setting, floor included (the median counts)")
+    ap.add_argument("--steady-min-waves", type=int, default=None, metavar="W",
+                    help="waves of k files (k = concurrent downloads) a pass's steady window "
+                         "must hold, else the pass has no steady rate (N >= (2 + W) k files); "
+                         f"default {STEADY_MIN_WAVES} with two or more --passes (refine / "
+                         f"confirm), {STEADY_MIN_WAVES_SCREEN} for a single-pass screen (it has "
+                         "no other pass to average its window's noise with)")
+    ap.add_argument("--steady-min-files", type=int, default=None, metavar="N",
+                    help="with no --max-files, pick at least N files, so a pass holds many "
+                         f"waves; default {STEADY_MIN_FILES} with two or more --passes, "
+                         f"{STEADY_MIN_FILES_SCREEN} for a single-pass screen. A --max-files "
+                         "below it runs, with a warning")
     ap.add_argument("--seed", type=int, default=None,
                     help="seed of the random order the settings run in (default: a fresh one, "
                          "recorded)")
@@ -1050,6 +2014,15 @@ def build_parser():
     ap.add_argument("--within", type=float, default=0.03,
                     help="without one: cheapest setting within this fraction of the network "
                          "ceiling (else of the best setting seen)")
+    ap.add_argument("--close-band", type=float, default=None, metavar="F",
+                    help="a setting within its own pass spread of the bar, or within F x the "
+                         "bar, is a close call (refine those). Default: "
+                         f"{SCREEN_CLOSE_BAND:g} for a single-pass screen, 0 with two or more "
+                         "--passes (their spread decides). A screen has no spread, and one "
+                         "pass's steady rate is itself noisy (each end of its window is one "
+                         "wave's mean receipt time) by about this much, so a setting a screen "
+                         "reads within it of the bar may truly be on either side; a narrower "
+                         "band (e.g. --within's) would leave such settings unrefined")
     ap.add_argument("--novabf-config", default=None,
                     help="the nova-bf config to time nova-bf's own reader with (default: "
                          "--config); its ${NOVABF_*} come from the environment, the io ones "
@@ -1066,8 +2039,18 @@ def build_parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == CHILD_FLAG:
+        return child_main(argv[1], argv[2], sweep_one)
     ap = build_parser()
     a = ap.parse_args(argv)
+    if a.steady_min_waves is not None and a.steady_min_waves < 1:
+        ap.error("--steady-min-waves must be at least 1")
+    a.steady_min_waves = steady_min_waves(a.passes, a.steady_min_waves)
+    a.steady_min_files = steady_min_files(a.passes, a.steady_min_files)
+    if a.close_band is not None and not 0 <= a.close_band < 1:
+        ap.error(f"--close-band {a.close_band}: a fraction in [0, 1)")
+    a.close_band = close_band(a.passes, a.close_band)
     for pt in a.point:
         if len(pt) not in (3, 4) or min(pt) < 1:
             ap.error(f"--point {' '.join(map(str, pt))}: FILES_IN_FLIGHT GETS PART_MIB "
@@ -1118,7 +2101,14 @@ def main(argv=None):
     line = LINE_RATE_GBPS.get(itype or "")
     line_rate = a.line_gbps or line or LINE_RATE_GBPS[DEFAULT_NODE]
     most = max([t["prefetch"] for t in settings] + floor_files)
-    files, files_rule = pick_files(files, a.max_files, a.min_pass_s, line_rate, 2 * most)
+    # nova-bf's io_workers at each setting it may be compared at
+    nb_workers = (sorted({novabf_point(t)["readers"] for t in settings})
+                  if a.novabf_config and a.novabf_points != "none" else [])
+    n_avail = len(files)   # after include / exclude
+    files, files_rule = pick_files(files, a.max_files, a.min_pass_s, line_rate,
+                                   min_pick(most, a.steady_min_waves, a.steady_min_files,
+                                            novabf=max(nb_workers, default=None)),
+                                   a.min_files)
     native_url(fs, files[0].path)  # local or plain s3:// only (refused otherwise)
     t0 = time.perf_counter()
     with ThreadPoolExecutor(32) as ex:  # one small read per file, in parallel
@@ -1126,6 +2116,11 @@ def main(argv=None):
                            ex.map(lambda r: read_footer(fs, r.path, a.column), files)))
     f0 = footers[files[0].path]
     total = sum(r.size for r in files)
+    # settings that run alike under read-ahead (the window becomes max(prefetch, 2 x
+    # downloads)) run once
+    ahead = sources.resolve_read_ahead(f0, ())["on"]
+    settings, collapsed = collapse_settings(settings, len(files), read_ahead=ahead)
+    a.read_ahead_resolved, a.collapsed = ahead, collapsed
     if a.modality != "dense" and CODECS[a.modality].block_bytes(f0, None) is None:
         raise SystemExit(f"--modality {a.modality}: {files[0].path}: column {a.column!r} is not "
                          f"a {a.modality} column ({f0.value_type})")
@@ -1139,7 +2134,17 @@ def main(argv=None):
     head += (f"\n  selected {len(files)} of {n_listed} listed files (include={a.include!r} "
              f"exclude={a.exclude!r}; {files_rule})"
              f"\n  order: seed {a.seed}; floor files in flight {floor_files}; settings "
-             + ", ".join(f"{t['prefetch']}/{t['conc']}/{t['part_mib']}" for t in settings))
+             + ", ".join(f"{t['prefetch']}/{t['conc']}/{t['part_mib']}" for t in settings)
+             + f"\n  read knobs: read-ahead {'on' if ahead else 'off'} "
+               f"({sources.READ_AHEAD_ENV}={os.environ.get(sources.READ_AHEAD_ENV, '') or 'auto'})"
+               f", filter-column overlap {sources.native_overlap_setting()} (auto follows "
+               "read-ahead; each row's rust_fetch_overlap)"
+             + f"\n  steady window: at least {a.steady_min_waves} wave(s) of k files (k = files "
+               "in flight) between the fill and the drain (--steady-min-waves), rate = its "
+               "bytes over the gap between its end waves' mean receipt times; NIC-checked"
+             + ("".join(f"\n  collapsed (runs as {k['prefetch']}/{k['workers']}/{k['conc']}/"
+                        f"{k['part_mib']} under read-ahead): {t['prefetch']}/{t['workers']}/"
+                        f"{t['conc']}/{t['part_mib']}" for t, k in collapsed)))
     if nb:
         native = f"rust_fetch_{NOVABF_NATIVE_KEY[a.modality]}"  # the tuned modality's switch
         head += (f"\n  config {a.config}: searches {', '.join(nb['vector_types'])}; config I/O "
@@ -1155,28 +2160,71 @@ def main(argv=None):
                      + ", ".join(f"{k} {v / 1e9:.3f} GB" for k, v in side.items())
                      + f" = {sum(side.values()) / max(col, 1):.1%} of the vector column "
                      "(not read by the sweep)")
+
+    # memory containment: one capped cgroup per setting, or a loud fallback
+    cont, why_not = contain.detect(contain.default_cap(a.mem_margin))
+    # each setting's (and floor setting's) files for a steady window, as it will run
+    needs = {f"{t['prefetch']}/{t['workers']}/{t['conc']}/{t['part_mib']}":
+             setting_min_files(t, a.steady_min_waves, read_ahead=ahead) for t in settings}
+    needs.update({f"floor {nf} in flight": (2 + a.steady_min_waves) * nf
+                  for nf in ([] if a.no_floor else sorted(floor_files))})
+    needs.update({f"nova-bf {w} io_workers": novabf_min_files(w, a.steady_min_waves)
+                  for w in nb_workers})
+    pre_warnings = short_pass_warnings(len(files), a.steady_min_files, n_avail, needs,
+                                       a.steady_min_waves)
+    for w in pre_warnings:
+        print("WARNING: " + w, file=sys.stderr, flush=True)
+    if cont is None:
+        pre_warnings.append(
+            f"MEMORY CONTAINMENT UNAVAILABLE ({why_not}): settings run UNCAPPED (one process "
+            "each), guarded only by the ring + reader memory estimate; a setting that runs out "
+            "of memory can take this tune or the node's agents with it")
+        print("WARNING: " + pre_warnings[-1], file=sys.stderr, flush=True)
+    # what an earlier tune whose driver died (e.g. SIGKILLed) left: its capped cgroups (with
+    # any setting still running in them) and its ring segments
+    if cont is not None:
+        gone, errs = cont.sweep_stale()
+        for p in gone:
+            print(f"killed and removed a stale tune cgroup {p}", flush=True)
+        pre_warnings += [f"stale tune cgroup: {e}" for e in errs]
+    gone, left = sweep_dead_rings()
+    for p in gone:
+        print(f"removed a dead process's ring segment {p}", flush=True)
+    pre_warnings += [f"a dead process's ring segment could not be removed: {p}" for p in left]
+    head += ("\n  memory: " + (cont.describe() if cont is not None else
+                               f"NOT CONTAINED ({why_not})"))
     print(head, flush=True)
 
+    # a driver leaving early (an exception, Ctrl-C, SIGTERM) kills and removes the setting
+    # cgroups it made; a SIGKILLed one is cleaned by the next tune's sweep above
+    old_term = signal.signal(signal.SIGTERM, exit_on_sigterm)
+    try:
+        return _run(a, nb, settings, floor_files, fs, files, footers, iface, itype, line,
+                    line_rate, total, files_rule, head, cont, why_not, pre_warnings)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        if cont is not None:
+            for e in cont.kill_all():
+                print(f"WARNING: {e}", file=sys.stderr, flush=True)
+
+
+def _run(a, nb, settings, floor_files, fs, files, footers, iface, itype, line, line_rate,
+         total, files_rule, head, cont, why_not, pre_warnings):
+    """main's measurements and report, once the files, settings and containment are known."""
     floor_rows = []
     if not a.no_floor:
         print("network ceiling (whole-object downloads, no decode):", flush=True)
         floor_rows = floor(files, fs, floor_files, max(t["conc"] for t in settings),
                            max(t["part_mib"] for t in settings), a.passes, iface, a.region,
-                           a.mem_margin)
-        with open(os.path.join(a.out, "floor.csv"), "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=sorted({k for r in floor_rows for k in r}))
-            w.writeheader()
-            w.writerows(floor_rows)
+                           a.mem_margin, a.steady_min_waves)
+        write_rows(os.path.join(a.out, "floor.csv"), floor_rows)
 
-    print("reader pipeline (fetch + decode into the ring, consumer does nothing):", flush=True)
+    print("reader pipeline (fetch + decode into the ring, consumer does nothing; one process "
+          "per setting):", flush=True)
     sweep_rows = []
     for cfg in settings:
-        sweep_rows += sweep_one(cfg, a, fs, files, footers, iface)
-        fields = sorted({k for r in sweep_rows for k in r})
-        with open(os.path.join(a.out, "sweep.csv"), "w", newline="") as f:  # rewritten each step
-            w = csv.DictWriter(f, fieldnames=fields)
-            w.writeheader()
-            w.writerows(sweep_rows)
+        sweep_rows += run_setting(cfg, a, fs, files, footers, iface, cont)
+        write_rows(os.path.join(a.out, "sweep.csv"), sweep_rows)   # rewritten each step
 
     need_src = None
     gpu_rate = a.gpu_rate
@@ -1187,10 +2235,13 @@ def main(argv=None):
     ftable = summarise(floor_rows, ["files_in_flight", "conc", "part_mib"])
     _, mem_total = mem_used_gb()
     mem_cap = mem_total * (1 - a.mem_margin) if mem_total else None
-    ceiling = ceiling_of(ftable)
+    ceiling, ceiling_pass = ceiling_of(ftable), ceiling_pass_of(ftable)
     rec, target, basis = recommend(table, need, a.within, ceiling, mem_cap, a.passes)
-    close = close_calls(table, target) if rec and basis != "gpu" else []
-    warnings = floor_warnings(a.no_floor, floor_rows, ceiling, table)
+    close = (close_calls(table, target, a.close_band, mem_cap, a.passes)
+             if rec and basis != "gpu" else [])
+    warnings = pre_warnings + floor_warnings(a.no_floor, floor_rows, ceiling, table)
+    warnings += steady_warnings(floor_rows, "floor pass(es)") + steady_warnings(sweep_rows)
+    warnings += nic_warnings(floor_rows, "floor pass(es)") + nic_warnings(sweep_rows)
 
     nb_rows, paired_rows, nbt = [], [], []
     if a.novabf_config and a.novabf_points != "none":
@@ -1200,29 +2251,34 @@ def main(argv=None):
                   "harness first, then nova-bf once the harness's memory is released:",
                   flush=True)
         for cfg in cmp:
-            h, n = compare_one(cfg, a, fs, files, footers, iface)
+            h, n = compare_one(cfg, a, fs, files, footers, iface, cont)
             paired_rows += h
             nb_rows += n
         if nb_rows:
-            rows = sweep_rows + paired_rows + nb_rows
-            with open(os.path.join(a.out, "sweep.csv"), "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=sorted({k for r in rows for k in r}))
-                w.writeheader()
-                w.writerows(rows)
+            write_rows(os.path.join(a.out, "sweep.csv"), sweep_rows + paired_rows + nb_rows)
         nbt = novabf_table(nb_rows, paired_rows, ceiling, a.within)
-        warnings += novabf_warnings(nbt, a.within)
+        warnings += novabf_warnings(nbt, a.within) + steady_warnings(paired_rows + nb_rows)
+        warnings += nic_warnings(paired_rows + nb_rows)
+    n_oom = sum(1 for r in sweep_rows + paired_rows + nb_rows if r.get("oom"))
+    if n_oom:
+        warnings.append(f"{n_oom} setting(s) ran out of memory at the cap (recorded, not "
+                        "recommended; see sweep.csv)")
 
     lines = [head, ""] + [f"WARNING: {w}" for w in warnings] + ([""] if warnings else [])
     if ftable:
         lines.append("network ceiling (whole objects, no decode; MB/s by files in flight, "
-                     "median [min, max] over the passes):")
-        lines += [f"  {t['files_in_flight']:>4} files: {1000 * t['GBps']:8.0f} "
-                  f"[{1000 * t['GBps_min']:.0f}, {1000 * t['GBps_max']:.0f}]"
+                     "steady-window median [min, max] over the passes; whole pass beside):")
+        lines += [f"  {t['files_in_flight']:>4} files: {_mbs(t)}"
+                  + (f"; whole pass {1000 * t['GBps_pass']:.0f}"
+                     if t.get("GBps") is not None and t.get("GBps_pass") is not None else "")
                   for t in sorted(ftable, key=lambda t: t["files_in_flight"])]
-        lines.append(f"  ceiling = the best of these medians: {1000 * ceiling:.0f} MB/s")
+        lines.append(f"  ceiling = the best steady median: "
+                     + (f"{1000 * ceiling:.0f} MB/s" if ceiling is not None else "none")
+                     + (f" (whole-pass ceiling {1000 * ceiling_pass:.0f} MB/s)"
+                        if ceiling_pass is not None else ""))
         lines.append("")
     lines += format_table(table, ceiling, len(files), mem_cap,
-                          target if rec and basis != "gpu" else None)
+                          target if rec and basis != "gpu" else None, a.close_band, a.passes)
     if mem_total:
         lines.append(f"memory: {mem_total:.0f} GB total; cap for a recommendation "
                      f"{mem_cap:.0f} GB ({a.mem_margin:.0%} kept free); 'mem peak' = system-wide "
@@ -1249,7 +2305,7 @@ def main(argv=None):
             lines.append(f"rule: the cheapest setting whose median is within {a.within:.0%} of "
                          f"{of}: bar {1000 * target:.0f} MB/s")
             if close:
-                lines.append("close call (median within its own pass spread of the bar): "
+                lines.append(close_call_head(a.close_band)
                              + "; ".join(f"{t['prefetch']}/{t['conc']}/{t['part_mib']} "
                                          f"{1000 * t['GBps']:.0f} [{1000 * t['GBps_min']:.0f}, "
                                          f"{1000 * t['GBps_max']:.0f}]"
@@ -1264,13 +2320,29 @@ def main(argv=None):
             f"({rec['ring_GB']:.1f} GB ring, peak {rec['mem_peak_GB']:.1f} GB used)",
             *knob_lines(rec, a.range_scope, a.modality)]
     if nb and rec:
-        base = next((t for t in table if (t["prefetch"], t["conc"], t["part_mib"]) ==
-                     (nb["io_workers"], nb["conc"], nb["part_mib"])
-                     and t["readers"] == min(nb["io_workers"], len(files))), None)
+        # the config's setting as it runs: it may have been collapsed into another setting
+        # that runs the same (collapse_settings), whose row then stands for it
+        mine = {"prefetch": nb["io_workers"], "workers": nb["io_workers"], "conc": nb["conc"],
+                "part_mib": nb["part_mib"]}
+        d, _, w = effective_layout(mine, len(files), read_ahead=a.read_ahead_resolved)
+        base = next((t for t in table if (t["prefetch"], t["workers"], t["conc"],
+                                          t["part_mib"]) == tuple(mine.values())), None)
+        base = base or next((t for t in table if (t.get("downloads", t["readers"]),
+                                                  t.get("window") or t["prefetch"], t["conc"],
+                                                  t["part_mib"]) ==
+                             (d, w, nb["conc"], nb["part_mib"])), None)
         if base:
+            same = (base["prefetch"], base["workers"]) == (mine["prefetch"], mine["workers"])
             lines.append(f"  your config (io_workers {nb['io_workers']}, {nb['conc']} GETs, "
-                         f"{nb['part_mib']} MiB): {base['GBps']:.3f} GB/s = "
-                         f"{base['GBps'] / rec['GBps']:.0%} of the recommendation")
+                         f"{nb['part_mib']} MiB"
+                         + ("" if same else
+                            f"; collapsed, runs as {base['prefetch']}/{base['workers']}/"
+                            f"{base['conc']}/{base['part_mib']}")
+                         + "): "
+                         + (f"{base['GBps']:.3f} GB/s = {base['GBps'] / rec['GBps']:.0%} of the "
+                            "recommendation" if base.get("GBps") is not None else
+                            "NIC flag, not compared" if base.get("nic_flag") else
+                            "no steady window, not compared"))
     if a.novabf_config and a.novabf_points != "none":
         lines += ["", "nova-bf's own reader (nova_bf.compute.read_corpus in its own process: "
                   "io_workers threads sharing one rust_fetch client, a window of 2 x io_workers "
@@ -1294,14 +2366,21 @@ def main(argv=None):
                "nova_bf_config": nb, "files": len(files), "bytes": total, "instance": itype,
                "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
                "nic_GBps": line, "floor": ftable, "sweep": table, "gpu_rate_GBps": gpu_rate,
-               "ceiling_GBps": ceiling, "target_GBps": target, "basis": basis,
-               "within": a.within, "recommended": rec, "close_calls": close,
+               "ceiling_GBps": ceiling, "ceiling_pass_GBps": ceiling_pass,
+               "steady_min_waves": a.steady_min_waves,
+               "steady_min_files": a.steady_min_files,
+               "target_GBps": target, "basis": basis,
+               "within": a.within, "close_band": a.close_band, "recommended": rec,
+               "close_calls": close,
                "warnings": warnings,
                "novabf": {"config": a.novabf_config, "points": a.novabf_points, "table": nbt,
                           "failed": [r for r in nb_rows if "error" in r]},
                "seed": a.seed, "floor_order": floor_files,
                "sweep_order": [[t["prefetch"], t["conc"], t["part_mib"]] for t in settings],
+               "read_ahead": a.read_ahead_resolved, "collapsed": [[t, k] for t, k in a.collapsed],
                "files_rule": files_rule, "line_rate_GBps": line_rate, "passes": a.passes,
+               "containment": ({"kind": cont.kind, "cap_bytes_at_start": cont.cap}
+                               if cont is not None else {"kind": None, "why_not": why_not}),
                "args": vars(a)},
               open(os.path.join(a.out, "summary.json"), "w"), indent=1, default=str)
     return 0

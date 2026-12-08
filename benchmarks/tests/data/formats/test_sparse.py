@@ -841,6 +841,28 @@ def test_sparse_verify_need_terms(sparse_corpus, tmp_path):
     assert ip["in_passes"] == (min(2, len(refs)) + 1) * max(packed) + 2 * transient
 
 
+def test_sparse_verify_need_charges_read_ahead_readers(sparse_corpus, monkeypatch):
+    """with read-ahead the readers are two per download (sources.reader_layout) and the
+    ring holds the bigger window: 2 downloads over 5 files -> 4 readers, a window of 4;
+    --no-reader-split turns read-ahead off, as ParquetSource does"""
+    from types import SimpleNamespace as NS
+    cdir, qp, _, _ = sparse_corpus
+    fs, refs = list_parquet(cdir)
+    feet = {r.path: read_footer(fs, r.path, "sparse_embedding") for r in refs}
+    q, _ = sparse.load_queries(qp, "sparse_embedding", 40)
+    args = NS(prefetch=2, workers=2, warmup=1, repeats=1, k=K, backend="cpu", metric="ip",
+              h2d_overlap=False, d2h_overlap=False, d2h="pageable")
+    off = guards.sparse_verify_need(args, refs, feet, q, None)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    on = guards.sparse_verify_need(args, refs, feet, q, None)
+    packed = max(sparse.CODEC.block_bytes(feet[r.path], None) for r in refs)
+    assert len(refs) == 5
+    assert off["in_passes"] == 3 * packed + 2 * off["transient"]
+    assert on["in_passes"] == 5 * packed + 4 * on["transient"]
+    assert guards.sparse_verify_need(NS(**{**vars(args), "no_reader_split": True}),
+                                     refs, feet, q, None)["in_passes"] == off["in_passes"]
+
+
 def test_repeats0_warmup_files_recall_and_verify(sparse_corpus, tmp_path, capsys):
     """--repeats 0 with a --warmup-files warmup: the only pass reads a prefix.
     The final recall line must not format the empty recall, and --verify must

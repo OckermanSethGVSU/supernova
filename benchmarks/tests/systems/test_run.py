@@ -169,7 +169,8 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
               "filter_sql_query_s", "filter_sql_post_s", "filter_text_query_s",
               "filter_text_post_s", "filter_text_tokens", "filter_setup_s",
               "filter_overflow_bytes", "filter_bits_s",
-              "payload_read_s", "filter_handoff_s", "filter_blocks", "filter_rows_kept",
+              "payload_read_s", "payload_overlap_s", "filter_eval_wait_s",
+              "filter_handoff_s", "filter_blocks", "filter_rows_kept",
               "filter_allowed_pairs",
               "filter_live_queries", "filter_skipped_files", "filter_distinct_masks",
               "filter_searched_queries", "filter_compact_rows", "filter_compact_floor_files",
@@ -191,6 +192,10 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
     procs = regime == "stream" and extra[1] != "0"
     if not procs:  # only reader processes report their own pools and CPU time
         blank |= {"reader_pa_cpu_threads", "reader_pa_io_threads",
+                  "rust_fetch_decode_threads", "reader_rust_fetch_decode_threads",
+                  "reader_rust_fetch_client_threads",
+                  "rust_fetch_client_threads", "reader_pa_cpu_threads_total",
+                  "reader_pa_io_threads_total", "reader_rust_fetch_backlog_mib",
                   "worker_cpu_user_s", "worker_cpu_sys_s",
                   "publish_s", "handoff_s"}  # no ring: not measured, not 0
     blank |= {"preload_rss_bytes"}  # no preload: no RSS after it
@@ -198,6 +203,11 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
     assert all(rows[0][c] == "" for c in blank)
     # unfiltered: no split, every reader downloads, prefetch files in flight
     assert (rows[0]["downloads"], rows[0]["window"]) == (rows[0]["readers"], rows[0]["prefetch"])
+    # the read knobs (conftest turns read-ahead off); read-ahead n/a for the inline
+    # reader (the overlap's auto follows read-ahead: off, inline too)
+    want = (("n/a",) * 3 + ("False",) if not procs else ("False", "False", "set", "False"))
+    assert (rows[0]["io_read_ahead"], rows[0]["io_read_ahead_setting"],
+            rows[0]["io_read_ahead_why"], rows[0]["rust_fetch_overlap"]) == want
     assert "OMP_NUM_THREADS=2" in rows[0]["thread_env"].split(";")   # conftest sets it
     assert [r["warmup"] for r in rows[:3]] == ["1", "0", "0"]
     # the run process's VmHWM never shrinks

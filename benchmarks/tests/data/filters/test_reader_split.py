@@ -234,6 +234,26 @@ def test_downloads_overlap_filters_within_the_limits(scorpus, n):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("n", [2, 4])
+def test_read_ahead_runs_no_more_filter_builds_than_novabf(scorpus, monkeypatch, n):
+    """With read-ahead the split's readers give their permit back as the downloads land, so
+    up to N + ceil(N/2) files may be past their download at once; nova-bf builds at most
+    io_workers (= N) filters at once, and so do the readers: never more than N filter
+    evaluations overlap, N is reached, and a reader that waited for a build slot says so"""
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1")
+    src = slow_src(scorpus, "per_query", n, read_s=0.05, filter_s=0.5).start()
+    try:
+        assert src.read_ahead and src.readers == n + (n + 1) // 2
+        recs = drain(src)
+        assert [r["path"] for r in recs] == names(scorpus)
+        assert max_overlap([(r["filter_start"], r["filter_end"]) for r in recs]) == n
+        assert src.stats.as_dict()["filter_eval_wait"] > 0
+        assert all_free(src)
+    finally:
+        src.close()
+
+
+@pytest.mark.slow
 def test_the_window_bounds_files_ahead_of_a_slow_consumer(scorpus):
     """A slow consumer: file j is handed out when block j - window is handed over (the
     window, 2N, counts the head), so with fast reads it starts right then, before the next
@@ -482,7 +502,18 @@ def test_harness_split_records_and_results(tmp_path, data, name, mode, extra):
     assert (on["reader_pa_cpu_threads"], off["reader_pa_cpu_threads"]) == \
         tuple(f"{r}x{off['reader_pa_cpu_threads'].split('x')[1]}" for r in (3, 2))
     differ = {c for c in on if on[c] != off[c] and not c.endswith(VOLATILE)}
-    assert differ == {"readers", "window", "reader_pa_cpu_threads", "reader_pa_io_threads"}
+    # every process decodes on nova-bf's decode threads and has the same tokio threads
+    # (a download's share), so only the totals follow the process count
+    assert on["reader_rust_fetch_decode_threads"] == "3x" + off[
+        "reader_rust_fetch_decode_threads"].split("x")[1]
+    assert on["reader_rust_fetch_client_threads"] == "3x" + off[
+        "reader_rust_fetch_client_threads"].split("x")[1]
+    assert differ <= {"readers", "window", "reader_pa_cpu_threads", "reader_pa_io_threads",
+                      "rust_fetch_decode_threads", "reader_rust_fetch_decode_threads",
+                      "rust_fetch_client_threads", "reader_rust_fetch_client_threads",
+                      "reader_pa_cpu_threads_total", "reader_pa_io_threads_total",
+                      "reader_rust_fetch_backlog_mib"}
+    assert {"readers", "window", "reader_pa_cpu_threads", "reader_pa_io_threads"} <= differ
 
 
 @pytest.mark.slow
@@ -570,5 +601,74 @@ def test_no_reader_takes_a_file_before_it_holds_a_permit(scorpus):
         assert struct.unpack("i", buf)[0] == (src.window - n) * sources._TASK.size
         assert src.readers > n and src.window - n > 0
         it.close()
+    finally:
+        src.close()
+
+
+# ----------------------------------------------------------------------------- read knobs
+
+def test_no_reader_split_reads_without_read_ahead_and_says_why(scorpus, monkeypatch):
+    """--no-reader-split runs one reader process per download, so there is no second reader
+    to read ahead with: read_ahead is False (the setting kept beside it, and why), while the
+    split with the same setting reads ahead"""
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1")
+    off = ParquetSource(scorpus, column="embedding", prefetch=2, workers=2,
+                        filter_job=job("static"), reader_split=False)
+    assert off.read_ahead is False and off.read_ahead_setting is True
+    assert off.read_ahead_why.startswith("off: --no-reader-split")
+    assert (off.downloads, off.readers) == (2, 2)
+    on = ParquetSource(scorpus, column="embedding", prefetch=2, workers=2,
+                       filter_job=job("static"), reader_split=True)
+    assert on.read_ahead is True and on.readers > on.downloads
+
+
+def test_a_read_ahead_with_no_file_for_a_second_reader_is_recorded_off(scorpus, monkeypatch):
+    """as many downloads as files: reader_layout gives no second reader, so the source
+    records read_ahead False with the reason, never True for a layout that cannot do it"""
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1")
+    n = len(names(scorpus))
+    src = ParquetSource(scorpus, column="embedding", prefetch=n, workers=n,
+                        filter_job=job("static"))
+    assert src.readers <= src.downloads
+    assert src.read_ahead is False and src.read_ahead_setting is True
+    assert "no file left for a second reader" in src.read_ahead_why
+
+
+@pytest.mark.parametrize("ahead", ["0", "1"])
+def test_the_filter_column_overlap_is_recorded_as_it_runs(scorpus, monkeypatch, ahead):
+    """the overlap only exists in a native read: an arrow read records it off; under auto
+    it follows the readers' read-ahead, and an explicit setting wins"""
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_OVERLAP", raising=False)
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, ahead)
+
+    def src(mode):
+        return ParquetSource(scorpus, column="embedding", prefetch=2, workers=2,
+                             filter_job=job("static"), read_mode=mode)
+    nat, arr = src("native"), src("arrow")
+    assert nat.read_ahead is (ahead == "1") and nat.rust_fetch_overlap is (ahead == "1")
+    assert arr.rust_fetch_overlap is False
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "0" if ahead == "1" else "1")
+    assert src("native").rust_fetch_overlap is (ahead != "1")
+
+
+def test_no_filter_columns_record_the_overlap_off(scorpus, monkeypatch):
+    """an unfiltered native read has nothing to overlap: recorded off even when set on, as
+    nova-bf records a scan with no columns besides the vectors"""
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "1")
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1")
+    src = ParquetSource(scorpus, column="embedding", prefetch=2, workers=2, read_mode="native")
+    assert src.read_ahead and src.rust_fetch_overlap is False
+
+
+@pytest.mark.parametrize("ahead", ["0", "1"])
+def test_split_filtered_readers_cap_filter_builds_with_or_without_read_ahead(
+        scorpus, monkeypatch, ahead):
+    """the build-slot semaphore (nova-bf's io_workers build threads) is there whenever a
+    filtered read is split, read-ahead or not"""
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, ahead)
+    src = ParquetSource(scorpus, column="embedding", prefetch=2, workers=2,
+                        filter_job=job("static")).start()
+    try:
+        assert src.reader_split and src._procs.evals == src.downloads == 2
     finally:
         src.close()

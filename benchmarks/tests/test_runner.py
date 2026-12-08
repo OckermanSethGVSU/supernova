@@ -171,6 +171,33 @@ def test_pick_of_a_searches_limited_entry_goes_into_those_searches_only(tmp_path
     assert line.endswith("chosen_from: sweeps/sw/20990101T000000Z_abc}"), line
 
 
+def test_pick_of_read_ahead_swept_in_some_searches_says_so(tmp_path, capsys):
+    """io.read_ahead is experiment-level: a winner that swept it only in some searches prints
+    it as io: with a note naming the searches it was measured in; unrestricted, no note"""
+    res, d, exp, variants = _sweep_dir(tmp_path)
+    for v, ra in (("c-x-1", "on"), ("c-x-2", "off")):
+        exp["systems"][v]["io"] = {"read_ahead": ra}
+    json.dump(exp, open(os.path.join(d, "experiment.json"), "w"))
+    for v, ra in zip(variants, ("on", "off")):
+        v.update(setting={"io.read_ahead": ra}, searches=["s"], base_values={})
+    sw = json.load(open(os.path.join(d, "sweep.json")))
+    json.dump({**sw, "variants": variants}, open(os.path.join(d, "sweep.json"), "w"))
+    runner.sweep_table(d, exp, variants)
+    capsys.readouterr()
+    assert runner.pick(d, res) == 0
+    out = capsys.readouterr().out
+    assert "io: {read_ahead: on}" in out
+    assert "io.read_ahead was measured only in ['s']" in out
+    for v in variants:
+        v.pop("searches"), v.pop("base_values")
+    json.dump({**sw, "variants": variants}, open(os.path.join(d, "sweep.json"), "w"))
+    runner.sweep_table(d, exp, variants)
+    capsys.readouterr()
+    assert runner.pick(d, res) == 0
+    out = capsys.readouterr().out
+    assert "io: {read_ahead: on}" in out and "measured only in" not in out
+
+
 def test_local_dirty_status_covers_novabf_and_textscan(monkeypatch):
     """the manifest's dirty check asks git about python/nova-bf (and textscan for
     filtered), not only benchmarks."""

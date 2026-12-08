@@ -178,6 +178,27 @@ def test_per_query_filter_end_to_end(tmp_path, data, mode):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("overlap", ["0", "1"])
+def test_a_read_ahead_filtered_run_is_exact_and_records_its_knobs(tmp_path, data, monkeypatch,
+                                                                  overlap):
+    """read-ahead on (the filter split's layout, the permit back as the downloads land, the
+    filter builds capped): the same top-k, and the row records both knobs and where the
+    filter columns' fetch time went"""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", overlap)
+    root, corpus, qpath, payloads, vecs, q, xq = data
+    rows, res = run_cli(tmp_path, data, write_filter(root, "per_query"), "masked", "bitmap")
+    same_topk(res["I"], reference("per_query", payloads, vecs, q, xq))
+    r = rows[-1]
+    assert r["verified"] == "ok"
+    assert (r["io_read_ahead"], r["io_read_ahead_setting"], r["rust_fetch_overlap"]) == (
+        "True", "True", str(overlap == "1"))
+    assert (r["downloads"], r["readers"], r["window"]) == ("2", "3", "4")
+    assert float(r["payload_read_s"]) + float(r["payload_overlap_s"]) > 0
+    assert float(r["filter_eval_wait_s"]) >= 0
+
+
+@pytest.mark.slow
 def test_filter_config_and_search(tmp_path, data, monkeypatch):
     """--filter-config / --filter-search read a nova-bf config: the search's
     filter and rows, corpus / queries date_fields, ${VAR:-default} expansion."""

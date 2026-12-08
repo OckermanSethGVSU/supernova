@@ -15,11 +15,13 @@ import statistics
 import subprocess
 import sys
 import time
+import types
 import warnings
 
 import numpy as np
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+
 import pytest
 
 import make_dummy
@@ -484,27 +486,231 @@ def test_reader_processes_make_their_clients_with_reader_threads(corpus):
     with ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native",
                        read_fn=readhooks.client_threads_probe).start() as src:
         infos = [b.info for b in src]
-    assert infos and all(i["client_threads"] == sources.READER_CLIENT_THREADS for i in infos)
+        file_bytes = sources.reader_file_bytes(src.footers.values())
+    assert infos and all(i["client_threads"] == sources.reader_tokio_threads(2, 2)[0]
+                         for i in infos)
     assert sources._CLIENT_THREADS is None     # the parent keeps rust_fetch's default
-    # native decodes get each reader's Arrow decode share and its share of the backlog
-    assert all(i["client_decode"] == sources.reader_decode_settings(i["pa_cpu"], 2)
+    # native decodes get nova-bf's decode threads and each reader's backlog, sized by the
+    # largest file's column
+    want = [{k: v for k, v in d.items() if k != "threads"}
+            for d in sources.reader_client_settings(2, file_bytes=file_bytes, downloads=2)]
+    assert all(i["client_decode"] in want for i in infos)
+    assert all(i["client_decode"]["decode_backlog_bytes"] >= min(file_bytes, 1 << 30)
                for i in infos)
     assert sources._CLIENT_DECODE == {}
 
 
 def test_reader_decode_settings_split_the_machine():
+    """each process's backlog is at least its share of nova-bf's one backlog (1 GiB) and at
+    least what one reader could fill of it (the whole backlog, or its file when smaller)"""
     s = sources.reader_decode_settings
-    assert s(4, 8) == {"decode_threads": 4, "decode_backlog_bytes": 256 << 20}
+    small, big = 8 << 20, 5 << 30
+    assert s(4, 8, file_bytes=small) == {"decode_threads": 4, "decode_backlog_bytes": 128 << 20}
+    assert s(4, 8, file_bytes=300 << 20) == {"decode_threads": 4,
+                                             "decode_backlog_bytes": 300 << 20}
+    assert s(4, 8, file_bytes=big)["decode_backlog_bytes"] == 1 << 30
     assert s(16, 1) == {"decode_threads": 16, "decode_backlog_bytes": 1 << 30}
-    assert s(0, 2) == {"decode_threads": 1, "decode_backlog_bytes": 512 << 20}
+    assert s(0, 2, file_bytes=small) == {"decode_threads": 1, "decode_backlog_bytes": 512 << 20}
+    # unknown file size: the whole backlog
+    assert s(1, 64)["decode_backlog_bytes"] == sources.NATIVE_BACKLOG_BYTES
+    for procs in (1, 3, 7, 16, 64):
+        for fb in (1, small, 300 << 20, big, None):
+            got = s(1, procs, file_bytes=fb)["decode_backlog_bytes"]
+            assert procs * got >= sources.NATIVE_BACKLOG_BYTES - procs  # >= the even split
+            assert got >= min(sources.NATIVE_BACKLOG_BYTES, fb or sources.NATIVE_BACKLOG_BYTES)
+            assert got <= sources.NATIVE_BACKLOG_BYTES
+    assert s(1, 10 ** 7, file_bytes=1)["decode_backlog_bytes"] == \
+        sources.NATIVE_BACKLOG_MIN_BYTES
+
+
+_RF_ENV = ("NOVA_BF_RUST_FETCH_THREADS", "NOVA_BF_RUST_FETCH_DECODE_THREADS",
+           "NOVA_BF_RUST_FETCH_BACKLOG_MIB", "NOVA_BF_RUST_FETCH_STAGING_MIB",
+           "NOVA_BF_RUST_FETCH_CHUNKS", sources.READER_CLIENT_THREADS_ENV)
+
+
+@pytest.mark.parametrize("env", [{}, {"NOVA_BF_RUST_FETCH_THREADS": "6",
+                                      "NOVA_BF_RUST_FETCH_DECODE_THREADS": "11"},
+                                 {"NOVA_BF_RUST_FETCH_THREADS": "40",
+                                  "NOVA_BF_RUST_FETCH_DECODE_THREADS": "3"}])
+@pytest.mark.parametrize("cpus", [1, 2, 4, 8, 16, 32, 64, 192])
+@pytest.mark.parametrize("layout", ["plain", "read_ahead", "split"])
+@pytest.mark.parametrize("in_flight", [1, 3, 4, 32])
+def test_each_reader_process_gets_at_least_novabfs(monkeypatch, env, cpus, layout, in_flight):
+    """every reader process decodes on nova-bf's one Client's whole decode thread count (one
+    file can use all of them in nova-bf), has at least nova-bf's tokio threads over its
+    concurrent downloads, and the processes together have at least nova-bf's tokio
+    threads; for every layout (read-ahead's second reader per download, the filtered
+    split's extra processes) and with the environment overrides"""
+    from nova_bf import io as nbio
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(nbio, "_usable_cpus", lambda: cpus)
+    monkeypatch.setitem(nbio._NATIVE_CFG, "threads", None)
+    monkeypatch.setitem(nbio._NATIVE_CFG, "decode_threads", None)
+    dec, tok = nbio._native_decode_threads(), nbio._native_threads()
+    assert (sources.novabf_decode_threads(cpus), sources.novabf_client_threads(cpus)) == \
+        (dec, tok)
+    downloads, procs, _ = sources.reader_layout(
+        in_flight, in_flight, 1000, split=layout == "split", read_ahead=layout == "read_ahead")
+    s = sources.reader_client_settings(procs, cpus=cpus, downloads=downloads)
+    assert len(s) == procs
+    assert all(x["decode_threads"] == dec for x in s)
+    assert all(x["threads"] >= max(sources.READER_CLIENT_THREADS, -(-tok // downloads))
+               for x in s)
+    assert sum(x["threads"] for x in s) >= tok
+    assert sources.reader_decode_threads(procs, cpus) == [dec] * procs
+    assert sources.reader_tokio_threads(procs, downloads, cpus) == [x["threads"] for x in s]
+
+
+def test_reader_tokio_floor_override(monkeypatch):
+    """$BENCH_READER_CLIENT_THREADS raises the floor only: never below nova-bf's share"""
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, "1")
+    assert sources.reader_tokio_threads(4, 4, cpus=32) == [4] * 4      # ceil(16 / 4)
+    assert sources.reader_tokio_threads(64, 32, cpus=32) == [1] * 64   # ceil(16 / 32)
+    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, "6")
+    assert sources.reader_tokio_threads(8, 4, cpus=32) == [6] * 8
+
+
+@pytest.mark.parametrize("chunks", [None, "1", "3", "20", "bad"])
+def test_chunks_override_reaches_staging_need_and_guard(monkeypatch, chunks):
+    """NOVA_BF_RUST_FETCH_CHUNKS sets the harness's chunks in flight as it sets nova-bf's:
+    the reads, the staging need (nova-bf's own formula for one reader) and the guard's
+    transient"""
+    from nova_bf import io as nbio
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    if chunks is not None:
+        monkeypatch.setenv("NOVA_BF_RUST_FETCH_CHUNKS", chunks)
+    want = nbio._env_int("NOVA_BF_RUST_FETCH_CHUNKS", nbio._NATIVE_CFG["chunks"])
+    assert sources.native_chunks_in_flight() == want
+    chunk, groups = 8 << 20, 40
+    dec = {"decode_threads": 2, "decode_backlog_bytes": 1}
+    monkeypatch.setitem(nbio._NATIVE_READERS, "io_workers", 1)
+    monkeypatch.setitem(nbio._NATIVE_CFG, "backlog_mib", 0)
+    monkeypatch.setattr(nbio, "_native_decode_threads", lambda: 2)
+    need = sources.native_staging_need(chunk, groups, dec)
+    assert need == nbio._staging_cap_bytes(chunk, groups, want) == (want + 1 + 2) * chunk
+    foot = sources.Footer(groups * 1000, groups, groups * chunk, 1024, "halffloat", 16,
+                          1000, "list", "UNCOMPRESSED", max_chunk_bytes=chunk)
+    assert sources.native_dense_read_transient(foot, dec) == (want + 2 + 1) * chunk
+
+
+@pytest.mark.parametrize("staging_mib", [None, "0", "96"])
+@pytest.mark.parametrize("procs", [1, 8, 64])
+def test_reader_staging_cap_covers_its_own_chunks(monkeypatch, staging_mib, procs):
+    """each reader process's staging cap, once a read raised it, is at least what nova-bf's
+    auto cap gives one reader with the same backlog and decode threads, whatever the
+    explicit NOVA_BF_RUST_FETCH_STAGING_MIB share (which can be smaller than one chunk)"""
+    from nova_bf import io as nbio
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    if staging_mib is not None:
+        monkeypatch.setenv("NOVA_BF_RUST_FETCH_STAGING_MIB", staging_mib)
+    chunk, groups = 40 << 20, 12
+    dec = sources.reader_client_settings(procs, cpus=32, file_bytes=chunk * groups)[0]
+    if staging_mib is not None:
+        assert dec["staging_pool_bytes"] == (int(staging_mib) << 20) // procs
+    need = sources.native_staging_need(chunk, groups, dec)
+    # nova-bf's own formula for one reader, with this process's backlog and decode threads
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_STAGING_MIB", raising=False)
+    monkeypatch.setitem(nbio._NATIVE_READERS, "io_workers", 1)
+    monkeypatch.setitem(nbio._NATIVE_CFG, "backlog_mib", dec["decode_backlog_bytes"] >> 20)
+    monkeypatch.setitem(nbio._NATIVE_CFG, "decode_threads", dec["decode_threads"])
+    assert need == nbio._staging_cap_bytes(chunk, groups, sources.NATIVE_CHUNKS_IN_FLIGHT)
+    assert need >= chunk and sources.native_staging_cap(chunk, groups, dec) >= need
+
+    class Client:
+        cap = dec.get("staging_pool_bytes", sources.NATIVE_STAGING_POOL_BYTES)
+
+        def raise_staging_pool_bytes(self, n):
+            self.cap = max(self.cap, n)
+            return self.cap
+    plan = types.SimpleNamespace(max_chunk_bytes=chunk)
+    monkeypatch.setattr(sources, "_CLIENT_DECODE", dict(dec))
+    c = Client()
+    sources.native_raise_staging(c, plan, groups)
+    assert c.cap == sources.native_staging_cap(chunk, groups, dec) >= need
+
+
+def test_reader_backlog_guard_charges_it(monkeypatch):
+    """the guard's per-process charge follows the new backlog: with a backlog that holds the
+    whole file, a 64-process run is charged every row group of the file per process (where
+    the even 1/64 split held one chunk waiting); the charge also covers the staging the
+    raised cap retains"""
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    chunk, groups = 16 << 20, 24
+    foot = sources.Footer(groups * 10_000, groups, groups * chunk, 1024, "halffloat", 16,
+                          10_000, "list", "SNAPPY", max_chunk_bytes=chunk)
+    dec = sources.reader_client_settings(64, cpus=32, file_bytes=foot.column_bytes)[0]
+    assert dec["decode_backlog_bytes"] == groups * chunk
+    old = dict(dec, decode_backlog_bytes=(1 << 30) // 64)
+    scratch = 1 * min(10_000 * 1024 * 2, sources.NATIVE_DECODE_SCRATCH_BYTES)
+    assert dec["decode_threads"] == 16
+    assert sources.native_dense_read_transient(foot, dec) == groups * chunk + 16 * scratch
+    old = dict(old, decode_threads=1)
+    assert sources.native_dense_read_transient(foot, old) == \
+        (8 + 1 + 1) * chunk + scratch
+    # retained staging (the non-overlapped columns' case) never exceeds what is charged
+    assert sources.native_staging_cap(chunk, groups, dec) >= groups * chunk
+    off = sources.native_dense_read_transient(foot, dec, ("text",), overlap=False)
+    assert off >= sources.native_dense_read_transient(foot, dec)
+
+
+def test_reader_thread_totals(corpus):
+    """the records' totals over the reader processes: rust_fetch tokio threads (each
+    process has its own Client, with a download's share of nova-bf's) and decode threads
+    (nova-bf's count in every process)"""
+    with ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native") as src:
+        total, per = src.client_threads()
+        assert per == sources.reader_tokio_threads(src.readers, src.downloads)
+        assert total == sum(per) >= sources.novabf_client_threads()
+        dtot, dper = src.decode_threads()
+        assert dper == [sources.novabf_decode_threads()] * src.readers
+        assert dtot == sum(dper)
+    inline = ParquetSource(corpus[0], prefetch=0, read_mode="native")
+    assert inline.client_threads() == (None, None)
+
+
+def test_rust_fetch_overrides_reach_both_sides(monkeypatch):
+    """NOVA_BF_RUST_FETCH_{DECODE_THREADS,THREADS,BACKLOG_MIB,STAGING_MIB}: nova-bf's Client
+    takes them as they are; each harness process decodes on the whole decode count, has
+    the tokio threads over its downloads (at least two), and takes its share of the
+    staging cap"""
+    from nova_bf import io as nbio
+    for k, v in zip(_RF_ENV, ("6", "11", "256", "96")):
+        monkeypatch.setenv(k, v)
+    s = sources.reader_client_settings(4, cpus=32, downloads=4)
+    assert all(x["decode_threads"] == nbio._native_decode_threads() == 11 for x in s)
+    assert all(x["threads"] == 2 for x in s) and nbio._native_threads() == 6
+    assert all(x["threads"] == 6 for x in sources.reader_client_settings(4, cpus=32,
+                                                                         downloads=1))
+    # the backlog: each at least its share of nova-bf's, here the whole of it (file unknown)
+    assert nbio._backlog_mib() << 20 == 256 << 20
+    assert all(x["decode_backlog_bytes"] == 256 << 20 for x in s)
+    assert all(x["decode_backlog_bytes"] == 64 << 20
+               for x in sources.reader_client_settings(4, cpus=32, file_bytes=1))
+    assert sum(x["staging_pool_bytes"] for x in s) == nbio._staging_mib() << 20 == 96 << 20
+    # unset: no staging entry (rust_fetch's default staging cap) and nova-bf's auto
+    # threads; a bad value falls back to the default, as nova-bf
+    for k in _RF_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "zero")
+    s = sources.reader_client_settings(2, cpus=32, downloads=2)
+    assert all("staging_pool_bytes" not in x and x["threads"] == 8 for x in s)
+    assert all(x["decode_threads"] == 16 == sources.novabf_decode_threads(32) for x in s)
 
 
 def test_reader_thread_override_reaches_reader_processes(corpus, monkeypatch):
-    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, "8")
+    monkeypatch.setenv(sources.READER_CLIENT_THREADS_ENV, "40")   # above nova-bf's share
     with ParquetSource(corpus[0], prefetch=2, workers=2, read_mode="native",
                        read_fn=readhooks.client_threads_probe).start() as src:
         infos = [b.info for b in src]
-    assert infos and all(i["client_threads"] == 8 for i in infos)
+    assert infos and all(i["client_threads"] == 40 for i in infos)
 
 
 @pytest.mark.parametrize("raw", ["0", "-2", "two", "1.5"])

@@ -845,6 +845,68 @@ def test_window_per_reader_is_validated(tmp_path):
     assert r["io"] == {"window_per_reader": 2}
 
 
+def test_read_ahead_is_validated_and_experiment_level_only():
+    for bad in ("maybe", "1", "2"):
+        with pytest.raises(E.ExperimentError, match="io.read_ahead"):
+            _exp("dense_coyo", [f"io.read_ahead={bad}"])
+    # bare YAML on / off arrive as booleans
+    assert _exp("dense_coyo", ["io.read_ahead=on"])["io"]["read_ahead"] == "on"
+    assert _exp("dense_coyo", ["io.read_ahead=off"])["io"]["read_ahead"] == "off"
+    # one system may not read differently from the others
+    with pytest.raises(SB.SystemError_, match="experiment-level only"):
+        SB.resolve("f", {"system": "faiss", "io": {"read_ahead": "on"}})
+    with pytest.raises(SB.SystemError_, match="experiment-level only"):
+        SB.resolve("f", {"system": "faiss", "per_search": {"s": {"io": {"read_ahead": "on"}}}})
+
+
+@pytest.mark.parametrize("setting,env,want", [("on", "0", True), ("off", "1", False),
+                                              ("auto", "0", "auto")])
+def test_read_ahead_reaches_every_leg_over_the_job_env_and_novabf_params(
+        tmp_path, monkeypatch, setting, env, want):
+    """io.read_ahead sets NOVA_BF_IO_READ_AHEAD in every leg, so a stray job value and
+    nova-bf's params.io_read_ahead lose to it, and both readers resolve the same setting"""
+    from bench.data import sources
+    from nova_bf import compute
+    exp = _exp("dense_coyo", [f"io.read_ahead={setting}"])
+    monkeypatch.setenv(SB.READ_AHEAD_ENV, env)   # a stray value in the job's environment
+    monkeypatch.setitem(compute._READ_AHEAD_CFG, "setting", not want if want != "auto" else False)
+    for name in ("novabf", "faiss", "cuvs"):
+        spec = L.plan(exp, exp["searches"][0]["name"], name, 1, str(tmp_path / "run"), dev=True)
+        assert spec["read_ahead"] == setting
+        monkeypatch.setenv(SB.READ_AHEAD_ENV, {**os.environ, **spec["env_add"]}[SB.READ_AHEAD_ENV])
+        assert sources.read_ahead_setting() == want
+        assert compute.io_read_ahead_setting() == want
+        monkeypatch.setenv(SB.READ_AHEAD_ENV, env)
+
+
+@pytest.mark.parametrize("given", [None, "TODO: tune"])
+def test_unset_read_ahead_sets_auto_in_every_leg_over_novabf_params(tmp_path, monkeypatch,
+                                                                     given):
+    """io.read_ahead unset (or a TODO placeholder): every leg still sets
+    NOVA_BF_IO_READ_AHEAD=auto and NOVA_BF_RUST_FETCH_OVERLAP=auto, so a nova-bf config's
+    params.io_read_ahead / params.rust_fetch_overlap cannot resolve differently from the
+    harness's readers"""
+    from bench.data import sources
+    from nova_bf import compute, io as nbio
+    exp = _exp("dense_coyo")
+    assert "read_ahead" not in exp["io"]
+    if given:
+        exp["io"]["read_ahead"] = given
+    monkeypatch.setitem(compute._READ_AHEAD_CFG, "setting", False)   # the config's own values
+    monkeypatch.setitem(nbio._NATIVE_CFG, "overlap", True)
+    for name in ("novabf", "faiss"):
+        spec = L.plan(exp, exp["searches"][0]["name"], name, 1, str(tmp_path / "run"), dev=True)
+        assert spec["env_add"][SB.READ_AHEAD_ENV] == "auto"
+        assert spec["env_add"][SB.OVERLAP_ENV] == "auto"
+        # the record's read_ahead: the effective auto, unset or a placeholder (never the TODO text)
+        assert spec["read_ahead"] == "auto"
+        for k in (SB.READ_AHEAD_ENV, SB.OVERLAP_ENV):
+            monkeypatch.setenv(k, spec["env_add"][k])
+        assert compute.io_read_ahead_setting() == sources.read_ahead_setting() == "auto"
+        assert nbio.rust_fetch_overlap_setting() == sources.native_overlap_setting() == "auto"
+        assert nbio.rust_fetch_overlap_enabled(False) is sources.native_overlap_for(False) is False
+
+
 def test_the_novabf_sparse_batch_knob_reaches_its_config_variable(tmp_path):
     """sparse_batch -> $NOVABF_SPARSE_BATCH (the sparse config's sparse_batch_size), set only
     when the knob is; a non-positive or non-integer value is refused."""

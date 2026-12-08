@@ -68,6 +68,25 @@ def harness_window(io: dict) -> int:
     return io.get("window_per_reader", 1) * io["files_in_flight"]
 
 
+def leg_read_ahead(exp: dict, sysr: dict):
+    """io.read_ahead as the leg runs it: the experiment's value, "auto" when unset or a TODO
+    placeholder (what the readers then resolve from)."""
+    ra = (leg_io(exp, sysr) or {}).get("read_ahead")
+    return "auto" if ra is None or (isinstance(ra, str) and "TODO" in ra) else ra
+
+
+def read_ahead_env(exp: dict, sysr: dict) -> dict:
+    """The leg's read knobs, set in every leg of any kind: NOVA_BF_IO_READ_AHEAD from
+    io.read_ahead, auto when unset or still a TODO placeholder (a tune is how placeholders get
+    filled; `bench run` refuses them), and NOVA_BF_RUST_FETCH_OVERLAP auto. nova-bf and the
+    harness readers resolve both from these variables, which take precedence over nova-bf's
+    params.io_read_ahead / params.rust_fetch_overlap and any value in the job's environment,
+    so the two systems always resolve them alike."""
+    ra = leg_read_ahead(exp, sysr)
+    return {systems_base.READ_AHEAD_ENV: systems_base.READ_AHEAD_VALUES[ra],
+            systems_base.OVERLAP_ENV: "auto"}
+
+
 def corpus_url(c: dict) -> str:
     """The harness's --corpus for an experiment's `corpus:`: private paths filled in, ~
     expanded, and `?region=` for an s3:// path when the experiment names one (a local
@@ -245,6 +264,7 @@ def plan(exp: dict, search_name: str | None, system: str, rnd: int | None, run_d
     tg = timing.e2e_tag(system) if e2e else timing.tag(search_name, system, rnd)
     py = engine_python or os.environ.get("BENCH_ENGINE_PYTHON") or sys.executable
     env_add = timing.leg_env(exp)
+    env_add.update(read_ahead_env(exp, sysr))
     legs = os.path.join(run_dir, "legs")
     if sysr["kind"] == "harness":
         argv = [py, HARNESS_CLI, *harness_args(exp, search, sysr, run_dir, tg)]
@@ -273,7 +293,8 @@ def plan(exp: dict, search_name: str | None, system: str, rnd: int | None, run_d
     return LegSpec(tag=tg, kind=sysr["kind"], system=system, search=search_name, round=rnd,
                    e2e=e2e, argv=argv, env_add=env_add, cwd=CB, log=log, outputs=outputs,
                    knobs=sysr["knobs"], preset=sysr["preset"], system_kind=sysr["system"],
-                   chosen_from=sysr.get("chosen_from"))
+                   chosen_from=sysr.get("chosen_from"),
+                   read_ahead=leg_read_ahead(exp, sysr))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1021,6 +1042,10 @@ def _write_record(exp, spec, run_dir, failures, res, run, rss, wall, dev, e2e, c
         "search": spec["search"], "system": spec["system"], "round": spec["round"],
         "e2e": spec["e2e"], "kind": spec["kind"], "system_kind": spec["system_kind"],
         "preset": spec["preset"], "knobs": spec["knobs"], "chosen_from": spec["chosen_from"],
+        # io.read_ahead as the leg ran it (the experiment's value, "auto" when unset or a TODO
+        # placeholder); the readers' resolved value is in their rows (io_read_ahead,
+        # io_read_ahead_setting)
+        "read_ahead": spec.get("read_ahead"),
         "ok": not failures, "failures": failures,
         "timed_seconds": res.get("timed_seconds") if not failures else None,
         "footer_read_s": res.get("footer_read_s"),

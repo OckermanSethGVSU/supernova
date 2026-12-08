@@ -31,9 +31,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from bench.data.sources import (MAX_PREFETCH, NATIVE_CONCURRENCY, NATIVE_PART_BYTES, RANGE_SCOPES,
-                          READ_MODES, native_import, native_url, InMemorySource, ParquetSource,
+                          READ_MODES, native_import, native_overlap_for, native_url, InMemorySource, ParquetSource,
                           choose_read_mode, configure_arrow_pools, default_workers, list_parquet,
-                          pool_split_str, read_footer, rss_bytes, usable_cpu_count)
+                          pool_split_str, read_footer, rss_bytes,
+                          usable_cpu_count)
 from bench.data.filters import setup as filter_setup
 from bench.data.formats import multivector as multivec
 from bench.data.formats import sparse
@@ -451,7 +452,9 @@ def parse_args(argv=None):
                          "downloads, N + ceil(N/2) reader processes (at most one per "
                          "file), max(--prefetch, 2N) files in flight; with files <= N "
                          "there is nothing to overlap and the layout is the unsplit one "
-                         "(recorded as downloads / readers / window)")
+                         "(recorded as downloads / readers / window). It also turns "
+                         "read-ahead (NOVA_BF_IO_READ_AHEAD) off: one reader process per "
+                         "download, recorded as io_read_ahead false with the reason")
     args = ap.parse_args(argv)
     if args.k < 1:
         ap.error("--k must be >= 1")
@@ -974,7 +977,8 @@ def _main(argv=None):
         elif is_mv:
             guards.mv_verify_memory_guard(args, files, footers, xq, host_dtype)
         else:
-            guards.verify_memory_guard(args, files, footers, d, nq, host_dtype)
+            guards.verify_memory_guard(args, files, footers, d, nq, host_dtype,
+                                       columns=fjob.fields if args.filter_config else ())
 
     backend = make_backend(args, dtype)
     if args.backend == "cuvs":
@@ -1061,6 +1065,12 @@ def _main(argv=None):
             # compile CuPy's merge kernels untimed, before the first pass
             setup_s += backend.warm_merge()
         reader_pools = getattr(source, "reader_pa_threads_effective", (None, None))
+        decode_threads = (source.decode_threads() if hasattr(source, "decode_threads")
+                          else (None, None))
+        client_threads = (source.client_threads() if hasattr(source, "client_threads")
+                          else (None, None))
+        client_decode = (source.client_decode() if hasattr(source, "client_decode")
+                         else None)
         prov = provenance.provenance(args, backend)
         base = {
             "regime": args.regime, "backend": backend.name, "engine": backend.engine,
@@ -1078,6 +1088,20 @@ def _main(argv=None):
             # the split: readers and prefetch
             "downloads": source.downloads if args.prefetch else 0,
             "window": source.window if args.prefetch else 0,
+            # read-ahead as the readers resolved it and the filter columns' overlap (both
+            # read from the environment, as nova-bf reads them); n/a inline
+            "io_read_ahead": bool(getattr(source, "read_ahead", False)) if args.prefetch else "n/a",
+            "io_read_ahead_setting": getattr(source, "read_ahead_setting", "n/a") if args.prefetch else "n/a",
+            "io_read_ahead_why": getattr(source, "read_ahead_why", "n/a") if args.prefetch else "n/a",
+            # effective: off in arrow read mode, off for a sparse / multivector read and
+            # with no filter columns, whatever the variable says; inline there is no
+            # read-ahead, so only an explicit setting turns it on
+            "rust_fetch_overlap": source.rust_fetch_overlap if args.prefetch else (
+                getattr(source, "read_mode_effective", None) == "native"
+                and getattr(source, "codec", None) is None
+                and getattr(source, "filter_job", None) is not None
+                and bool(list(source.filter_job.fields))
+                and native_overlap_for(False)),
             # process (prefetch > 0) or inline (prefetch 0)
             "reader": source.reader,
             # split for reader processes; n/a for the inline reader
@@ -1086,6 +1110,24 @@ def _main(argv=None):
             # pool_split_str's <readers>x<threads> form ("1x3+2x2")
             "reader_pa_cpu_threads": results_io._blank(pool_split_str(reader_pools[0])),
             "reader_pa_io_threads": results_io._blank(pool_split_str(reader_pools[1])),
+            # rust_fetch decode and tokio threads: the totals over the reader processes
+            # are in the block below; each process's own (decode: nova-bf's whole count;
+            # tokio: at least a download's share of nova-bf's, sources.reader_client_settings)
+            "rust_fetch_decode_threads": results_io._blank(decode_threads[0]),
+            "reader_rust_fetch_decode_threads": results_io._blank(
+                pool_split_str(decode_threads[1])),
+            "reader_rust_fetch_client_threads": results_io._blank(
+                pool_split_str(client_threads[1])),
+            # totals over the reader processes (each has its own Client and Arrow pools, so
+            # at least one thread of each) and each process's decode backlog
+            "rust_fetch_client_threads": results_io._blank(client_threads[0]),
+            "reader_pa_cpu_threads_total": results_io._blank(
+                sum(reader_pools[0]) if reader_pools[0] else None),
+            "reader_pa_io_threads_total": results_io._blank(
+                sum(reader_pools[1]) if reader_pools[1] else None),
+            "reader_rust_fetch_backlog_mib": results_io._blank(
+                round(client_decode["decode_backlog_bytes"] / 2**20, 3)
+                if client_decode else None),
             "vectors_mem_limit": 0,
             "temp_mem": "n/a" if args.backend == "cuvs" or is_sparse or is_mv else
                         "default" if args.temp_mem is None else args.temp_mem,

@@ -28,8 +28,22 @@ CSV_FIELDS = [
     "regime", "backend", "engine", "engine_version", "queries_mode", "nq", "k", "metric",
     "modality", "d", "n_files", "max_files",
     "rows", "rows_per_file", "gpu_blocks", "nnz", "nnz_kept", "tokens", "prefetch", "workers", "readers", "reader", "reader_pool",
-    "downloads", "window", "reader_pa_cpu_threads",
-    "reader_pa_io_threads", "vectors_mem_limit", "temp_mem",
+    "downloads", "window",
+    # Effective read-ahead, its configured setting and resolution reason,
+    # and filter-column overlap. Blank for inline readers.
+    "io_read_ahead", "io_read_ahead_setting", "io_read_ahead_why", "rust_fetch_overlap",
+    "reader_pa_cpu_threads",
+    "reader_pa_io_threads",
+    # Total and per-process rust_fetch decode threads, followed by
+    # per-process Tokio threads. Each process receives at least the
+    # resources available to one nova-bf reader.
+    "rust_fetch_decode_threads", "reader_rust_fetch_decode_threads",
+    "reader_rust_fetch_client_threads",
+    # Aggregate Tokio and Arrow thread counts across reader processes,
+    # and per-process decode backlog (MiB). Blank for inline readers.
+    "rust_fetch_client_threads", "reader_pa_cpu_threads_total", "reader_pa_io_threads_total",
+    "reader_rust_fetch_backlog_mib",
+    "vectors_mem_limit", "temp_mem",
     "rmm_pool", "cuvs_merge", "cuvs_sync", "sparse_batches", "spare_mode", "spare_events", "sparse_project", "pylate_mode",
     "pylate_batches", "pylate_rerank_results", "omp_threads", "pa_cpu_threads", "pa_io_threads",
     "read_mode",
@@ -64,13 +78,18 @@ CSV_FIELDS = [
     "cuvs_version", "libcuvs", "libcuvs_sha256", "cuvs_patches",
     "gpu_state", "thread_libs", "openmp_runtimes", "thread_env", "cuda_env",
     # --filter-config (bench/data/filters/): the filter and how it was applied. Reader side:
-    # filter_*_s and payload_read_s, summed over files in reader wall time (filter_compact_s
+    # filter_*_s and payload_read_s (the filter columns' read time left after the vector read:
+    # their fetch runs beside it unless NOVA_BF_RUST_FETCH_OVERLAP=0), summed over files in
+    # reader wall time (filter_compact_s
     # is gather / union's compaction in the reader). Consumer side: filter_handoff_s, inside
     # engine_call. Counts are summed over files.
     "filter", "filter_mode", "filter_kind", "filter_skip", "filter_compact", "filter_threads",
     "query_rows", "filter_text_impl", "duckdb_version",
     "filter_s", "filter_eval_s", "filter_dedup_s", "filter_compact_s", "filter_publish_s",
     "payload_read_s",
+    # the filter columns' fetch time hidden under the vector read (overlap on), and a
+    # reader's wait for a filter-build slot (read-ahead on)
+    "payload_overlap_s", "filter_eval_wait_s",
     # filter_eval_s broken down by DuckFilter stage (filters.reader.FILTER_STAGES)
     "filter_prep_s", "filter_sql_s", "filter_text_s", "filter_combine_s",
     # filter_sql_s / filter_text_s split into time inside DuckDB (statement + Arrow export)

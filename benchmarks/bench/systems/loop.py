@@ -566,6 +566,8 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
             "filter_overflow_bytes": int(st.get("filter_overflow_bytes", 0)),
             "filter_publish_s": st.get("filter_publish", 0.0),
             "payload_read_s": st.get("payload_read", 0.0),
+            "payload_overlap_s": st.get("payload_overlap", 0.0),
+            "filter_eval_wait_s": st.get("filter_eval_wait", 0.0),
             "filter_mask_overflows": int(st.get("filter_mask_overflows", 0)),
             "filter_handoff_s": fst.get("filter_handoff", 0.0),
             **{c: int(fst.get(c, 0)) for c in ("filter_blocks", "filter_rows_kept",

@@ -19,7 +19,9 @@ nova-bf tuning:
 
 Each setting performs a warmup followed by timed passes in seeded random
 order. Reports throughput, per-file phase timings, and pipeline bottlenecks.
-Throughput is calculated using compressed vector and filter-column sizes.
+Throughput is calculated using compressed vector and filter-column sizes,
+over each pass's steady window as in io_tune (no window: blank, never
+ranked; the floor's ceiling is a steady rate too).
 
 Recommends the lowest-cost setting that meets the io_tune throughput target
 for each harness variant and nova-bf search.
@@ -28,28 +30,23 @@ Settings run in memory-capped cgroups to isolate out-of-memory failures.
 If containment is unavailable, a warning is issued and the reader's
 memory checks are used instead.
 
-Outputs: floor.csv, sweep.csv, summary.json, summary.txt, and nova-bf logs.
+Outputs: floor.csv, sweep.csv (each with its *_receipts.jsonl: every pass's
+receipts and NIC samples), summary.json, summary.txt, and nova-bf logs.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
-import csv
 import dataclasses
-import glob
 import itertools
 import json
 import os
-import pickle
 import random
 import re
-import shutil
 import signal
 import statistics
-import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -71,11 +68,11 @@ THREADS_REL = re.compile(r"auto(?:([/*])([1-9][0-9]*))?")
 # the settings of one variant, and the key of a summarised setting
 KEYS = io_tune.SETTING_KEYS + ["filter_threads"]
 # the first argument of a setting's child process (main runs one setting, see run_setting)
-CHILD_FLAG = "--setting-child"
+CHILD_FLAG = io_tune.CHILD_FLAG
 # where the ring-segment cleanup looks (a killed setting's, dead processes'): the readers'
 # shared-memory directory; tests point it at a temporary directory (the variable, or
 # $BENCH_TUNE_SHM_DIR for a tune started as a separate process)
-SHM_DIR = os.environ.get("BENCH_TUNE_SHM_DIR") or sources.SHM_DIR
+SHM_DIR = io_tune.SHM_DIR
 # the rough fixed cost of one setting (process start, imports, readers, ring), for the
 # up-front duration estimate only
 SETTING_OVERHEAD_S = 10
@@ -87,7 +84,10 @@ PHASES = [
     ("ph_vec_publish", "publish", "vectors: into the slot"),
     ("ph_fcol_fetch", "payload_fetch", "filter cols: fetch"),
     ("ph_fcol_decode", "payload_read_table", "filter cols: decode"),
-    ("ph_fcol_read", "payload_read", "filter cols: read"),
+    # the filter columns' time after the vector read ended (all of it when they are read
+    # after it; with NOVA_BF_RUST_FETCH_OVERLAP on, what the overlap left exposed)
+    ("ph_fcol_read", "payload_read", "filter cols: read after vec"),
+    ("ph_fcol_hidden", "payload_overlap", "filter cols: under vec read"),
     ("ph_eval", "filter_eval", "filter eval"),
     ("ph_eval_prep", "filter_prep", "eval: prep"),
     ("ph_eval_sql", "filter_sql", "eval: sql"),
@@ -97,9 +97,16 @@ PHASES = [
     ("ph_compact", "filter_compact", "compaction"),
     ("ph_mask_publish", "filter_publish", "mask publish"),
     ("ph_permit_wait", "reader_permit_wait", "download-permit wait"),
+    # read-ahead only: a reader's wait for one of the filter-build slots (nova-bf's
+    # io_workers build threads)
+    ("ph_eval_wait", "filter_eval_wait", "filter-build wait"),
 ]
-# the phases a download holds its permit for (the read), and the filter work after it
+# the phases a download holds its permit for (the read), and the filter work after it.
+# Without read-ahead the permit is held until the block is in its slot; with it, only until
+# the file's downloads have landed (the read's tail decode is inside ph_vec_read, so this
+# over-counts the hold by that tail)
 DOWNLOAD_PHASES = ("ph_vec_plan", "ph_vec_read", "ph_fcol_read", "ph_vec_publish")
+DOWNLOAD_PHASES_READ_AHEAD = ("ph_vec_plan", "ph_vec_read", "ph_fcol_read")
 FILTER_PHASES = ("ph_eval", "ph_dedup", "ph_compact", "ph_mask_publish")
 # the phases named in the report line, with the label shown
 REPORT_PHASES = [("ph_vec_plan", "vec HEAD/footer"), ("ph_vec_read", "vec GETs+decode"),
@@ -259,17 +266,25 @@ def phase_means(stats, n_files: int) -> dict:
 def bound(t: dict) -> dict:
     """Which stage bounds a setting's rate, from its per-file phases: the downloads (each holds
     its permit through the file's read) give at most downloads / read files/s; the reader
-    processes (each also filters the file it read) at most readers / (read + filter)."""
-    read = sum(t.get(k) or 0 for k in DOWNLOAD_PHASES)
+    processes (each also filters the file it read) at most readers / (read + filter); with
+    read-ahead also the filter-build slots (downloads of them, as nova-bf's io_workers build
+    threads) at most downloads / filter. Read-ahead shortens only the permit's hold (it goes
+    back before the vectors are published into the slot), so only the download cap leaves
+    ph_vec_publish out: a reader process is busy through the publish either way."""
+    ahead = bool(t.get("read_ahead"))
+    held = sum(t.get(k) or 0 for k in (DOWNLOAD_PHASES_READ_AHEAD if ahead else DOWNLOAD_PHASES))
+    read = sum(t.get(k) or 0 for k in DOWNLOAD_PHASES)   # a reader's whole read, publish included
     flt = sum(t.get(k) or 0 for k in FILTER_PHASES)
-    dl = t["downloads"] / read if read > 0 else None
+    dl = t["downloads"] / held if held > 0 else None
     rd = t["readers"] / (read + flt) if read + flt > 0 else None
-    stage = None
-    if dl is not None and rd is not None:
-        stage = "downloads" if dl <= rd else "filter readers"
+    caps = {"downloads": dl, "filter readers": rd}
+    if ahead:
+        caps["filter builds"] = t["downloads"] / flt if flt > 0 else None
+    known = {k: v for k, v in caps.items() if v is not None}
+    stage = min(known, key=known.get) if len(known) == len(caps) else None
     named = [(k, t.get(k) or 0) for k, _ in REPORT_PHASES if k != "ph_permit_wait"]
     return {"bound": stage, "download_cap_files_per_s": dl, "reader_cap_files_per_s": rd,
-            "read_s_per_file": read, "filter_s_per_file": flt,
+            "read_s_per_file": read, "permit_s_per_file": held, "filter_s_per_file": flt,
             "largest_phase": max(named, key=lambda kv: kv[1])[0] if named else None}
 
 
@@ -301,6 +316,12 @@ def sweep_one(cfg, vs: VariantSetup, a, fs, files, footers, iface, system="harne
     label = (f"{vs.variant} prefetch {cfg['prefetch']} workers {cfg['workers']} conc "
              f"{cfg['conc']} part {cfg['part_mib']} threads {cfg['filter_threads']}")
     vec_bytes = sum(footers[r.path].column_bytes for r in files)
+    # per file: the vectors, and with them the filter columns downloaded (compressed)
+    fields = set(job.fields)
+    vbytes = {r.path: footers[r.path].column_bytes for r in files}
+    nbytes = {r.path: vbytes[r.path]
+              + sum((footers[r.path].other_columns or {}).get(c, (0, 0))[0] for c in fields)
+              for r in files}
     try:
         ring = ring_bytes(src, vs, len(files))   # information: the shared memory it maps
         t0 = time.perf_counter()
@@ -308,18 +329,26 @@ def sweep_one(cfg, vs: VariantSetup, a, fs, files, footers, iface, system="harne
         start_s = time.perf_counter() - t0
         if a.warmup_files:
             io_tune.drain(src, files, min(a.warmup_files, len(files)))  # untimed
+        knobs = io_tune.reader_knobs(src)
+        # the files the pipeline holds in flight: the steady window's k
+        k = io_tune.steady_k(src.downloads, src.window, src.read_ahead, src.readers)
         for p in range(a.passes):
             started = time.time()
-            rx0, c0, t0 = io_tune.nic_rx(iface), os.times(), time.perf_counter()
-            first = []
-            kept = io_tune.drain(src, files, None, first)
-            wall = time.perf_counter() - t0
-            c1, rx = os.times(), io_tune.nic_rx(iface) - rx0
+            with io_tune.NicTrace(iface) as nic:
+                rx0, c0 = io_tune.nic_rx(iface), os.times()
+                t0, m0 = time.perf_counter(), time.monotonic()
+                first, got = [], []
+                kept = io_tune.drain(src, files, None, first, got)
+                wall = time.perf_counter() - t0
+                c1, rx = os.times(), io_tune.nic_rx(iface) - rx0
             st = src.stats
             col_bytes = st.get("bytes") or vec_bytes
             wcpu = st.get("worker_cpu_user") + st.get("worker_cpu_sys")
+            waves = getattr(a, "steady_min_waves", None)
+            vec = io_tune.steady_window(got, k, vbytes, waves)
             row = {**cfg, **tag, "system": system, "started": started,
-                   "downloads": src.downloads, "readers": src.readers, "window": src.window,
+                   "downloads": src.downloads, "readers": src.readers,
+                   "reader_procs": src.readers, "window": src.window, **knobs,
                    "per_reader_conc": src.range_concurrency, "pass": p, "wall_s": wall,
                    "rows": int(st.get("rows")), "kept_rows": kept,
                    # the bytes a pass downloads: vectors + filter columns (compressed)
@@ -327,7 +356,8 @@ def sweep_one(cfg, vs: VariantSetup, a, fs, files, footers, iface, system="harne
                    "vector_bytes": col_bytes, "filter_col_footer_bytes": vs.filter_col_bytes,
                    "filter_col_bytes": int(st.get("payload_fetched_bytes")),
                    "GBps": (col_bytes + vs.filter_col_bytes) / wall / 1e9,
-                   "vector_GBps": col_bytes / wall / 1e9, "nic_rx_GBps": rx / wall / 1e9,
+                   "vector_GBps": vec["steady_GBps"] if vec["steady"] else None,
+                   "nic_rx_GBps": rx / wall / 1e9,
                    "files_per_s": len(files) / wall,
                    "reader_cores": wcpu / wall if wcpu else None,
                    "parent_cores": ((c1.user - c0.user) + (c1.system - c0.system)) / wall,
@@ -337,11 +367,22 @@ def sweep_one(cfg, vs: VariantSetup, a, fs, files, footers, iface, system="harne
                    "start_s": start_s, "filter_setup_s": src.filter_setup_s,
                    "first_block_s": first[0] if first else None,
                    "mem_base_GB": base_gb, "mem_peak_GB": mp.peak,
+                   # the readers' rust_fetch download counters over the pass (blank with a
+                   # build without them)
+                   **{k_: (int(v) if (v := st.as_dict().get(k_)) is not None else None)
+                      for k_ in io_tune.FETCH_STAT_KEYS},
                    **phase_means(st, len(files))}
-            out.append(row)
-            print(f"  {label}  pass {p}: {row['GBps']:6.3f} GB/s  {row['files_per_s']:6.1f} "
+            out.append(io_tune.with_steady(row, got, k, nbytes,
+                                           col_bytes + vs.filter_col_bytes, wall, waves, nic, m0))
+            print(f"  {label}  pass {p}: {io_tune._rate(row['GBps'])} GB/s"
+                  + ("" if row["steady"] else
+                     f" (NO STEADY WINDOW; whole pass {row['GBps_pass']:.3f})")
+                  + f"  {io_tune._rate(row['files_per_s'])} "
                   f"files/s  eval {row['ph_eval']:.3f} s/file  reader cores "
-                  f"{row['reader_cores'] or 0:4.1f}  mem peak {mp.peak or 0:5.1f} GB", flush=True)
+                  f"{row['reader_cores'] or 0:4.1f}  mem peak {mp.peak or 0:5.1f} GB"
+                  + io_tune.nic_note(row)
+                  + (f"  STALLS {row['fetch_stalls']}" if row.get("fetch_stalls") else ""),
+                  flush=True)
     except Exception as e:  # one bad setting must not end the sweep
         print(f"  {label}: FAILED {type(e).__name__}: {e}", flush=True)
         out.append({**cfg, **tag, "system": system, "error": f"{type(e).__name__}: {e}"})
@@ -354,143 +395,43 @@ def sweep_one(cfg, vs: VariantSetup, a, fs, files, footers, iface, system="harne
     return out
 
 
-def _json_default(o):
-    return o.item() if hasattr(o, "item") else str(o)
+# the containment helpers are io_tune's (shared by both tunes); the shared-memory directory is
+# this module's SHM_DIR, so a test pointing it elsewhere reaches every cleanup here
+_gb = io_tune._gb
+contained_extra = io_tune.contained_extra
+setting_cap = io_tune.setting_cap
+oom_error = io_tune.oom_error
 
 
 def child_main(spec_path, rows_path) -> int:
     """A setting's own process: sweep_one over the pickled setting, its rows to `rows_path`."""
-    with open(spec_path, "rb") as f:
-        d = pickle.load(f)
-    native_import()
-    rows = sweep_one(**d)
-    tmp = rows_path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(rows, f, default=_json_default)
-    os.replace(tmp, rows_path)
-    return 0
-
-
-def _gb(b):
-    return b / 2**30 if b is not None else None
-
-
-def contained_extra(cont, res, cap=None) -> dict:
-    """The containment fields every row of a setting gets: its own cap (set from MemAvailable
-    just before it started) and its cgroup's peak."""
-    if cont is None:
-        return {"contained": False}
-    cap = (res or {}).get("cap_bytes") or cap
-    return {"contained": True, "mem_cap_GiB": _gb(cap),
-            "cg_peak_GiB": _gb((res or {}).get("peak_bytes")),
-            **({"cg_remove_error": res["remove_error"]} if (res or {}).get("remove_error")
-               else {})}
-
-
-def setting_cap(a) -> int | None:
-    """The memory cap for the next setting: MemAvailable now less the margin (the same formula
-    as at detection), so what earlier settings or other work hold is not counted twice."""
-    return contain.default_cap(a.mem_margin)
+    return io_tune.child_main(spec_path, rows_path, sweep_one)
 
 
 def sweep_dead_rings() -> tuple[list[str], list[str]]:
-    """Remove the ring segments (SHM_DIR, SHM_PREFIX<pid>-...) whose creating process is gone,
-    e.g. a setting killed with its driver: (removed, could not remove). Segments of live
-    processes are left alone."""
-    removed, left = [], []
-    pat = re.compile(rf"{re.escape(sources.SHM_PREFIX)}(\d+)-")
-    for p in glob.glob(os.path.join(SHM_DIR, glob.escape(sources.SHM_PREFIX) + "*")):
-        m = pat.match(os.path.basename(p))
-        if not m or contain.pid_alive(int(m.group(1))):
-            continue
-        try:
-            os.unlink(p)
-            removed.append(p)
-        except OSError:
-            left.append(p)
-    return removed, left
-
-
-def oom_error(res) -> str:
-    peak = _gb(res.get("peak_bytes"))
-    return (f"OutOfMemory: killed at the memory cap ({_gb(res['cap_bytes']):.1f} GiB"
-            + (f"; peak {peak:.1f} GiB" if peak is not None else "") + ")")
+    """io_tune.sweep_dead_rings in SHM_DIR."""
+    return io_tune.sweep_dead_rings(SHM_DIR)
 
 
 def sweep_leftover_shm(pid) -> list[str]:
-    """Remove the ring segments a killed setting process (pid) left in SHM_DIR; returns those
-    that could not be removed."""
-    left = []
-    for p in glob.glob(os.path.join(SHM_DIR, glob.escape(f"{sources.SHM_PREFIX}{pid}-") + "*")):
-        try:
-            os.unlink(p)
-        except OSError:
-            left.append(p)
-    return left
+    """io_tune.sweep_leftover_shm in SHM_DIR."""
+    return io_tune.sweep_leftover_shm(pid, SHM_DIR)
 
 
 def run_setting(cfg, vs: VariantSetup, a, fs, files, footers, iface, cont):
     """One setting in its own process (CHILD_FLAG), inside a memory-capped cgroup when `cont`
-    is given. Returns its rows; a setting killed at the cap is one out-of-memory row (`oom`)
-    with its measured peak, a process that died otherwise one error row."""
-    base = {**cfg, **variant_tag(vs), "system": "harness"}
-    d = tempfile.mkdtemp(prefix=".setting.", dir=a.out)
-    spec, rows_path = os.path.join(d, "spec.pkl"), os.path.join(d, "rows.json")
-    with os.fdopen(os.open(spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-        pickle.dump({"cfg": cfg, "vs": vs, "a": a, "fs": fs, "files": files,
-                     "footers": footers, "iface": iface}, f)
-    argv = [sys.executable, "-m", "bench.data.io_tune_filtered", CHILD_FLAG, spec, rows_path]
-    cg, res, proc = None, None, None
+    is given (io_tune.run_child). Returns its rows; a setting killed at the cap is one
+    out-of-memory row (`oom`) with its measured peak, a process that died otherwise one error
+    row."""
     cap = setting_cap(a) if cont is not None else None
-    try:
-        if cont is not None:
-            cg = cont.cgroup(f"{vs.variant.search}-{cfg['prefetch']}-t{cfg['filter_threads']}",
-                             cap)
-            proc = cg.popen(argv, cwd=io_tune.BENCH_ROOT)
-        else:
-            proc = subprocess.Popen(argv, cwd=io_tune.BENCH_ROOT)
-        rc = proc.wait()
-    except Exception as e:  # noqa: BLE001  the setting could not start: its row says why
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        shutil.rmtree(d, ignore_errors=True)
-        return [{**base, **contained_extra(cont, None, cap),
-                 "error": f"{type(e).__name__}: {e} (the setting's process did not start)"}]
-    finally:
-        # also on an interrupt while waiting: close kills a contained setting still running
-        if cg is not None and cg.proc is not None:
-            res = cg.close()
-        elif proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
-    rows = None
-    if os.path.exists(rows_path):
-        with open(rows_path) as f:
-            rows = json.load(f)
-    shutil.rmtree(d, ignore_errors=True)
-    extra = contained_extra(cont, res, cap)
-    if res and res.get("remove_error"):
-        print(f"  WARNING: {res['remove_error']}", flush=True)
-    if rows is not None and not (res and res["oom_killed"]):
-        return [{**r, **extra} for r in rows]
-    # the process died: its readers are gone with it (the cgroup's group kill, or their own
-    # parent check), but its ring segments stay in /dev/shm until removed
-    left = sweep_leftover_shm(proc.pid)
-    if res and res["oom_killed"]:
-        msg = oom_error(res)
-        print(f"  {vs.variant} prefetch {cfg['prefetch']} threads {cfg['filter_threads']}: "
-              f"{msg}", flush=True)
-        out = [{**base, **extra, "oom": True, "error": msg}]
-    else:
-        why = (" (SIGKILL with no memory cap: possibly the kernel's out-of-memory killer)"
-               if rc == -9 and cont is None else "")
-        out = [{**base, **extra, "error": f"ChildExit: the setting's process exited {rc} "
-                                          f"without results{why}"}]
-    if left:
-        out.append({**base, **extra, "unreleased": True,
-                    "error": f"RuntimeError: still held after the kill: {', '.join(left)}"})
-    return out
+    return io_tune.run_child(
+        "bench.data.io_tune_filtered",
+        {"cfg": cfg, "vs": vs, "a": a, "fs": fs, "files": files, "footers": footers,
+         "iface": iface},
+        {**cfg, **variant_tag(vs), "system": "harness"},
+        f"{vs.variant.search}-{cfg['prefetch']}-t{cfg['filter_threads']}",
+        f"{vs.variant} prefetch {cfg['prefetch']} threads {cfg['filter_threads']}",
+        a.out, cont, cap, SHM_DIR)
 
 
 def run_novabf(search, cfg_path, fields, fbytes, points, a, files, footers, iface, cont,
@@ -507,8 +448,17 @@ def run_novabf(search, cfg_path, fields, fbytes, points, a, files, footers, ifac
         cg = (cont.cgroup(f"novabf-{search}-{io_tune.novabf_point(cfg)['readers']}", cap)
               if cont is not None else None)
         tag = {"search": search, "filter_search": search}
+        # the harness's read knobs for this search's fields: nova-bf must resolve the same
+        # (the columns' overlap, effective: auto follows read-ahead). A search without filter
+        # fields gives the harness nothing to overlap (it records the overlap off), while
+        # nova-bf may still overlap its id column: the overlap is then not compared
+        ahead = sources.resolve_read_ahead(footers[files[0].path], fields)["on"]
+        expect = {"read_ahead": ahead,
+                  "rust_fetch_overlap": sources.native_overlap_for(ahead) if fields else None}
+        # its steady window counts what its readers fetch: vectors, the search's fields and
+        # its id column (NovabfChild, from what nova-bf reports it reads)
         nb = io_tune.NovabfChild({**cfg, **tag}, na, files, footers, iface,
-                                 popen=cg.popen if cg is not None else None)
+                                 popen=cg.popen if cg is not None else None, expect=expect)
         res = None
         try:
             if not nb.error:
@@ -536,13 +486,10 @@ def run_novabf(search, cfg_path, fields, fbytes, points, a, files, footers, ifac
             sweep_leftover_shm(cg.proc.pid)
             rows.append({**nb.base, **extra, "oom": True, "error": msg})
             continue
+        # GBps counts what nova-bf's readers fetch (vectors, the search's fields, its id
+        # column), vector_GBps the vectors alone
         for r in got_rows:
             r.update(extra)
-            if "error" not in r:
-                r["vector_GBps"] = r["GBps"]
-                r["vector_bytes"] = r["column_bytes"]
-                r["column_bytes"] += fbytes
-                r["GBps"] = r["column_bytes"] / r["wall_s"] / 1e9
         rows += got_rows
     return rows
 
@@ -556,8 +503,10 @@ def summarise(rows):
         rs = [r for r in rows if "error" not in r and all(r[k] == t[k] for k in KEYS)]
         t.update({k: statistics.median(r[k] for r in rs) for k, _, _ in PHASES})
         t.update(downloads=rs[0]["downloads"], window=rs[0]["window"],
+                 read_ahead=rs[0].get("read_ahead"),
+                 rust_fetch_overlap=rs[0].get("rust_fetch_overlap"),
                  threads_auto=rs[0]["threads_auto"],
-                 vector_GBps=statistics.median(r["vector_GBps"] for r in rs),
+                 vector_GBps=io_tune._median_all(r.get("vector_GBps") for r in rs),
                  cg_peak_GiB=max((r.get("cg_peak_GiB") or 0) for r in rs) or None,
                  mask_overflows=sum(r["mask_overflows"] for r in rs),
                  fallbacks=sum(r["fallbacks"] for r in rs))
@@ -566,18 +515,21 @@ def summarise(rows):
 
 
 def cost(t):
-    """How costly a setting is: files in flight, then GETs, DuckDB threads per reader, reader
-    processes, part size."""
-    return (t["prefetch"], t["conc"], t["filter_threads"], t["readers"], t["part_mib"])
+    """How costly a setting is, from what it runs with: files in flight (its ring's slots,
+    `window`), then GETs, DuckDB threads per reader, concurrent downloads, part size; the
+    nominal prefetch only breaks ties."""
+    return (t.get("window") or t["prefetch"], t["conc"], t["filter_threads"],
+            t.get("downloads") or t["readers"], t["part_mib"], t["prefetch"])
 
 
 def recommend(table, need, within, ceiling, mem_cap, passes):
     """io_tune.recommend's bar and basis; among the settings that reach it, the cheapest by
-    this module's cost (DuckDB threads after GETs)."""
+    this module's cost (DuckDB threads after GETs). Settings without a steady window in every
+    pass are skipped, as there (io_tune.ranked)."""
     rec, bar, basis = io_tune.recommend(table, need, within, ceiling, mem_cap, passes)
     if rec is None:
         return None, None, None
-    ok = [t for t in table if (not passes or t["n"] == passes)
+    ok = [t for t in io_tune.ranked(table) if (not passes or t["n"] == passes)
           and (not mem_cap or (t.get("mem_peak_GB") or 0) <= mem_cap) and t["GBps"] >= bar]
     return (min(ok, key=cost) if ok else rec), bar, basis
 
@@ -590,16 +542,17 @@ def novabf_table(rows, ceiling, within):
         t["readers"] = t["io_workers"]
         rs = [r for r in rows if "error" not in r
               and all(r[k] == t[k] for k in io_tune.SETTING_KEYS)]
-        t["vector_GBps"] = statistics.median(r["vector_GBps"] for r in rs)
+        t["vector_GBps"] = io_tune._median_all(r.get("vector_GBps") for r in rs)
         t["cg_peak_GiB"] = max((r.get("cg_peak_GiB") or 0) for r in rs) or None
     return table
 
 
-def format_table(table, ceiling, n_files, mem_cap, bar):
+def format_table(table, ceiling, n_files, mem_cap, bar, band=0.0, passes=None):
     """io_tune's sweep table, each line led by the setting's DuckDB threads per reader (`a`:
     the harness default) and its download / reader-process counts."""
-    lines = io_tune.format_table(table, ceiling, n_files, mem_cap, bar)
-    order = sorted(table, key=lambda t: -t["GBps"])   # io_tune's order (a stable sort)
+    lines = io_tune.format_table(table, ceiling, n_files, mem_cap, bar, band, passes)
+    # io_tune's order (a stable sort): steady settings fastest first, then the rest
+    order = sorted(table, key=lambda t: (t.get("GBps") is None, -(t.get("GBps") or 0)))
     out = [f"{'threads':>8} {'dl/procs':>8} " + lines[0]]
     for t, line in zip(order, lines[1:]):
         th = f"{t['filter_threads']}{'a' if t['threads_auto'] else ''}"
@@ -615,7 +568,7 @@ def phase_lines(table):
     """Per setting (fastest first): its per-file phase seconds, the bounding stage and the
     largest phase."""
     out = []
-    for t in sorted(table, key=lambda t: -t["GBps"]):
+    for t in sorted(table, key=lambda t: (t.get("GBps") is None, -(t.get("GBps") or 0))):
         ph = ", ".join(f"{lab} {_s(t.get(k))}" for k, lab in REPORT_PHASES)
         parts = " / ".join(f"{lab} {_s(t.get(k))}" for k, lab in EVAL_PARTS)
         lab = dict(REPORT_PHASES).get(t["largest_phase"], t["largest_phase"])
@@ -624,7 +577,7 @@ def phase_lines(table):
         out.append(f"    bound: {t['bound'] or '-'} (downloads {t['downloads']}: "
                    f"{_s(t['download_cap_files_per_s'])} files/s; reader processes "
                    f"{t['readers']}: {_s(t['reader_cap_files_per_s'])} files/s; measured "
-                   f"{t['files_per_s']:.3f}); largest phase: {lab}"
+                   f"{_s(t['files_per_s'])}); largest phase: {lab}"
                    + (f"; MASK OVERFLOWS {t['mask_overflows']}" if t["mask_overflows"] else ""))
     return out
 
@@ -668,15 +621,20 @@ def novabf_report(nb, ceiling, within, mem_cap, results):
              "filters in its scan; one process per io setting):"]
     lines.append(f"  {'io_workers':>10} {'gets':>5} {'part_mib':>8} {'MB/s':>7} {'min':>7} "
                  f"{'max':>7} {'% ceiling':>9} {'files/s':>8} {'cores':>6} {'max RSS GB':>10}")
-    close = {id(t) for t in io_tune.close_calls(nb["table"], nb["target"])} if nb["rec"] else set()
-    for t in sorted(nb["table"], key=lambda t: -t["GBps"]):
-        pct = f"{100 * t['GBps'] / ceiling:.0f} %" if ceiling else "-"
+    close = {id(t) for t in nb.get("close") or []}
+    def mb(x):
+        return f"{1000 * x:7.0f}" if x is not None else f"{'-':>7}"
+    for t in sorted(nb["table"], key=lambda t: (t.get("GBps") is None, -(t.get("GBps") or 0))):
+        steady = t.get("GBps") is not None
+        pct = f"{100 * t['GBps'] / ceiling:.0f} %" if ceiling and steady else "-"
+        fps = f"{t['files_per_s']:8.2f}" if t.get("files_per_s") is not None else f"{'-':>8}"
         lines.append(f"  {t['io_workers']:>10} {t['conc']:>5} {t['part_mib']:>8} "
-                     f"{1000 * t['GBps']:7.0f} {1000 * t['GBps_min']:7.0f} "
-                     f"{1000 * t['GBps_max']:7.0f} {pct:>9} {t['files_per_s']:8.2f} "
+                     f"{mb(t['GBps'])} {mb(t['GBps_min'])} "
+                     f"{mb(t['GBps_max'])} {pct:>9} {fps} "
                      f"{t['process_cores']:6.1f} {t['maxrss_GB']:10.1f}"
                      + ("  OVER MEMORY CAP" if mem_cap and (t.get("mem_peak_GB") or 0) > mem_cap
-                        else "") + ("  close call" if id(t) in close else ""))
+                        else "") + ("  close call" if id(t) in close else "")
+                     + ("" if steady else "  NO STEADY WINDOW, not ranked"))
     lines += ["  " + x for x in failed_lines(nb["rows"], "nova-bf setting")]
     rec = nb["rec"]
     if rec:
@@ -689,9 +647,14 @@ def novabf_report(nb, ceiling, within, mem_cap, results):
         for res in results:
             hr = res["rec"]
             if res["vs"] is not None and res["vs"].variant.search == nb["search"] and hr:
+                # vectors' steady rates: nova-bf also fetches its id column, which the harness
+                # does not, so the whole-column rates count different bytes
+                mine, theirs = rec.get("vector_GBps"), hr.get("vector_GBps")
                 lines.append(f"  vs harness {res['vs'].variant} at its own pick: "
-                             f"{1000 * hr['GBps']:.0f} MB/s (nova-bf {rec['GBps'] / hr['GBps']:.0%}"
-                             " of it; separate settings, measured at different times)")
+                             f"{1000 * hr['GBps']:.0f} MB/s"
+                             + (f" (vectors: nova-bf {mine / theirs:.0%} of it"
+                                if mine and theirs else " (vectors not comparable")
+                             + "; separate settings, measured at different times)")
     else:
         lines.append(f"no recommendation for nova-bf, search {nb['search']}")
     return lines
@@ -773,6 +736,13 @@ def parse(argv=None):
         ap.error("--modality: a filtered corpus is dense")
     if not a.corpus:
         ap.error("give a corpus")
+    if a.steady_min_waves is not None and a.steady_min_waves < 1:
+        ap.error("--steady-min-waves must be at least 1")
+    a.steady_min_waves = io_tune.steady_min_waves(a.passes, a.steady_min_waves)
+    a.steady_min_files = io_tune.steady_min_files(a.passes, a.steady_min_files)
+    if a.close_band is not None and not 0 <= a.close_band < 1:
+        ap.error(f"--close-band {a.close_band}: a fraction in [0, 1)")
+    a.close_band = io_tune.close_band(a.passes, a.close_band)
     a.column = a.column or "embedding"
     a.modality = "filtered"
     return a
@@ -801,9 +771,7 @@ def plan_lines(settings, nb_settings, files, total, fbytes_max, a, line_rate):
             "the first setting"]
 
 
-def _exit_on_sigterm(signum, frame):
-    """SIGTERM as an exit, so the driver's cleanup (finally blocks) runs."""
-    raise SystemExit(128 + signum)
+_exit_on_sigterm = io_tune.exit_on_sigterm
 
 
 def main(argv=None):
@@ -836,7 +804,15 @@ def main(argv=None):
     line = io_tune.LINE_RATE_GBPS.get(itype or "")
     line_rate = a.line_gbps or line or io_tune.LINE_RATE_GBPS[io_tune.DEFAULT_NODE]
     most = max([t["prefetch"] for t in io_settings] + floor_files)
-    files, files_rule = io_tune.pick_files(files, a.max_files, a.min_pass_s, line_rate, 2 * most)
+    # nova-bf's io_workers at each point it is swept at
+    nb_workers = (sorted({io_tune.novabf_point(t)["readers"] for t in io_settings})
+                  if a.novabf_points != "none" and a.novabf_search_config else [])
+    n_avail = len(files)   # after include / exclude
+    files, files_rule = io_tune.pick_files(
+        files, a.max_files, a.min_pass_s, line_rate,
+        io_tune.min_pick(most, a.steady_min_waves, a.steady_min_files, split=True,
+                         novabf=max(nb_workers, default=None)),
+        a.min_files)
     native_url(fs, files[0].path)  # local or plain s3:// only (refused otherwise)
     t0 = time.perf_counter()
     with ThreadPoolExecutor(32) as ex:
@@ -886,7 +862,22 @@ def main(argv=None):
     # memory containment: one capped cgroup per setting, or a loud fallback
     cap = contain.default_cap(a.mem_margin)
     cont, why_not = contain.detect(cap)
-    warnings = []
+    # each harness setting's (and floor setting's) files for a steady window, as it will run:
+    # the reader split, read-ahead resolved from the variant's filter columns
+    needs = {}
+    for vs, t in settings:
+        ahead = sources.resolve_read_ahead(f0, list(vs.job.fields))["on"]
+        needs[f"{vs.variant}@{t['prefetch']}/{t['conc']}/{t['part_mib']}"] = (
+            io_tune.setting_min_files(t, a.steady_min_waves, split=True, read_ahead=ahead))
+    needs.update({f"floor {nf} in flight": (2 + a.steady_min_waves) * nf
+                  for nf in ([] if a.no_floor else sorted(floor_files))})
+    needs.update({f"nova-bf {w} io_workers": io_tune.novabf_min_files(w, a.steady_min_waves)
+                  for w in sorted({io_tune.novabf_point(t)["readers"]
+                                   for _, t in nb_settings})})
+    warnings = io_tune.short_pass_warnings(len(files), a.steady_min_files, n_avail, needs,
+                                           a.steady_min_waves)
+    for w in warnings:
+        print("WARNING: " + w, file=sys.stderr, flush=True)
     if cont is None:
         warnings.append(f"MEMORY CONTAINMENT UNAVAILABLE ({why_not}): settings run UNCAPPED, "
                         "guarded only by the filtered ring's coarse check (ring <= half of "
@@ -931,6 +922,12 @@ def main(argv=None):
                     f"; filter fields {', '.join(nb['fields']) or '(none)'}"))
     head += ("\n  memory: " + (cont.describe() if cont is not None else
                                f"NOT CONTAINED ({why_not})"))
+    head += (f"\n  read knobs: {sources.READ_AHEAD_ENV}="
+             f"{os.environ.get(sources.READ_AHEAD_ENV, '') or 'auto'} (resolved per variant from "
+             f"its filter columns; each row's read_ahead), filter-column overlap "
+             f"{sources.native_overlap_setting()} (auto follows read-ahead; each row's "
+             f"rust_fetch_overlap); steady window: at least "
+             f"{a.steady_min_waves} wave(s)")
     head += (f"\n  order: seed {a.seed}; floor files in flight {floor_files}; settings "
              + ", ".join(f"{vs.variant}@{t['prefetch']}/{t['conc']}/{t['part_mib']}/"
                          f"t{t['filter_threads']}" for vs, t in settings)
@@ -952,7 +949,7 @@ def main(argv=None):
             print("network ceiling (whole-object downloads, no decode):", flush=True)
             floor_rows = io_tune.floor(files, fs, floor_files, max(t["conc"] for t in io_settings),
                                        max(t["part_mib"] for t in io_settings), a.passes, iface,
-                                       a.region, a.mem_margin)
+                                       a.region, a.mem_margin, a.steady_min_waves)
             _write_csv(os.path.join(a.out, "floor.csv"), floor_rows)
 
         print("filtered reader pipeline (fetch + decode + filter columns + filter evaluation + "
@@ -993,7 +990,7 @@ def main(argv=None):
         gpu_rate, need_src = io_tune.gpu_rate_from(a.gpu_rate_from), a.gpu_rate_from
     need = gpu_rate * (1 + a.headroom) if gpu_rate else None
     ftable = io_tune.summarise(floor_rows, ["files_in_flight", "conc", "part_mib"])
-    ceiling = io_tune.ceiling_of(ftable)
+    ceiling, ceiling_pass = io_tune.ceiling_of(ftable), io_tune.ceiling_pass_of(ftable)
     _, mem_total = io_tune.mem_used_gb()
     mem_cap = mem_total * (1 - a.mem_margin) if mem_total else None
     results, all_tables = [], []
@@ -1002,7 +999,8 @@ def main(argv=None):
         table = summarise(rows)
         all_tables += table
         rec, target, basis = recommend(table, need, a.within, ceiling, mem_cap, a.passes)
-        close = io_tune.close_calls(table, target) if rec and basis != "gpu" else []
+        close = (io_tune.close_calls(table, target, a.close_band, mem_cap, a.passes)
+                 if rec and basis != "gpu" else [])
         results.append({"vs": vs, "rows": rows, "table": table, "rec": rec, "target": target,
                         "basis": basis, "close": close})
         if any(t["mask_overflows"] for t in table):
@@ -1016,17 +1014,28 @@ def main(argv=None):
         table = novabf_table(rows, ceiling, a.within)
         all_tables += table
         rec, target, basis = io_tune.recommend(table, need, a.within, ceiling, mem_cap, a.passes)
-        nb.update(rows=rows, table=table, rec=rec, target=target, basis=basis)
+        # as the harness variants: no close calls against a GPU-rate bar
+        close = (io_tune.close_calls(table, target, a.close_band, mem_cap, a.passes)
+                 if rec and basis != "gpu" else [])
+        nb.update(rows=rows, table=table, rec=rec, target=target, basis=basis, close=close)
     warnings += io_tune.floor_warnings(a.no_floor, floor_rows, ceiling, all_tables)
+    warnings += (io_tune.steady_warnings(floor_rows, "floor pass(es)")
+                 + io_tune.steady_warnings(sweep_rows + nb_rows)
+                 + io_tune.nic_warnings(floor_rows, "floor pass(es)")
+                 + io_tune.nic_warnings(sweep_rows + nb_rows))
 
     lines = [head, ""] + [f"WARNING: {w}" for w in warnings] + ([""] if warnings else [])
     if ftable:
         lines.append("network ceiling (whole objects, no decode; MB/s by files in flight, "
-                     "median [min, max] over the passes):")
-        lines += [f"  {t['files_in_flight']:>4} files: {1000 * t['GBps']:8.0f} "
-                  f"[{1000 * t['GBps_min']:.0f}, {1000 * t['GBps_max']:.0f}]"
+                     "steady-window median [min, max] over the passes; whole pass beside):")
+        lines += [f"  {t['files_in_flight']:>4} files: {io_tune._mbs(t)}"
+                  + (f"; whole pass {1000 * t['GBps_pass']:.0f}"
+                     if t.get("GBps") is not None and t.get("GBps_pass") is not None else "")
                   for t in sorted(ftable, key=lambda t: t["files_in_flight"])]
-        lines.append(f"  ceiling = the best of these medians: {1000 * ceiling:.0f} MB/s")
+        lines.append("  ceiling = the best steady median: "
+                     + (f"{1000 * ceiling:.0f} MB/s" if ceiling is not None else "none")
+                     + (f" (whole-pass ceiling {1000 * ceiling_pass:.0f} MB/s)"
+                        if ceiling_pass is not None else ""))
         lines.append("")
     for res in results:
         vs, table, rec, target, basis = (res["vs"], res["table"], res["rec"], res["target"],
@@ -1035,7 +1044,7 @@ def main(argv=None):
                      "bytes downloaded per second; threads = DuckDB threads per reader, a = the "
                      "harness default; dl/procs = concurrent downloads / reader processes):")
         lines += format_table(table, ceiling, len(files), mem_cap,
-                              target if rec and basis != "gpu" else None)
+                              target if rec and basis != "gpu" else None, a.close_band, a.passes)
         lines.append("per-file phase seconds (median over the passes; vec = vector column, "
                      "fcol = filter columns):")
         lines += phase_lines(table)
@@ -1052,7 +1061,7 @@ def main(argv=None):
                 lines.append(f"rule: the cheapest setting whose median is within {a.within:.0%} of "
                              f"{of}: bar {1000 * target:.0f} MB/s")
                 if res["close"]:
-                    lines.append("close call (median within its own pass spread of the bar): "
+                    lines.append(io_tune.close_call_head(a.close_band)
                                  + "; ".join(f"{t['prefetch']}/{t['conc']}/{t['part_mib']}/"
                                              f"t{t['filter_threads']} {1000 * t['GBps']:.0f}"
                                              for t in sorted(res["close"], key=cost)))
@@ -1118,6 +1127,7 @@ def main(argv=None):
                "filter_col_bytes": nb["fbytes"], "error": nb.get("error"),
                "table": nb.get("table") or [], "recommended": nb.get("rec"),
                "target_GBps": nb.get("target"), "basis": nb.get("basis"),
+               "close_calls": nb.get("close") or [],
                "failed": [r for r in nb.get("rows") or [] if "error" in r]}
               for nb in nb_searches]
     json.dump({"corpus": a.corpus, "modality": "filtered", "column": a.column,
@@ -1125,8 +1135,11 @@ def main(argv=None):
                "files": len(files), "bytes": obj_total, "vector_bytes": total,
                "instance": itype,
                "omp_num_threads": os.environ.get("OMP_NUM_THREADS"), "nic_GBps": line,
-               "floor": ftable, "ceiling_GBps": ceiling, "gpu_rate_GBps": gpu_rate,
-               "within": a.within, "variants": variants, "novabf_searches": novabf,
+               "floor": ftable, "ceiling_GBps": ceiling, "ceiling_pass_GBps": ceiling_pass,
+               "steady_min_waves": a.steady_min_waves,
+               "steady_min_files": a.steady_min_files,
+               "gpu_rate_GBps": gpu_rate,
+               "within": a.within, "close_band": a.close_band, "variants": variants, "novabf_searches": novabf,
                "warnings": warnings, "plan": plan,
                "containment": ({"kind": cont.kind, "cap_bytes_at_start": cont.cap} if cont is not None
                                else {"kind": None, "why_not": why_not}),
@@ -1143,10 +1156,8 @@ def main(argv=None):
 
 
 def _write_csv(path, rows):
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=sorted({k for r in rows for k in r}))
-        w.writeheader()
-        w.writerows(rows)
+    """io_tune.write_rows: the CSV, and the passes' receipts beside it."""
+    io_tune.write_rows(path, rows)
 
 
 if __name__ == "__main__":

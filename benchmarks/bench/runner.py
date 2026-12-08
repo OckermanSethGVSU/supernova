@@ -333,6 +333,15 @@ def manifest(exp: dict, run_dir: str, argv: list, overrides: list, dev: bool, en
         "paper": {k: os.environ.get(k) for k in ("PAPER_STACK_SHA", "PAPER_CODE_SHA",
                                                   "PAPER_ENV_PREFIX", "PAPER_RUN_DIR")},
         "env_check": envc,
+        # the read knobs in the job's environment. Every leg replaces the first two
+        # (leg.read_ahead_env: the experiment's io.read_ahead, auto when unset, and the
+        # overlap auto; each leg record's env_added and read_ahead), and its rows record
+        # what its readers resolved (io_read_ahead, rust_fetch_overlap).
+        # NOVA_BF_RUST_FETCH_SLOW_FACTOR: rust_fetch's
+        # slow-part retry (unset: off), read by both systems' clients
+        "read_env": {k: os.environ.get(k) for k in ("NOVA_BF_IO_READ_AHEAD",
+                                                     "NOVA_BF_RUST_FETCH_OVERLAP",
+                                                     "NOVA_BF_RUST_FETCH_SLOW_FACTOR")},
         "host": socket.gethostname(), "platform": platform.platform(),
         "python": sys.executable, "cpu_count": os.cpu_count(),
         "instance": {"type": _imds("instance-type"), "id": _imds("instance-id"),
@@ -949,6 +958,12 @@ def pick(target: str, results: str = RESULTS) -> int:
         chosen, scoped_note = rel, None
         if vrec.get("searches"):
             entry, chosen, scoped_note = _pick_in_searches(entry, vrec, rel)
+        # a swept read_ahead is experiment-level (every system reads with it), never the system's
+        ra = (entry.get("io") or {}).get("read_ahead") if "io.read_ahead" in win["setting"] else None
+        if ra is not None:
+            entry = {**entry, "io": {k: v for k, v in entry["io"].items() if k != "read_ahead"}}
+            if not entry["io"]:
+                entry.pop("io")
         # gpu_memory_guard is a memory-sweep setting, never part of a system's chosen setup
         knobs = {k: v for k, v in entry["knobs"].items() if k != "gpu_memory_guard"}
         y = {"system": entry["system"], "preset": entry["preset"], **{
@@ -965,6 +980,13 @@ def pick(target: str, results: str = RESULTS) -> int:
               f"apply by hand and record why):")
         print("  systems:")
         print(f"    {base_sys}: {{{flow}}}")
+        if ra is not None:
+            print(f"  io: {{read_ahead: {ra}}}   (experiment-level: every system in every "
+                  "search reads with it; set io.chosen_from to this sweep)")
+            if vrec.get("searches"):
+                print(f"  NOTE: io.read_ahead was measured only in {vrec['searches']} (the "
+                      "sweep entry's searches), but it is experiment-level and applies to every "
+                      "search: check the others before setting it")
         if scoped_note:
             print(f"  NOTE: {scoped_note}")
     return rc
@@ -978,7 +1000,9 @@ def _pick_in_searches(entry: dict, vrec: dict, rel: str):
     a swept knob that cannot be set per search stays system-level, with a note."""
     entry = {**entry, "knobs": dict(entry.get("knobs") or {}), "io": dict(entry.get("io") or {})}
     setting, bv, only = vrec.get("setting") or {}, vrec.get("base_values") or {}, vrec["searches"]
-    scoped = [k for k in setting if k.startswith("io.") or k in systems_base.PER_SEARCH_KNOBS]
+    # io.read_ahead is experiment-level, never per search (the caller prints it)
+    scoped = [k for k in setting if (k.startswith("io.") and k != "io.read_ahead")
+              or k in systems_base.PER_SEARCH_KNOBS]
     ps = {s: dict(o) for s, o in (entry.get("per_search") or {}).items()}
     for s in only:
         o = ps.get(s, {})
@@ -997,7 +1021,7 @@ def _pick_in_searches(entry: dict, vrec: dict, rel: str):
             where[key] = bv[k]
     if not entry["io"]:
         entry.pop("io")
-    other = [k for k in setting if k not in scoped]
+    other = [k for k in setting if k not in scoped and k != "io.read_ahead"]
     if other:
         return entry, rel, (f"{other} cannot be set per search: the change sets them for every "
                             f"search, but they were swept only in {only}")

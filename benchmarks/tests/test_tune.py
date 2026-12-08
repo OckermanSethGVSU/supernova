@@ -42,6 +42,34 @@ def _tail(line, flag):
     return out
 
 
+# a tune's pass needs (2 + W) x k files for a steady window (k files in flight, W waves:
+# 3 with two or more passes): 10 for the CPU tunes' largest setting, 2 files in flight
+STEADY_FILES = 10
+
+
+def _steady_fixture(tmp_path, name, n_files=STEADY_FILES):
+    """A copy of the fixture experiment `name` whose corpus is `n_files` files (the fixture's
+    own files repeated under new names), so every setting of a CPU tune has a steady window;
+    the experiment's nova-bf / filter configs are copied beside it. Returns its path."""
+    import yaml
+    src = yaml.safe_load(open(os.path.join(FIX, name)))
+    corpus = os.path.join(CB, src["corpus"]["path"])
+    parts = sorted(glob.glob(os.path.join(corpus, "*.parquet")))
+    out = tmp_path / "steady_fixture"
+    (out / "corpus").mkdir(parents=True)
+    for i in range(n_files):
+        shutil.copy(parts[i % len(parts)], out / "corpus" / f"part-{i:03d}.parquet")
+    src["corpus"]["path"] = str(out / "corpus")
+    src["queries"]["path"] = os.path.join(CB, src["queries"]["path"])
+    refs = [sy["config"] for sy in src["systems"].values() if "config" in sy]
+    refs += [src["filter"]["config"]] if "filter" in src else []
+    for ref in set(refs):
+        shutil.copy(os.path.join(FIX, ref), out / ref)
+    path = out / name
+    yaml.safe_dump(src, open(path, "w"), sort_keys=False)
+    return str(path)
+
+
 def _dry(path, *extra):
     p = bench("tune", path, "--dry-run", *extra)
     assert p.returncode == 0, p.stderr
@@ -54,9 +82,9 @@ def _dry(path, *extra):
 
 @pytest.mark.slow
 def test_io_tune_on_cpu_prints_the_yaml_change_and_edits_nothing(tmp_path):
-    f = os.path.join(FIX, "dense.yaml")
+    f = _steady_fixture(tmp_path, "dense.yaml")
     before = _md5(f)
-    p = bench("tune", f, "--max-files", "4", "--results", str(tmp_path), "--",
+    p = bench("tune", f, "--max-files", str(STEADY_FILES), "--results", str(tmp_path), "--",
               "--prefetch", "1", "2", "--conc", "8", "--part-mib", "1", "--warmup-files", "1",
               "--seed", "11")
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]
@@ -85,7 +113,7 @@ def test_io_tune_on_cpu_prints_the_yaml_change_and_edits_nothing(tmp_path):
     assert rec["ceiling_GBps"] == max(t["GBps"] for t in rec["floor"])
     m = json.load(open(os.path.join(run, "manifest.json")))
     assert m["experiment"] == "s4_dense" and "commit" in m and "dirty" in m and "node" in m
-    assert "code_sha" in m and "stack_sha" in m and m["files"] and m["data"]["corpus"]["n_files"] == 4
+    assert "code_sha" in m and "stack_sha" in m and m["files"] and m["data"]["corpus"]["n_files"] == STEADY_FILES
     cmd = rec["cmd"]
     assert cmd[cmd.index("--passes") + 1] == "3"
     # recorded files keep no home directory
@@ -125,9 +153,13 @@ def test_rounds_within_and_extra_args():
     assert _tail(_dry(path, "--set", "protocol.rounds=2"), "--passes") == ["2"]
     assert _tail(_dry(path, "--set", "protocol.rounds=2", "--rounds", "4"), "--passes") == ["4"]
     assert _tail(tail, "--max-files") == ["64"] and "--recursive" not in tail
-    # subset.files (what `bench launch --job tune --set` can reach) is the default file count
-    assert _tail(_dry(path, "--set", "subset.files=32"), "--max-files") == ["32"]
-    assert _tail(_dry(path, "--set", "subset.files=32", "--max-files", "8"), "--max-files") == ["8"]
+    # subset.files (what `bench launch --job tune --set` can reach) is the default file count,
+    # as a floor io_tune raises to the settings' steady windows; --max-files is exact
+    sub = _dry(path, "--set", "subset.files=32")
+    assert _tail(sub, "--min-files") == ["32"] and "--max-files" not in sub
+    assert "--min-pass-s" not in sub
+    sub = _dry(path, "--set", "subset.files=32", "--max-files", "8")
+    assert _tail(sub, "--max-files") == ["8"] and "--min-files" not in sub
     assert _tail(tail, "--point") == ["4", "512", "16"]           # Pes2o's own setting
     # io_tune flags after `--` override the defaults (last wins); the own point stays
     tail = _dry(path, "--", "--prefetch", "2", "--conc", "64", "--passes", "7")
@@ -354,11 +386,11 @@ def test_io_tune_on_cpu_for_filtered(tmp_path):
     search's vectors and filter fields over the io settings, the per-search overrides; nothing
     edited"""
     import csv
-    f = os.path.join(FIX, "filtered.yaml")
+    f = _steady_fixture(tmp_path, "filtered.yaml")
     before = _md5(f)
     # its cleanup looks in a private directory, and no cgroup is made (none at that parent)
     os.makedirs(tmp_path / "shm")
-    p = bench("tune", f, "--max-files", "4", "--rounds", "2", "--results", str(tmp_path), "--",
+    p = bench("tune", f, "--max-files", str(STEADY_FILES), "--rounds", "2", "--results", str(tmp_path), "--",
               "--prefetch", "1", "2", "--conc", "8", "--part-mib", "1", "--warmup-files", "1",
               "--filter-threads", "1", "--seed", "3",
               env_extra={"BENCH_TUNE_SHM_DIR": str(tmp_path / "shm"),
@@ -430,7 +462,12 @@ def test_recorded_files_keep_neither_the_private_path_nor_the_home_dir(tmp_path)
     name it only as ${READ}, and no home path is left"""
     home = tmp_path / "home"
     read = home / "datasets" / "privatename"
-    shutil.copytree(os.path.join(CB, "tests", "fixtures", "novabf", "dense", "corpus"), read / "corpus")
+    # the fixture's files copied over until the largest setting's passes have a steady window
+    src = os.path.join(CB, "tests", "fixtures", "novabf", "dense", "corpus")
+    os.makedirs(read / "corpus")
+    for i in range(5):
+        for f in sorted(os.listdir(src)):
+            shutil.copy(os.path.join(src, f), read / "corpus" / f"c{i}-{f}")
     exp = tmp_path / "masked.yaml"
     # the corpus written out in full (not as ${READ}): every recorded file must still mask it
     # and the queries in the home dir, outside ${READ}: only the home masking hides them
@@ -442,7 +479,7 @@ def test_recorded_files_keep_neither_the_private_path_nor_the_home_dir(tmp_path)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1",
            "HARNESS_NO_IMDS": "1", "HOME": str(home), "BENCH_READ": str(read)}
     p = subprocess.run([sys.executable, "-m", "bench", "tune", str(exp), "--results",
-                        str(home / "res"), "--max-files", "4", "--", "--prefetch", "1",
+                        str(home / "res"), "--max-files", "20", "--", "--prefetch", "1",
                         "--conc", "8", "--part-mib", "1", "--passes", "1", "--warmup-files", "0"],
                        cwd=CB, capture_output=True, text=True, timeout=600, env=env)
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]
@@ -478,6 +515,7 @@ class _FakeIoTune:
         return super().__new__(cls)
 
     def __init__(self, cmd, **kw):
+        _FakeIoTune.env = kw.get("env")
         out = cmd[cmd.index("--out") + 1]
         rec = {"prefetch": 2, "workers": 2, "conc": 64, "part_mib": 16, "readers": 2, "n": 2,
                "GBps": 1.0, "GBps_min": 1.0, "GBps_max": 1.0, "wall_s": 1.0, "ring_GB": 0.1,
@@ -510,9 +548,58 @@ def test_tune_json_records_what_io_tune_ran_and_its_warnings(tmp_path, monkeypat
     # nova-bf's own reader, timed with the experiment's nova-bf system, recorded and printed
     assert t["novabf_system"] == "novabf" and t["novabf"]["table"][0]["below"]
     out = capsys.readouterr().out
-    assert ("nova-bf (novabf) own reader at io_workers 2 (window 4), 64 GETs, 16 MiB: 500 MB/s "
-            "= 50% of the harness's 1000 MB/s (2 ring slots, run just before it)  BELOW THE "
+    assert ("nova-bf (novabf) own reader at io_workers 2 (window 4), 64 GETs, 16 MiB: 500 MB/s (vectors) "
+            "= 50% of the harness's 1000 MB/s (vectors) (2 ring slots, run just before it)  BELOW THE "
             "HARNESS (read alone: an upper bound of its read speed inside a search)") in out
+
+
+def test_read_ahead_reaches_the_io_tune_child_over_the_env_and_is_recorded(tmp_path, monkeypatch,
+                                                                             capsys):
+    """io.read_ahead: on runs io_tune (and so its harness and nova-bf readers) with
+    NOVA_BF_IO_READ_AHEAD=1 over a different job env value, with a note; tune.json records it"""
+    from bench.data import sources
+    monkeypatch.setattr(T.subprocess, "Popen", _FakeIoTune)
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "0")
+    assert T.main([os.path.join(FIX, "dense.yaml"), "--results", str(tmp_path),
+                   "--set", "io.read_ahead=on"]) == 0
+    assert _FakeIoTune.env[sources.READ_AHEAD_ENV] == "1"
+    assert f"{sources.READ_AHEAD_ENV}=0 in the environment is overridden" in capsys.readouterr().out
+    run, = glob.glob(str(tmp_path / "tune" / "s4_dense" / "*"))
+    t = json.load(open(os.path.join(run, "tune.json")))
+    assert t["read_ahead"] == "on" and t["env_added"] == {sources.READ_AHEAD_ENV: "1",
+                                                          sources.NATIVE_OVERLAP_ENV: "auto"}
+    # the readers' recorded setting (read_ahead_setting) then reads on, not auto
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, _FakeIoTune.env[sources.READ_AHEAD_ENV])
+    assert sources.read_ahead_setting() is True
+
+
+def test_unset_read_ahead_runs_the_tune_at_auto(tmp_path, monkeypatch, capsys):
+    """io.read_ahead unset: the tune runs at auto (and the overlap at auto), as every leg
+    does, over the job env's value, with a note"""
+    from bench.data import sources
+    monkeypatch.setattr(T.subprocess, "Popen", _FakeIoTune)
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "0")
+    assert T.main([os.path.join(FIX, "dense.yaml"), "--results", str(tmp_path)]) == 0
+    assert _FakeIoTune.env[sources.READ_AHEAD_ENV] == "auto"
+    assert _FakeIoTune.env[sources.NATIVE_OVERLAP_ENV] == "auto"
+    assert f"{sources.READ_AHEAD_ENV}=0 in the environment is overridden" in capsys.readouterr().out
+    run, = glob.glob(str(tmp_path / "tune" / "s4_dense" / "*"))
+    t = json.load(open(os.path.join(run, "tune.json")))
+    assert t["read_ahead"] is None and t["env_added"] == {sources.READ_AHEAD_ENV: "auto",
+                                                          sources.NATIVE_OVERLAP_ENV: "auto"}
+
+
+@pytest.mark.parametrize("now", ["true", "on", "yes", " 1 ", "TRUE"])
+def test_an_equivalent_env_value_is_not_noted_as_overridden(monkeypatch, capsys, now):
+    from bench.data import sources
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, now)
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, "AUTO")
+    exp = {"io": {"read_ahead": "on"}}
+    assert T.read_ahead_env(exp)[sources.READ_AHEAD_ENV] == "1"
+    assert "overridden" not in capsys.readouterr().out
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "off")
+    T.read_ahead_env(exp)
+    assert "overridden" in capsys.readouterr().out
 
 
 def test_the_experiment_file_is_named_inside_the_repo_or_masked(tmp_path, monkeypatch):
@@ -532,6 +619,18 @@ def test_the_yaml_change_names_readers_and_slots_in_the_experiments_knobs():
     assert "2 x io_workers" in txt and "64 files (--prefetch)" in txt
     txt = T.yaml_change(exp, {"prefetch": 48, "workers": 32, "conc": 512, "part_mib": 16}, "x")
     assert "NOT EXPRESSIBLE" in txt and "io: {" not in txt and "prefetch: 48" in txt
+
+
+@pytest.mark.parametrize("given", ["on", "off", "auto"])
+def test_the_yaml_change_keeps_the_experiments_read_ahead(given):
+    """the printed `io:` replaces the whole block: the read_ahead the tune ran with is carried
+    into it (quoted, so YAML does not read on / off as a boolean)"""
+    exp = E.load(E.path_of("dense_coyo"))
+    exp["io"]["read_ahead"] = given
+    txt = T.yaml_change(exp, {"prefetch": 64, "workers": 32, "conc": 512, "part_mib": 16}, "x")
+    want = f'"{given}"' if given != "auto" else "auto"
+    assert f"window_per_reader: 2, read_ahead: {want}, chosen_from: x}}" in txt
+    assert "two with read-ahead" in txt
 
 
 def test_the_own_point_carries_the_window_only_when_set():
@@ -584,8 +683,8 @@ def test_io_tune_on_cpu_for_sparse_and_multivector(tmp_path, modality):
     modality's column at each setting, nova-bf's own read pass at the recommendation, and the
     same tables in tune.md, labelled with the modality"""
     import csv
-    f = os.path.join(FIX, f"{modality}.yaml")
-    p = bench("tune", f, "--max-files", "4", "--rounds", "2", "--results", str(tmp_path), "--",
+    f = _steady_fixture(tmp_path, f"{modality}.yaml")
+    p = bench("tune", f, "--max-files", str(STEADY_FILES), "--rounds", "2", "--results", str(tmp_path), "--",
               "--prefetch", "1", "2", "--conc", "8", "--part-mib", "1", "--warmup-files", "1",
               "--seed", "3")
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]

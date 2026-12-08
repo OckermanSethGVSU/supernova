@@ -194,7 +194,11 @@ def test_native_filter_columns_refuse_a_changed_object(tmp_path, monkeypatch, pr
     _native_fetch_columns(pin_etag=...)), so the read is refused (NativeRefused, the leg
     fails), never one version's vectors with another version's mask. prefetch 0 reads
     inline (the patch is in this process); prefetch 1 reads in a reader process (the patch
-    goes with the read_fn) and the refusal reaches the consumer."""
+    goes with the read_fn) and the refusal reaches the consumer. The columns are read after
+    the dense read here (NOVA_BF_RUST_FETCH_OVERLAP=0, inherited by the reader process);
+    test_native.py's test_overlapped_filter_columns_refuse_a_rewritten_file covers them
+    fetched beside it."""
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, "0")
     p, write = _versioned_file(tmp_path)
     write(1)
     j = filtered.FilterJob({"must": [{"field": "s", "match": "a"}]}, threads=1, selfcheck=False)

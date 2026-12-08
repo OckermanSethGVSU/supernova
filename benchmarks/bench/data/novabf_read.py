@@ -6,22 +6,22 @@
     python -m bench.data.novabf_read CONFIG.yaml --files-from FILES.json --stepped
 
 Uses nova-bf's config loader, environment overrides, and actual reader
-pipeline (`nova_bf.compute.read_corpus`). Reads files in the supplied
-JSON list in order and discards decoded data.
+pipeline (`nova_bf.compute.read_corpus`). Reads the supplied files in order
+and discards decoded data.
 
-Dense and sparse columns go through rust_fetch's native dense / sparse
-read (`rust_fetch_dense` / `rust_fetch_sparse`); multivector columns through
-rust_fetch's column download and pyarrow decode (`rust_fetch_columns`), then
-nova-bf's own decode, as the scan reads them. Sparse files are not projected into the query vocabulary
-(no queries are loaded). A filtered config also reads the fields its
-filters use, as the scan's readers do, without evaluating any filter.
+Dense and sparse columns use rust_fetch's native readers; multivector
+columns use rust_fetch downloads followed by PyArrow and nova-bf decoding.
+Sparse projection and filter evaluation are skipped, but required filter
+columns are still read.
 
 Runs an untimed warm-up followed by timed passes. In stepped mode,
-each `pass` command on stdin triggers one timed pass until `end`,
-allowing io_tune to alternate nova-bf and harness measurements.
+stdin commands (`pass`, `end`) control execution, allowing io_tune to
+alternate harness and nova-bf measurements.
 
-Emits machine-readable `NOVABF_READ` JSON records for resolved settings,
-each timed pass, and completion.
+Emits `NOVABF_READ` JSON records containing resolved reader settings,
+per-pass timings, file receipts, monotonic start times for NIC alignment,
+and completion status. Effective read-ahead and column overlap settings
+are recorded for each pass.
 """
 from __future__ import annotations
 
@@ -72,21 +72,26 @@ def vector_column(cfg):
 
 def one_pass(cfg, files):
     """Read `files` once; returns (rows, files read, seconds to the first file, wall seconds,
-    CPU seconds of this process). Setup (config, Store) is not timed, as the harness readers'
-    start is not."""
+    CPU seconds of this process, receipts, the pass's start on the monotonic clock). Setup (config, Store) is not timed, as the harness
+    readers' start is not. `receipts`: (seconds since the pass started, listed path) per file,
+    as this consumer receives it (the harness's drain records the same)."""
     from nova_bf.compute import read_corpus
     it = read_corpus(cfg, files=files)
     rows = n = 0
     first = None
-    c0, t0 = os.times(), time.perf_counter()
+    got = []
+    c0, t0, t0_mono = os.times(), time.perf_counter(), time.monotonic()
     for _gidx, _f, n_rows in it:
+        t = time.perf_counter() - t0
         if first is None:
-            first = time.perf_counter() - t0
+            first = t
+        # read_corpus yields the files in the given order: the receipt names the listed path
+        got.append((t, files[n]))
         rows += n_rows
         n += 1
     wall = time.perf_counter() - t0
     c1 = os.times()
-    return rows, n, first, wall, (c1.user - c0.user) + (c1.system - c0.system)
+    return rows, n, first, wall, (c1.user - c0.user) + (c1.system - c0.system), got, t0_mono
 
 
 def main(argv=None):
@@ -111,7 +116,11 @@ def main(argv=None):
     def settings():
         # after a read: read_corpus applies the config's rust_fetch and pyarrow settings
         import pyarrow as pa
+        from nova_bf import compute
         p = cfg.params
+        # the warm-up's resolution; with no warm-up files there is none (a scan of no
+        # files resolves nothing): each pass record carries its own (knobs())
+        ra = (compute._READ_AHEAD_CFG["resolved"] or {}) if a.warmup_files else {}
         emit({"kind": "settings", "io_workers": p.io_workers,
               "window": 2 * nio._NATIVE_READERS["io_workers"],
               "conc": p.rust_fetch_concurrency, "part_mib": p.rust_fetch_part_mib,
@@ -122,7 +131,22 @@ def main(argv=None):
               "id_column": cfg.corpus.id_column,
               "filter_fields": sorted({c for s in cfg.searches if s.filter
                                        for c in s.filter.fields()}),
-              "io_workers_resolved": nio._NATIVE_READERS["io_workers"]})
+              "io_workers_resolved": nio._NATIVE_READERS["io_workers"],
+              # read-ahead as the scan resolved it (NOVA_BF_IO_READ_AHEAD over the config)
+              "io_read_ahead": ra.get("on"), "io_read_ahead_setting": ra.get("setting"),
+              "io_read_ahead_why": ra.get("why"),
+              # the columns' overlap as the scan resolved it (auto follows read-ahead);
+              # rust_fetch.overlap above is its setting
+              "rust_fetch_overlap": ra.get("overlap"),
+              "rust_fetch_overlap_setting": ra.get("overlap_setting")})
+
+    def knobs():
+        # the read knobs as the pass just read resolved them
+        from nova_bf import compute
+        ra = compute._READ_AHEAD_CFG["resolved"] or {}
+        return {"io_read_ahead": ra.get("on"), "io_read_ahead_setting": ra.get("setting"),
+                "io_read_ahead_why": ra.get("why"), "rust_fetch_overlap": ra.get("overlap"),
+                "rust_fetch_overlap_setting": ra.get("overlap_setting")}
     # untimed: connections, client, pools (with no warm-up files it still applies the settings)
     one_pass(cfg, files[:a.warmup_files])
     settings()
@@ -131,17 +155,26 @@ def main(argv=None):
         get = getattr(nio, "rust_fetch_decode_stats", None)
         return get() if get is not None else {}
 
+    def fetch_stats():
+        # rust_fetch's download counters (None with a build or nova-bf without them)
+        get = getattr(nio, "rust_fetch_fetch_stats", None)
+        return get() if get is not None else None
+
     def timed(i):
         fb["fallbacks"] = 0
-        before = decode_stats()
-        rows, n, first, wall, cpu = one_pass(cfg, files)
+        before, fbefore = decode_stats(), fetch_stats()
+        rows, n, first, wall, cpu, got, t0_mono = one_pass(cfg, files)
         # rust_fetch's decode counters over this pass; its peaks are since the client was
         # made (the warm-up and earlier passes included)
         after = decode_stats()
         stats = {k: v if k.startswith("peak_") else v - before.get(k, 0) for k, v in after.items()}
+        fafter = fetch_stats()
+        fstats = ({k: v - fbefore.get(k, 0) for k, v in fafter.items()}
+                  if fafter and fbefore is not None else None)
         emit({"kind": "pass", "pass": i, "rows": rows, "files": n, "first_block_s": first,
               "wall_s": wall, "cpu_s": cpu, "fallbacks": fb["fallbacks"],
-              "decode_stats": stats})
+              "decode_stats": stats, "fetch_stats": fstats, "deliveries": got,
+              "t0_mono": t0_mono, **knobs()})
     if a.stepped:
         i = 0
         for line in sys.stdin:

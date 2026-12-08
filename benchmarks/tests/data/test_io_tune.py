@@ -21,7 +21,48 @@ from bench.data.sources import FileRef
 pytest.importorskip("rust_fetch")
 
 
-def _corpus(root, shards=2, per=2, rows=300, d=16, dtype=np.float32):
+def _fake_cgroup_parent(tmp_path, monkeypatch):
+    """A directory that looks like a cgroup v2 parent with the memory controller (plain files:
+    nothing is enforced), whose cgroups are plain directories."""
+    import shutil
+    parent = tmp_path / "cg"
+    parent.mkdir(exist_ok=True)
+    (parent / "cgroup.controllers").write_text("cpu memory pids\n")
+    (parent / "cgroup.subtree_control").write_text("memory pids\n")
+    monkeypatch.setattr(io_tune.contain._Writer, "rmdir", lambda self, p: shutil.rmtree(p))
+    monkeypatch.setenv(io_tune.contain.PARENT_ENV, str(parent))
+    return parent
+
+
+@pytest.fixture(autouse=True)
+def _hermetic(tmp_path, monkeypatch):
+    """No test here touches the machine's real cgroups or the real ring-segment cleanup: the
+    cleanup looks in a private directory, and each setting runs in its own process inside a
+    fake cgroup parent (the containment path, nothing enforced) unless a test says otherwise."""
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    monkeypatch.setattr(io_tune, "SHM_DIR", str(shm))
+    return _fake_cgroup_parent(tmp_path, monkeypatch)
+
+
+def _uncontained(monkeypatch, why="no cgroup v2 at /x"):
+    monkeypatch.setattr(io_tune.contain, "detect", lambda cap: (None, why))
+
+
+def _in_process(monkeypatch):
+    """Each harness setting runs in this process (sweep_one as its child would run it), so a
+    monkeypatch of the read path reaches it; the cap a contained setting would get is passed
+    the same way."""
+    def run_setting(cfg, a, fs, files, footers, iface, cont, system="harness"):
+        return io_tune.sweep_one(cfg, a, fs, files, footers, iface, system,
+                                 mem_cap_bytes=io_tune.setting_cap(a) if cont is not None
+                                 else None)
+    monkeypatch.setattr(io_tune, "run_setting", run_setting)
+
+
+def _corpus(root, shards=2, per=6, rows=100, d=16, dtype=np.float32):
+    """12 files by default: enough for a steady window (io_tune.steady_window) at two
+    downloads with three waves."""
     rng = np.random.default_rng(0)
     for s in range(shards):
         os.makedirs(root / f"data/{s:03d}", exist_ok=True)
@@ -171,16 +212,55 @@ class _FakeClient:
         return n
 
 
+class _StatsClient(_FakeClient):
+    """A client whose download counters grow: one stall and two retries per object."""
+
+    stall_timeout_s = 10.0
+
+    def __init__(self):
+        super().__init__()
+        self.n = {"gets": 0, "retries": 0, "stalls": 0, "part_timeouts": 0, "errors": 0,
+                  "failed_parts": 0, "head_failures": 0}
+
+    def head(self, url):
+        self.n["stalls"] += 1
+        self.n["retries"] += 2
+        return super().head(url)
+
+    def fetch_stats(self):
+        return dict(self.n)
+
+
+def test_floor_rows_record_each_object_and_the_clients_stalls():
+    """per pass: every object's start and end (the receipts file), the slowest object, the
+    idle tail after the last one, and the client's counters over the pass alone"""
+    files = [FileRef(f"/o{i}", 2**20) for i in range(6)]
+    url = {r.path: r.path for r in files}
+    rows = io_tune.floor_one(files, url, _StatsClient(), 2, 4, 1, 2, None, 0.15, 1)
+    for r in rows:
+        assert (r["fetch_stalls"], r["fetch_retries"], r["fetch_errors"]) == (6, 12, 0)
+        assert r["stall_timeout_s"] == 10.0
+        spans = r["file_spans"]
+        assert sorted(p for p, _, _ in spans) == sorted(url) and all(b <= e for _, b, e in spans)
+        assert r["max_file_s"] == pytest.approx(max(e - b for _, b, e in spans))
+        assert 0 <= r["tail_idle_s"] <= r["wall_s"]
+    # a client without counters: blank, not zero
+    (r,) = io_tune.floor_one(files, url, _FakeClient(), 2, 4, 1, 1, None, 0.15, 1)
+    assert r["fetch_stalls"] is None and r["stall_timeout_s"] is None
+
+
 def test_floor_reads_each_object_in_ranges_into_bounded_buffers():
     files = [FileRef(f"/o{i}", 10 * 2**20 + i) for i in range(5)]
     url = {r.path: r.path for r in files}
     c = _FakeClient()
     rows = io_tune.floor_one(files, url, c, 2, 4, 1, 3, None)
     assert [r["pass"] for r in rows] == [0, 1, 2] and all(r["files_in_flight"] == 2 for r in rows)
-    # GB/s is every object's bytes over the pass's wall
+    # the whole pass is every object's bytes over the pass's wall; 5 objects at 2 in flight
+    # leave no steady window with the default three waves: GBps blank, never the whole pass
     total = sum(r.size for r in files)
-    assert all(r["bytes"] == total and r["GBps"] == pytest.approx(total / r["wall_s"] / 1e9)
+    assert all(r["bytes"] == total and r["GBps_pass"] == pytest.approx(total / r["wall_s"] / 1e9)
                for r in rows)
+    assert all(r["steady"] is False and r["GBps"] is None for r in rows)
     assert all(r["buffers"] == 2 * io_tune.BUFFERS_PER_THREAD for r in rows)
     # buffers: each thread's share of the GETs (4 / 2 = 2 parts of 1 MiB), not the object
     assert io_tune.floor_buffer_bytes(2, 4, 2**20, 10 * 2**20) == 2 * 2**20
@@ -277,7 +357,7 @@ def test_end_to_end_sweep_on_a_sharded_corpus(tmp_path):
                        "--warmup-files", "1", "--gpu-rate", "0.000001"])
     assert rc == 0
     s = json.load(open(out / "summary.json"))
-    assert s["files"] == 4  # recursive listing found every shard
+    assert s["files"] == 12  # recursive listing found every shard
     assert {t["prefetch"] for t in s["sweep"]} == {1, 2}
     assert all(t["GBps"] > 0 for t in s["sweep"]) and s["floor"]
     rec = s["recommended"]
@@ -290,8 +370,8 @@ def test_end_to_end_sweep_on_a_sharded_corpus(tmp_path):
     assert "verdict: SUSTAINED" in txt and "--prefetch 1 " in txt and "io_workers: 1" in txt
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     assert len(rows) == 2  # one pass per setting
-    assert all(r["rows"] == "1200" for r in rows)  # every pass read the whole corpus: 4 x 300
-    assert s["ceiling_GBps"] == max(t["GBps"] for t in s["floor"])
+    assert all(r["rows"] == "1200" for r in rows)  # every pass read the whole corpus: 12 x 100
+    assert s["ceiling_GBps"] == max(t["GBps"] for t in io_tune.ranked(s["floor"]))
 
 
 def test_flat_listing_without_recursive_finds_nothing(tmp_path):
@@ -320,7 +400,7 @@ searches: [{{vector_type: dense, metric: cosine, k: 5}}]
                          "--conc", "16", "--part-mib", "16", "--passes", "1",
                          "--warmup-files", "0", "--no-floor"]) == 0
     s = json.load(open(out / "summary.json"))
-    assert s["files"] == 2  # include '/000/' kept one shard of two
+    assert s["files"] == 6  # include '/000/' kept one shard of two
     # the config's own setting was swept alongside the flags' grid
     got = {(t["prefetch"], t["conc"], t["part_mib"]) for t in s["sweep"]}
     assert (3, 24, 8) in got and (1, 16, 16) in got
@@ -344,6 +424,7 @@ def _rec_source(monkeypatch):
 def test_the_sweep_reads_as_a_gpu_leg(tmp_path, monkeypatch, scope, per_reader):
     """stored dtype (float16 here, never widened on the host), the GET scope and the overlap
     slots given, and a ring that counts them"""
+    _in_process(monkeypatch)
     data = _corpus(tmp_path, dtype=np.float16)
     seen = _rec_source(monkeypatch)
     drains = []
@@ -361,8 +442,8 @@ def test_the_sweep_reads_as_a_gpu_leg(tmp_path, monkeypatch, scope, per_reader):
     assert drains == [1, None, None]                          # warm-up first, then the passes
     s = json.load(open(out / "summary.json"))
     t, = s["sweep"]
-    # 2 in flight + 1 held + 2 overlap slots of 300 x 16 float16 values
-    assert t["ring_GB"] == pytest.approx((2 + 1 + 2) * 300 * 16 * 2 / 1e9)
+    # 2 in flight + 1 held + 2 overlap slots of 100 x 16 float16 values
+    assert t["ring_GB"] == pytest.approx((2 + 1 + 2) * 100 * 16 * 2 / 1e9)
     rows = list(csv.DictReader(open(out / "sweep.csv")))
     assert {int(r["per_reader_conc"]) for r in rows} == {per_reader}
 
@@ -411,6 +492,8 @@ def test_ceiling_and_rule_in_main(tmp_path, monkeypatch):
 
 def test_a_ring_over_the_available_ram_is_an_error_row(tmp_path, monkeypatch):
     """the ring must fit in the available RAM with --mem-margin kept free"""
+    _in_process(monkeypatch)
+    _uncontained(monkeypatch)
     data = _corpus(tmp_path)
     o = tmp_path / "fits"
     assert io_tune.main([str(data), "--column", "emb", "--recursive", "--out", str(o),
@@ -514,6 +597,7 @@ def test_a_floor_whose_client_cannot_be_made_is_error_rows(monkeypatch):
 
 def test_a_setting_that_fails_part_way_is_never_recommended(tmp_path, monkeypatch):
     """its earlier passes are not a result: the setting counts as failed"""
+    _in_process(monkeypatch)
     data = _corpus(tmp_path)
     calls = {"n": 0}
     real = io_tune.drain
@@ -542,15 +626,17 @@ def test_recommend_only_counts_settings_with_every_pass():
     assert io_tune.recommend(t, None, 0.03)[0]["prefetch"] == 1
 
 
-def test_the_file_count_gives_two_waves_of_the_largest_in_flight_floor_included(tmp_path):
-    data = _corpus(tmp_path, per=5)                  # 10 files
+def test_the_file_count_gives_three_waves_of_the_largest_in_flight_floor_included(tmp_path):
+    """a steady window of one wave (--steady-min-waves 1) between the fill and the drain
+    (io_tune.steady_window)"""
+    data = _corpus(tmp_path, per=7)                  # 14 files
     out = tmp_path / "out"
     assert io_tune.main([str(data), "--column", "emb", "--recursive", "--out", str(out),
                          "--prefetch", "1", "--floor-files", "4", "--conc", "4", "--part-mib", "1",
                          "--passes", "1", "--warmup-files", "0", "--min-pass-s", "1e-9",
-                         "--line-gbps", "1"]) == 0
+                         "--line-gbps", "1", "--steady-min-waves", "1"]) == 0
     s = json.load(open(out / "summary.json"))
-    assert s["files"] == 8 and "at least 8 files" in s["files_rule"]
+    assert s["files"] == 12 and "at least 12 files" in s["files_rule"]
 
 
 def test_the_floor_runs_at_the_largest_gets_and_part_size(tmp_path):
@@ -565,11 +651,12 @@ def test_the_floor_runs_at_the_largest_gets_and_part_size(tmp_path):
 
 def test_a_setting_short_of_its_passes_is_never_recommended(tmp_path, monkeypatch):
     """a setting with fewer timed passes than asked (and no error row) is not a full result"""
+    _in_process(monkeypatch)
     data = _corpus(tmp_path)
     real = io_tune.sweep_one
 
-    def one(cfg, *a):
-        rows = real(cfg, *a)
+    def one(cfg, *a, **kw):
+        rows = real(cfg, *a, **kw)
         return rows[:-1] if cfg["prefetch"] == 1 else rows
     monkeypatch.setattr(io_tune, "sweep_one", one)
     out = tmp_path / "out"
@@ -793,6 +880,7 @@ def test_the_harness_releases_its_readers_and_ring_before_novabf_starts(tmp_path
     """nova-bf's pass starts only once the paired harness's reader processes are reaped and its
     shared-memory ring is unlinked, after all of the harness's timed passes: the two never hold
     memory at the same time"""
+    _in_process(monkeypatch)
     from bench.data import sources
     made, seen = [], []
     real_source = io_tune.ParquetSource
@@ -811,9 +899,10 @@ def test_the_harness_releases_its_readers_and_ring_before_novabf_starts(tmp_path
     monkeypatch.setattr(io_tune, "ParquetSource", make)
 
     class Child:
-        def __init__(self, cfg, a, files, footers, iface):
+        def __init__(self, cfg, a, files, footers, iface, popen=None, expect=None):
             h = made[-1]
-            seen.append({"closed": h["src"]._procs is None,
+            self.proc = None
+            seen.append({"closed": h["src"]._procs is None, "popen": popen,
                          "alive": [p.pid for p in h["procs"] if p.is_alive()],
                          "segments": glob.glob(sources._shm_path(h["prefix"]) + "*"),
                          "had": (len(h["procs"]), len(h["segments"]))})
@@ -833,11 +922,15 @@ def test_the_harness_releases_its_readers_and_ring_before_novabf_starts(tmp_path
     assert x["had"][0] > 0 and x["had"][1] > 0           # the harness had readers and a ring
     assert x["closed"] and x["alive"] == [] and x["segments"] == []
     assert x["harness_passes"] == [0, 1]                 # every harness pass ran first
+    # nova-bf starts in its own capped cgroup too
+    assert x["popen"] is not None and x["popen"].__self__.path.startswith(
+        os.environ[io_tune.contain.PARENT_ENV])
 
 
 def test_a_harness_that_keeps_its_memory_gets_no_novabf_pass(tmp_path, monkeypatch):
     """a reader or ring segment outliving the harness's close: an error row each side, and
     nova-bf is never started"""
+    _in_process(monkeypatch)
     monkeypatch.setattr(io_tune, "release", lambda src: (src.close(), ["reader pid 1"])[1])
     started = []
     monkeypatch.setattr(io_tune, "NovabfChild", lambda *a, **k: started.append(1))
@@ -890,7 +983,7 @@ def test_a_pass_past_its_deadline_is_an_error_row(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- sparse and multivector
-def _codec_corpus(root, modality, shards=2, per=2, rows=120):
+def _codec_corpus(root, modality, shards=2, per=6, rows=40):
     """A sharded corpus of one sparse struct<indices, values> or multivector list<list<float>>
     column, rows of varying length (empty ones included), two row groups a file; returns
     (data dir, {path: the column as python lists})."""
@@ -931,11 +1024,15 @@ from bench.data.formats import multivector as multivec  # noqa: E402
 from bench.data.formats import sparse  # noqa: E402
 
 
+@pytest.mark.parametrize("ahead", ["0", "1"], ids=["plain", "read_ahead"])
 @pytest.mark.parametrize("modality", ["sparse", "multivector"])
-def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, modality):
+def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, modality, ahead):
     """the source is built as a GPU leg of that modality builds it (its codec, the stored
     dtype), and every timed pass hands the consumer exactly the rows and values in the files,
-    in order; rows and bytes are counted per row, not per packed byte"""
+    in order; rows and bytes are counted per row, not per packed byte. With read-ahead the
+    same, from twice the reader processes and a wider ring, and the rows say so"""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", ahead)
+    _in_process(monkeypatch)
     data, want = _codec_corpus(tmp_path, modality)
     seen, passes = [], []
     real_source = io_tune.ParquetSource
@@ -957,7 +1054,10 @@ def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, m
     out = tmp_path / "out"
     assert io_tune.main([str(data), "--column", "vec", "--modality", modality, "--recursive",
                          "--out", str(out), "--prefetch", "2", "--conc", "16", "--passes", "2",
-                         "--warmup-files", "1", "--no-floor", "--extra-slots", "2"]) == 0
+                         "--warmup-files", "1", "--no-floor", "--extra-slots", "2",
+                         # 12 files hold one wave of read-ahead's 4 in flight, not the default 3,
+                         # and the settings must rank for the recommendation's nova-bf lines
+                         "--steady-min-waves", "1"]) == 0
     (a, kw), = seen
     assert a[4] is None and kw["codec"] is io_tune.CODECS[modality]
     assert kw["codec"] is {"sparse": sparse.CODEC, "multivector": multivec.CODEC}[modality]
@@ -971,14 +1071,18 @@ def test_the_sweep_times_the_modalitys_own_harness_read(tmp_path, monkeypatch, m
             else:
                 assert rows == want[path]
     rows = list(csv.DictReader(open(out / "sweep.csv")))
-    assert [int(r["rows"]) for r in rows] == [480, 480]             # 4 files x 120 rows
+    assert [int(r["rows"]) for r in rows] == [480, 480]             # 12 files x 40 rows
+    on = ahead == "1"
+    window = 4 if on else 2                                         # max(prefetch, 2 x downloads)
+    assert all((r["read_ahead"], r["downloads"], r["readers"], r["reader_procs"], r["window"])
+               == (str(on), "2", "2", "4" if on else "2", str(window)) for r in rows)
     s = json.load(open(out / "summary.json"))
     assert s["modality"] == modality and s["column"] == "vec"
-    # the ring: 2 in flight + 1 held + 2 overlap slots of the largest packed block
+    # the ring: the window + 1 held + 2 overlap slots of the largest packed block
     foot = {p: io_tune.read_footer(*io_tune.list_parquet(str(data), recursive=True)[:1], p, "vec")
             for p in want}
     block = max(io_tune.CODECS[modality].block_bytes(f, None) for f in foot.values())
-    assert s["sweep"][0]["ring_GB"] == pytest.approx(5 * block / 1e9)
+    assert s["sweep"][0]["ring_GB"] == pytest.approx((window + 3) * block / 1e9)
     assert float(rows[0]["column_bytes"]) == sum(f.column_bytes for f in foot.values())
     txt = open(out / "summary.txt").read()
     key = io_tune.NOVABF_NATIVE_KEY[modality]   # sparse: rust_fetch_sparse; multivector: _columns
@@ -1002,31 +1106,42 @@ def _dense_src(prefetch, pool, cpus=32):
     downloads, readers, window = sources.reader_layout(prefetch, prefetch, 100)
     cpu, io = sources.reader_pool_threads(cpus, 0, downloads, pool)
     block = 1_200_000 * 1024 * 2
-    return SimpleNamespace(codec=None, reader="process", readers=readers, downloads=downloads,
-                           window=window, extra_slots=0, reader_pa_threads=(cpu, io),
-                           max_block_bytes=lambda: block)
+    src = SimpleNamespace(codec=None, reader="process", readers=readers, downloads=downloads,
+                          window=window, extra_slots=0, reader_pa_threads=(cpu, io),
+                          reader_split=False, rust_fetch_overlap=True,
+                          max_block_bytes=lambda: block, read_footers=lambda: {})
+    src.client_decode = lambda: sources.ParquetSource.client_decode(src)
+    return src
 
 
 def test_dense_readers_memory_accepts_and_refuses(monkeypatch):
     """a synthetic, realistically sized dense corpus (1.2M rows of 1024-D fp16 per file in 12
-    Snappy row groups of 200 MB) on 100 GB of MemAvailable, 15 % kept free: 16 readers
-    splitting 32 CPUs fit; 16 readers that may each decode on all 32 do not. Each reader
-    process holds 8 chunks downloading, one waiting (its 256 MiB backlog share), its decoding
-    ones, and 64 MiB of scratch per decoding chunk."""
+    Snappy row groups of 200 MB) on 100 GB of MemAvailable, 15 % kept free: every reader process
+    gets nova-bf's whole decode thread count (reader_decode_threads), so with nova-bf's 16 on
+    32 CPUs each of 16 readers may decode all 12 chunks of its file at once, and does not fit;
+    with NOVA_BF_RUST_FETCH_DECODE_THREADS=1 each decodes one chunk at a time and fits. Each
+    reader process may hold every chunk of its file (8 downloading, its decoding ones and the
+    rest waiting in its backlog), and 64 MiB of scratch per decoding chunk."""
+    for k in ("NOVA_BF_RUST_FETCH_DECODE_THREADS", "NOVA_BF_RUST_FETCH_THREADS",
+              "NOVA_BF_RUST_FETCH_BACKLOG_MIB", "NOVA_BF_RUST_FETCH_STAGING_MIB"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(sources, "novabf_cpus", lambda: 32)
     big = sources.Footer(1_200_000, 12, 12 * 200_000_000, 1024, "halffloat", 16, 100_000,
                          "list", "SNAPPY")
     footers = {"a": big, "b": sources.Footer(100, 1, 400_000, 1024, "halffloat", 16, 100,
                                              "list", "SNAPPY")}
     c, scratch, ring = 200_000_000, 64 << 20, 17 * 1_200_000 * 1024 * 2
     room = 0.85 * 100e9
-    split, full = _dense_src(16, "split"), _dense_src(16, "full")
-    # split: 2 decode threads each
-    assert io_tune.reader_transient_bytes(split, footers) == 16 * ((8 + 1 + 2) * c + 2 * scratch)
-    assert io_tune.ring_bytes(split, 100) == ring
-    assert ring + io_tune.reader_transient_bytes(split, footers) <= room
-    # full: every chunk of the file may decode at once
-    assert io_tune.reader_transient_bytes(full, footers) == 16 * (12 * c + 12 * scratch)
-    assert ring + io_tune.reader_transient_bytes(full, footers) > room
+    src = _dense_src(16, "split")
+    assert io_tune.ring_bytes(src, 100) == ring
+    # nova-bf's 16 decode threads in every process: all 12 chunks of a file may decode at once
+    assert io_tune.reader_transient_bytes(src, footers) == 16 * (12 * c + 12 * scratch)
+    assert ring + io_tune.reader_transient_bytes(src, footers) > room
+    # one decode thread per process: one chunk decoding at a time
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "1")
+    assert io_tune.reader_transient_bytes(src, footers) == 16 * (12 * c + 1 * scratch)
+    assert ring + io_tune.reader_transient_bytes(src, footers) <= room
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_DECODE_THREADS")
     # the inline reader: rust_fetch's defaults (a decode thread per usable CPU)
     monkeypatch.setattr(sources, "usable_cpu_count", lambda: 4)
     inline = _dense_src(16, "split")
@@ -1037,6 +1152,8 @@ def test_dense_readers_memory_accepts_and_refuses(monkeypatch):
 def test_the_readers_decode_memory_counts_against_the_available_ram(tmp_path, monkeypatch):
     """a codec column's readers hold the fetched chunks and the decoded table besides the ring:
     a setting whose ring fits but whose readers do not is an error row"""
+    _in_process(monkeypatch)
+    _uncontained(monkeypatch)
     data, _ = _codec_corpus(tmp_path, "multivector")
     o = tmp_path / "fits"
     args = [str(data), "--column", "vec", "--modality", "multivector", "--recursive",
@@ -1146,3 +1263,867 @@ searches: [{{vector_type: sparse, metric: dot, k: 5}}]
     # the header names the switch the sparse read goes through
     txt = open(out / "summary.txt").read()
     assert "(rust_fetch_sparse True)" in txt and "rust_fetch_dense" not in txt
+
+
+# ---------------------------------------------------------------- memory containment
+# the columns a harness pass row has always had
+PASS_COLUMNS = {"prefetch", "workers", "conc", "part_mib", "system", "started", "readers",
+                "per_reader_conc", "pass", "wall_s", "rows", "column_bytes", "GBps",
+                "nic_rx_GBps", "files_per_s", "reader_cores", "parent_cores", "fallbacks",
+                "ring_GB", "start_s", "first_block_s", "mem_base_GB", "mem_peak_GB"}
+# the reader layout, the read knobs each pass ran with, the whole-pass rates and the steady
+# window's (the steady rate is GBps / files_per_s)
+PASS_COLUMNS |= {"downloads", "reader_procs", "window", "read_ahead", "read_ahead_setting",
+                 "read_ahead_why", "rust_fetch_overlap", "GBps_pass", "files_per_s_pass", "vector_GBps", "steady", "steady_GBps", "steady_bytes",
+                 "steady_files", "steady_files_per_s", "steady_k", "steady_s", "steady_waves"}
+# the overlap's setting, the window's ends and its span-based rate, the NIC's check of it and
+# the readers' rust_fetch download counters
+PASS_COLUMNS |= {"rust_fetch_overlap_setting", "steady_t_lo", "steady_t_hi", "steady_GBps_span",
+                 "nic_steady_GBps", "nic_peak_1s_GBps", "steady_nic_flag",
+                 "steady_nic_excluded", *io_tune.FETCH_STAT_KEYS}
+# the readers' rust_fetch decode threads, in all and per process
+PASS_COLUMNS |= {"rust_fetch_decode_threads", "reader_rust_fetch_decode_threads"}
+SUMMARY_KEYS = {"corpus", "modality", "column", "nova_bf_config", "files", "bytes", "instance",
+                "omp_num_threads", "nic_GBps", "floor", "sweep", "gpu_rate_GBps",
+                "ceiling_GBps", "target_GBps", "basis", "within", "close_band", "recommended",
+                "close_calls",
+                "warnings", "novabf", "seed", "floor_order", "sweep_order", "files_rule",
+                "line_rate_GBps", "passes", "args",
+                "read_ahead", "collapsed", "ceiling_pass_GBps", "steady_min_waves",
+                "steady_min_files"}
+CHILD = "--setting-child"
+
+
+def _args(data, out, *extra):
+    return [str(data), "--column", "emb", "--recursive", "--out", str(out), "--conc", "16",
+            "--part-mib", "1", "--passes", "2", "--warmup-files", "1", "--no-floor", *extra]
+
+
+def _cgroups_left():
+    return [p for p in os.scandir(os.environ[io_tune.contain.PARENT_ENV]) if p.is_dir()]
+
+
+def test_a_normal_run_records_the_same_columns_contained_or_in_process(tmp_path, monkeypatch):
+    """each setting in its own capped process: the same rows, columns, sweep table and
+    recommendation as the harness pass run in the tune's own process; nothing left behind"""
+    data = _corpus(tmp_path)
+    parent = os.environ[io_tune.contain.PARENT_ENV]
+    out = tmp_path / "out"
+    assert io_tune.main(_args(data, out, "--prefetch", "1", "2", "--seed", "3")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert set(rows[0]) == PASS_COLUMNS and len(rows) == 4
+    assert all(r["rows"] == "1200" and float(r["GBps"]) > 0 for r in rows)
+    s = json.load(open(out / "summary.json"))
+    assert set(s) == SUMMARY_KEYS | {"containment"} and s["warnings"] == []
+    assert s["containment"]["kind"].startswith(f"cgroup v2 under {parent} (direct)")
+    assert s["recommended"] and "memory: cgroup v2 under" in open(out / "summary.txt").read()
+    assert not _cgroups_left() and not list(out.glob(".setting.*"))  # nothing left behind
+    _in_process(monkeypatch)
+    out2 = tmp_path / "out2"
+    assert io_tune.main(_args(data, out2, "--prefetch", "1", "2", "--seed", "3")) == 0
+    rows2 = list(csv.DictReader(open(out2 / "sweep.csv")))
+    assert list(rows2[0]) == list(rows[0])
+    assert [(r["prefetch"], r["pass"], r["rows"]) for r in rows2] == \
+        [(r["prefetch"], r["pass"], r["rows"]) for r in rows]
+    s2 = json.load(open(out2 / "summary.json"))
+    assert [set(t) for t in s2["sweep"]] == [set(t) for t in s["sweep"]]
+    assert set(s2["recommended"]) == set(s["recommended"])
+
+
+def test_the_estimate_no_longer_refuses_a_contained_setting(tmp_path, monkeypatch, capfd):
+    """a cap below the ring + reader estimate: the setting still runs (the cgroup, not the
+    estimate, enforces memory), its rows carry the estimate as a note"""
+    data = _corpus(tmp_path)
+    monkeypatch.setattr(io_tune, "setting_cap", lambda a: 1 << 10)
+    out = tmp_path / "out"
+    assert io_tune.main(_args(data, out, "--prefetch", "2")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert len(rows) == 2 and not any(r.get("error") for r in rows)
+    assert all(r["rows"] == "1200" and "over the setting's memory cap" in r["mem_estimate_note"]
+               for r in rows)
+    assert json.load(open(out / "summary.json"))["recommended"]["prefetch"] == 2
+    assert "NOTE: memory estimate" in capfd.readouterr().out
+
+
+def test_without_containment_the_tune_says_so_and_runs_uncapped(tmp_path, monkeypatch, capfd):
+    """no usable cgroup: a loud warning, each setting still in its own (uncapped) process,
+    the same columns (the estimate still refuses there: see the refusal tests above)"""
+    _uncontained(monkeypatch)
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_args(data, out, "--prefetch", "1")) == 0
+    assert "MEMORY CONTAINMENT UNAVAILABLE (no cgroup v2 at /x)" in capfd.readouterr().err
+    s = json.load(open(out / "summary.json"))
+    assert s["containment"] == {"kind": None, "why_not": "no cgroup v2 at /x"}
+    assert len(s["warnings"]) == 1 and "MEMORY CONTAINMENT UNAVAILABLE" in s["warnings"][0]
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert set(rows[0]) == PASS_COLUMNS and s["recommended"]
+
+
+def _kill_first_setting(monkeypatch, nth=0):
+    """Setting process number `nth` killed right after it starts, with a ring segment of its own
+    left in the shared-memory directory, as the kernel kills a cgroup at its cap (its
+    memory.events and memory.peak say so). Returns [(pid, segment)]."""
+    import signal
+    real_popen = io_tune.contain.Cgroup.popen
+    killed, seen = [], []
+
+    def popen(self, argv, **kw):
+        p = real_popen(self, argv, **kw)
+        if CHILD in argv and len(seen) == nth and not killed:
+            seg = f"{io_tune.SHM_DIR}/{sources.SHM_PREFIX}{p.pid}-test-slot"
+            open(seg, "w").close()
+            killed.append((p.pid, seg))
+            with open(os.path.join(self.path, "memory.events"), "w") as f:
+                f.write("low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 1\n")
+            with open(os.path.join(self.path, "memory.peak"), "w") as f:
+                f.write(str(3 << 30))
+            os.kill(p.pid, signal.SIGKILL)
+        if CHILD in argv:
+            seen.append(p.pid)
+        return p
+    monkeypatch.setattr(io_tune.contain.Cgroup, "popen", popen)
+    return killed
+
+
+def test_a_setting_killed_at_its_cap_is_recorded_and_the_next_runs(tmp_path, monkeypatch):
+    """the kernel's kill inside a setting's cgroup (simulated on a fake cgroup): that setting is
+    one out-of-memory row with its peak, never recommended; its ring segment and cgroup are
+    removed; the next setting runs and is recommended"""
+    killed = _kill_first_setting(monkeypatch)
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_args(data, out, "--prefetch", "1", "2", "--seed", "1")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    oom = [r for r in rows if r.get("oom") == "True"]
+    assert len(oom) == 1 and oom[0]["error"].startswith("OutOfMemory: killed at the memory cap")
+    assert "peak 3.0 GiB" in oom[0]["error"] and float(oom[0]["cg_peak_GiB"]) == 3.0
+    assert oom[0]["contained"] == "True" and float(oom[0]["mem_cap_GiB"]) > 0
+    ok = [r for r in rows if not r.get("error")]
+    assert len(ok) == 2 and oom[0]["prefetch"] not in {r["prefetch"] for r in ok}
+    assert all(r["rows"] == "1200" for r in ok)
+    assert not os.path.exists(killed[0][1])                          # its ring segment removed
+    assert not _cgroups_left() and not list(out.glob(".setting.*"))
+    s = json.load(open(out / "summary.json"))
+    assert s["recommended"]["prefetch"] == int(ok[0]["prefetch"])
+    assert [t["prefetch"] for t in s["sweep"]] == [int(ok[0]["prefetch"])]
+    assert any("ran out of memory at the cap" in w for w in s["warnings"])
+    assert "1 setting(s) failed" in open(out / "summary.txt").read()
+
+
+def test_a_paired_harness_killed_at_its_cap_still_lets_novabf_report(tmp_path, monkeypatch):
+    """the paired harness pass killed at its cap is an out-of-memory harness_paired row; the
+    nova-bf child (stubbed) still runs once the dead setting's ring is gone"""
+    _kill_first_setting(monkeypatch, nth=1)
+    ran = []
+
+    class Child:
+        def __init__(self, cfg, a, files, footers, iface, popen=None, expect=None):
+            self.cfg, self.proc = cfg, None
+            ran.append(cfg)
+
+        def one_pass(self, p, harness_row=None):
+            pass
+
+        def close(self, passes):
+            return [{**self.cfg, "system": "novabf", "error": "stub"}]
+    monkeypatch.setattr(io_tune, "NovabfChild", Child)
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    # the sweep's setting is the first setting process, the paired harness the second (killed)
+    assert io_tune.main(_args(data, out, "--prefetch", "1", "--novabf-config",
+                              str(_nb_cfg(tmp_path)), "--novabf-points", "all")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    paired = [r for r in rows if r["system"] == "harness_paired"]
+    assert [r.get("oom") for r in rows if r["system"] == "harness"] == ["", ""]
+    assert len(paired) == 1 and paired[0]["oom"] == "True" and len(ran) == 1
+
+
+def test_an_uncapped_setting_killed_is_an_error_row_and_cleaned_up(tmp_path, monkeypatch):
+    """no cgroup: a setting's process SIGKILLed (the kernel's OOM killer, say) is an error row
+    naming that, its ring segments are removed and the next setting runs"""
+    import signal
+    _uncontained(monkeypatch)
+    real_popen = io_tune.subprocess.Popen
+    killed = []
+
+    def popen(argv, *a, **kw):
+        p = real_popen(argv, *a, **kw)
+        if CHILD in argv and not killed:
+            seg = f"{io_tune.SHM_DIR}/{sources.SHM_PREFIX}{p.pid}-test-slot"
+            open(seg, "w").close()
+            killed.append(seg)
+            os.kill(p.pid, signal.SIGKILL)
+        return p
+    monkeypatch.setattr(io_tune.subprocess, "Popen", popen)
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_args(data, out, "--prefetch", "1", "2", "--seed", "1")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    bad = [r for r in rows if r.get("error")]
+    assert len(bad) == 1 and "exited -9 without results" in bad[0]["error"]
+    assert "out-of-memory killer" in bad[0]["error"]
+    assert len([r for r in rows if not r.get("error")]) == 2
+    assert not os.path.exists(killed[0])
+
+
+def test_a_new_tune_cleans_what_a_killed_one_left(tmp_path):
+    """a SIGKILLed driver's cgroups and its dead processes' ring segments are removed at the
+    next tune's start; a live process's segment is kept"""
+    p = subprocess.Popen(["true"])
+    p.wait()
+    parent = os.environ[io_tune.contain.PARENT_ENV]
+    stale = os.path.join(parent, f"{io_tune.contain.STALE_PREFIX}{p.pid}-1-x")
+    os.mkdir(stale)
+    dead = f"{io_tune.SHM_DIR}/{sources.SHM_PREFIX}{p.pid}-test-slot"
+    live = f"{io_tune.SHM_DIR}/{sources.SHM_PREFIX}{os.getpid()}-test-slot"
+    for x in (dead, live):
+        open(x, "w").close()
+    data = _corpus(tmp_path)
+    assert io_tune.main(_args(data, tmp_path / "out", "--prefetch", "1", "--passes", "1")) == 0
+    assert not os.path.exists(stale) and not os.path.exists(dead) and os.path.exists(live)
+
+
+def test_an_interrupted_tune_kills_the_setting_it_was_running(tmp_path, monkeypatch):
+    """Ctrl-C / SIGTERM / an exception while a setting runs: the driver's cleanup kills it and
+    removes its cgroup"""
+    started = []
+
+    def run_setting(cfg, a, fs, files, footers, iface, cont, system="harness"):
+        cg = cont.cgroup("x")
+        started.append(cg.popen(["sleep", "60"]))
+        raise KeyboardInterrupt
+    monkeypatch.setattr(io_tune, "run_setting", run_setting)
+    data = _corpus(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        io_tune.main(_args(data, tmp_path / "out", "--prefetch", "1"))
+    assert started[0].wait(timeout=10) == -9
+    assert not _cgroups_left()
+
+
+# ---- read-ahead and the steady window ---------------------------------------------------------
+def test_the_steady_window_drops_the_fill_and_the_drain():
+    """receipts 1..N (k in flight): the window holds receipts k+1 .. N-k, its rate their
+    bytes over the gap between the mean receipt of the first k and of the window's last k;
+    fewer than (2 + waves) k files have none"""
+    nbytes = {f"f{i}": 10 for i in range(9)}
+    # the fill (files 0-1), a steady middle at 1 s / file, a slow drain (files 7-8)
+    t = [4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 30.0, 31.0]
+    got = [(t[i], f"f{i}") for i in reversed(range(9))]          # any order
+    # 9 files at k = 2 hold 5 inside: 2 waves, short of the default 3
+    assert io_tune.steady_window(got, 2, nbytes)["steady"] is False
+    assert io_tune.steady_window(got, 2, nbytes, 3)["steady_waves"] == 3
+    st = io_tune.steady_window(got, 2, nbytes, 2)
+    # files 2..6 inside; the fill's mean receipt 5.0 s, the window's last two 10.0 s:
+    # 50 bytes over 5 s; the drain never counts
+    assert st["steady"] and st["steady_s"] == pytest.approx(5.0) and st["steady_files"] == 5
+    assert (st["steady_t_lo"], st["steady_t_hi"]) == (5.0, 10.0)
+    assert st["steady_bytes"] == 50
+    assert st["steady_GBps"] == pytest.approx(10 / 1e9)
+    assert st["steady_GBps_span"] == pytest.approx(50 / 5.0 / 1e9)
+    row = io_tune.with_steady({}, got, 2, nbytes, sum(nbytes.values()), 32.0, 2)
+    assert row["GBps"] == st["steady_GBps"] and row["files_per_s"] == pytest.approx(1.0)
+    assert row["GBps_pass"] == pytest.approx(sum(nbytes.values()) / 32.0 / 1e9)
+    assert row["files_per_s_pass"] == pytest.approx(9 / 32.0)
+    # every receipt kept for the receipts file, in time order, with its bytes
+    assert row["receipts"][0] == [4.5, "f0", 10] and len(row["receipts"]) == 9
+    # 5 files at k = 2 and one wave: no steady window; GBps blank (the whole pass never
+    # stands in), flagged
+    short = io_tune.with_steady({}, got[:5], 2, nbytes, 100, 10.0, 1)
+    assert short["steady"] is False and "fewer than 6" in short["steady_why"]
+    assert short["GBps"] is None and short["files_per_s"] is None
+    assert short["GBps_pass"] == pytest.approx(100 / 10.0 / 1e9)
+    assert io_tune.steady_warnings([short]) and not io_tune.steady_warnings([row])
+
+
+def test_the_steady_rate_is_not_set_by_two_bunched_end_receipts():
+    """deliveries in waves of 5 files a second (1 byte each; the true rate 5 bytes a second),
+    each wave's receipts spread over 0.4 s, k = 4 in flight: the window's first receipt is a
+    wave's 4th and its last a wave's 1st, so bytes over the span between those two reads
+    low; the mean receipt of a whole wave at each end does not"""
+    m, k, waves = 5, 4, 10
+    got, nbytes = [], {}
+    for w in range(waves):
+        for j in range(m):
+            p = f"w{w}f{j}"
+            got.append((w + 0.4 * j / m, p))
+            nbytes[p] = 1
+    st = io_tune.steady_window(got, k, nbytes, 1)
+    assert st["steady_GBps"] * 1e9 == pytest.approx(m, rel=0.02)
+    assert st["steady_GBps_span"] * 1e9 < 0.97 * m
+
+
+def _parallel_receipts(k, waves, jitter, rng):
+    """(2 + waves) k files of 1 byte through k parallel downloads, each taking the next file
+    when its last is received, every file 1 s +- `jitter`: the true rate is k bytes a
+    second"""
+    import heapq
+    free, got = [(0.0, w) for w in range(k)], []
+    for i in range((2 + waves) * k):
+        t, w = heapq.heappop(free)
+        t += 1 + rng.uniform(-jitter, jitter)
+        got.append((t, f"f{i}"))
+        heapq.heappush(free, (t, w))
+    return got
+
+
+@pytest.mark.parametrize("waves", [1, 2, 3])
+@pytest.mark.parametrize("k", [4, 8, 16, 32])
+@pytest.mark.parametrize("jitter", [0.0, 0.02, 0.10, 0.30])
+def test_the_steady_rate_is_unbiased_over_few_waves(waves, k, jitter):
+    """k parallel downloads (lock-step at no jitter): the steady rate averages to the true
+    one within 2% at every wave count down to a single wave"""
+    import random
+    rng = random.Random(1000 * waves + 10 * k + int(100 * jitter))
+    trials = 1 if jitter == 0 else 60
+    fits = []
+    for _ in range(trials):
+        got = _parallel_receipts(k, waves, jitter, rng)
+        st = io_tune.steady_window(got, k, {p: 1 for _, p in got}, waves)
+        assert st["steady"]
+        fits.append(st["steady_GBps"] * 1e9 / k)
+    assert sum(fits) / len(fits) == pytest.approx(1.0, abs=0.02)
+
+
+def test_the_steady_k_is_the_files_in_flight():
+    assert io_tune.steady_k(8, 16, True) == 16 and io_tune.steady_k(8, 16, False) == 8
+    assert io_tune.steady_k(8, 8, None) == 8
+
+
+def test_the_filtered_split_without_read_ahead_counts_every_reader_process():
+    """the filtered split's n + ceil(n / 2) reader processes each hold a file: k is those,
+    not the n downloads, read-ahead or not (the split's window of 2n has more slots than
+    reader processes); plain read-ahead's 2n reader processes fill its window of 2n"""
+    assert io_tune.steady_k(16, 32, False, 24) == 24
+    assert io_tune.steady_k(16, 32, True, 24) == 24
+    assert io_tune.steady_k(16, 16, False, 16) == 16
+    assert io_tune.steady_k(16, 32, True, 32) == 32
+    cfg = {"prefetch": 16, "workers": 16}
+    assert io_tune.setting_k(cfg, split=True) == 24
+    assert io_tune.setting_k(cfg, split=True, read_ahead=True) == 24
+    assert io_tune.setting_min_files(cfg, 3, split=True, read_ahead=True) == 120
+    assert io_tune.setting_k(cfg) == 16 and io_tune.setting_k(cfg, read_ahead=True) == 32
+    assert io_tune.setting_min_files(cfg, 3, split=True) == 120
+
+
+def test_novabfs_steady_window_is_in_the_file_floor(monkeypatch):
+    """nova-bf's reader holds 2 x io_workers files with read-ahead (io_workers without): its
+    (2 + W) k is in the files a filtered tune picks, beyond the harness split's 1.5n"""
+    monkeypatch.delenv("NOVA_BF_IO_READ_AHEAD")
+    assert io_tune.novabf_min_files(16, 3) == 160
+    assert io_tune.min_pick(16, 3, 0, split=True) == 120
+    assert io_tune.min_pick(16, 3, 0, split=True, novabf=16) == 160
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "0")
+    assert io_tune.novabf_min_files(16, 3) == 80
+    assert io_tune.min_pick(16, 3, 0, split=True, novabf=16) == 120
+
+
+def test_too_few_files_for_a_setting_warn_before_the_run_with_the_files_it_needs():
+    """a screen (steady_min_files 0) on fewer files than a setting's (2 + W) k: the warning
+    names that setting and the --max-files that ranks it; none when every setting fits"""
+    needs = {"4/4/1024/16": 40, "16/16/1024/16": 160, "8/8/1024/16": 80}
+    (w,) = io_tune.short_pass_warnings(101, 0, 5000, needs, 3)
+    assert "16/16/1024/16 (needs 160)" in w and "4/4" not in w and "8/8" not in w
+    assert "--max-files 160" in w and "NOT BE RANKED" in w
+    assert not io_tune.short_pass_warnings(160, 0, 5000, needs, 3)
+    (w,) = io_tune.short_pass_warnings(101, 0, 120, needs, 3)
+    assert "only 120 files" in w
+
+
+def test_min_files_is_a_floor_raised_to_the_steady_window(monkeypatch):
+    files = [FileRef(f"f{i}", 1) for i in range(500)]
+    got, why = io_tune.pick_files(files, 0, 20, 3.0, 160, 101)
+    assert len(got) == 160 and "raised" in why
+    assert len(io_tune.pick_files(files, 0, 20, 3.0, 40, 101)[0]) == 101
+    assert len(io_tune.pick_files(files, 7, 20, 3.0, 160, 101)[0]) == 7   # --max-files exact
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "0")
+    assert io_tune.min_pick(16, 3, 0, split=True) == 120 and io_tune.min_pick(16, 3, 0) == 80
+
+
+def test_close_calls_count_only_the_settings_recommend_could_pick():
+    """a setting over the memory cap, or short of the passes, is no close call"""
+    table = [_st(1, 1.00, n=3, GBps_min=0.95, GBps_max=1.05),
+             _st(2, 0.99, n=3, GBps_min=0.95, GBps_max=1.05, mem_peak_GB=50.0),
+             _st(4, 0.99, n=2, GBps_min=0.95, GBps_max=1.05)]
+    assert len(io_tune.close_calls(table, 1.0)) == 3
+    got = io_tune.close_calls(table, 1.0, 0.0, mem_cap=10.0, passes=3)
+    assert [t["prefetch"] for t in got] == [1]
+
+
+class _Nic(io_tune.NicTrace):
+    """A NicTrace over given samples (monotonic seconds, bytes)."""
+
+    def __init__(self, samples):
+        super().__init__("eth-test")
+        self.samples = list(samples)
+
+
+def test_the_nic_check_flags_a_steady_rate_the_nic_contradicts():
+    """10 bytes a second on the NIC: a window reading 10 is fine, one reading 12 is above
+    both the NIC's rate over the window and its busiest second"""
+    nic = _Nic([(100.0 + 0.5 * i, 5 * i) for i in range(41)])     # 20 s at 10 B/s
+    assert nic.rate(102.0, 104.0) == pytest.approx(10.0)
+    assert nic.peak(100.0, 120.0) == pytest.approx(10.0)
+    assert nic.at(100.25) == pytest.approx(2.5)
+    ok = {"steady": True, "steady_t_lo": 2.0, "steady_t_hi": 12.0, "steady_GBps": 10e-9}
+    r = io_tune.nic_check(ok, nic, 100.0, 20.0)
+    assert r["nic_steady_GBps"] == pytest.approx(10e-9) and r["steady_nic_flag"] is None
+    bad = dict(ok, steady_GBps=12e-9)
+    r = io_tune.nic_check(bad, nic, 100.0, 20.0)
+    assert "busiest second" in r["steady_nic_flag"] and "same window" in r["steady_nic_flag"]
+    assert r["steady_nic_excluded"]                                 # 20% over: beyond the margin
+    assert io_tune.nic_warnings([{"steady_nic_flag": r["steady_nic_flag"]}])
+    assert not io_tune.nic_warnings([{"steady_nic_flag": None}])
+    # no samples (no iface): no check
+    assert io_tune.nic_check(ok, io_tune.NicTrace(None), 100.0, 20.0) == {}
+    # a window reading 3x the NIC's rate is still flagged
+    assert io_tune.nic_check(dict(ok, steady_GBps=30e-9), nic, 100.0, 20.0)["steady_nic_flag"]
+    # a NIC that carried under NIC_MIN_SHARE of the window's bytes is not the transport: no flag
+    far = dict(ok, steady_GBps=300e-9)
+    assert io_tune.nic_check(far, nic, 100.0, 20.0)["steady_nic_flag"] is None
+    # with_steady carries it, and the samples since the pass started
+    got = [(0.5 * i, f"f{i}") for i in range(1, 30)]
+    row = io_tune.with_steady({}, got, 2, {f"f{i}": 6 for i in range(30)}, 1, 20.0, 1, nic,
+                              100.0)
+    assert row["steady"] and row["steady_GBps"] * 1e9 == pytest.approx(12.0)
+    assert row["steady_nic_flag"] and row["nic_samples"][0] == [0.0, 0]
+
+
+def test_a_steady_rate_a_little_above_the_nic_is_flagged_but_still_counts():
+    """above the NIC by more than NIC_TOLERANCE but within NIC_MARGIN: a warning and
+    steady_nic_flag, never an exclusion; the setting stays ranked"""
+    nic = _Nic([(100.0 + 0.5 * i, 5 * i) for i in range(41)])     # 20 s at 10 B/s
+    ok = {"steady": True, "steady_t_lo": 2.0, "steady_t_hi": 12.0}
+    g = 10 * (1 + (io_tune.NIC_TOLERANCE + io_tune.NIC_MARGIN) / 2)
+    r = io_tune.nic_check(dict(ok, steady_GBps=g * 1e-9), nic, 100.0, 20.0)
+    assert r["steady_nic_flag"] and not r["steady_nic_excluded"]
+    r = io_tune.nic_check(dict(ok, steady_GBps=10.1e-9), nic, 100.0, 20.0)
+    assert r["steady_nic_flag"] and "busiest second" in r["steady_nic_flag"]
+    assert not r["steady_nic_excluded"]                             # above the peak, barely
+    keys = ["prefetch", "workers", "conc", "part_mib"]
+    rows = _nic_rows(4, 2.0) + _nic_rows(8, 2.5, "steady 2.5 > the NIC's 2.3", excluded=False)
+    table = io_tune.summarise(rows, keys)
+    assert sorted(t["prefetch"] for t in io_tune.ranked(table)) == [4, 8]
+    assert "nic_flag" not in next(t for t in table if t["prefetch"] == 8)
+    (w,) = io_tune.nic_warnings(rows)
+    assert "still count" in w and "8/8/16/16" in w
+    assert io_tune.nic_note(rows[2]).startswith("  NIC FLAG (kept)")
+    assert io_tune.nic_note({**rows[2], "steady_nic_excluded": True}).startswith("  NIC EXCLUDED")
+
+
+def _ring_pass(d, w, sizes, cap):
+    """An honest in-order pass: `d` downloads share one unit of bandwidth (at most `cap`
+    each), `w` ring slots, an instant in-order consumer. Returns the receipts (time, index)
+    and the NIC's samples (time, bytes received) at every change of rate."""
+    t, nxt, used, active, done, rec, nic = 0.0, 0, 0, {}, {}, [], [(0.0, 0.0)]
+    while used < len(sizes):
+        while nxt < len(sizes) and nxt < used + w and len(active) < d:
+            active[nxt] = sizes[nxt]
+            nxt += 1
+        r = min(1.0 / len(active), cap)
+        dt = min(v / r for v in active.values())
+        t += dt
+        nic.append((t, nic[-1][1] + r * len(active) * dt))
+        for i in list(active):
+            active[i] -= r * dt
+            if active[i] <= 1e-9:
+                del active[i]
+                done[i] = t
+        while used in done:
+            rec.append((done[used], used))
+            used += 1
+    return rec, nic
+
+
+def test_honest_passes_are_almost_never_excluded_by_the_nic_check():
+    """simulated honest passes (lognormal file sizes, the NIC carrying exactly the bytes
+    received) at the minimum STEADY_MIN_WAVES waves: the window estimator's spread puts many
+    of them above the NIC by more than NIC_TOLERANCE, but almost none beyond NIC_MARGIN"""
+    import random
+    rng = random.Random(11)
+    flagged = excluded = n = 0
+    for d, ra in ((4, False), (8, False), (8, True), (16, True)):
+        w = 2 * d if ra else d
+        k = io_tune.steady_k(d, w, ra)
+        for _ in range(60):
+            sizes = [rng.lognormvariate(0, 0.5)
+                     for _ in range((2 + io_tune.STEADY_MIN_WAVES) * k)]
+            rec, samples = _ring_pass(d, w, sizes, 1.5 / d)
+            st = io_tune.steady_window(rec, k, dict(enumerate(sizes)), io_tune.STEADY_MIN_WAVES)
+            nic = _Nic([(100.0 + a, b) for a, b in samples])   # same units as steady_GBps
+            r = io_tune.nic_check(st, nic, 100.0, rec[-1][0])
+            n += 1
+            flagged += bool(r["steady_nic_flag"])
+            excluded += r["steady_nic_excluded"]
+    assert flagged / n > 0.05          # the tolerance alone would drop honest passes
+    assert excluded / n < 0.02
+
+
+def test_the_receipts_go_beside_the_csv_not_in_it(tmp_path):
+    rows = [{"system": "harness", "prefetch": 2, "pass": 0, "GBps": 1.0, "steady": True,
+             "receipts": [[0.5, "/a", 3]], "nic_samples": [[0.0, 0]]},
+            {"system": "harness", "prefetch": 2, "error": "boom"}]
+    io_tune.write_rows(str(tmp_path / "sweep.csv"), rows)
+    got = list(csv.DictReader(open(tmp_path / "sweep.csv")))
+    assert len(got) == 2 and "receipts" not in got[0] and got[0]["GBps"] == "1.0"
+    (line,) = open(tmp_path / "sweep_receipts.jsonl").read().splitlines()
+    d = json.loads(line)
+    assert d["receipts"] == [[0.5, "/a", 3]] and d["prefetch"] == 2 and d["steady"] is True
+
+
+def test_a_confirm_tune_picks_enough_files_and_warns_when_told_fewer(monkeypatch):
+    assert io_tune.steady_min_files(3) == io_tune.STEADY_MIN_FILES >= 100
+    assert io_tune.steady_min_files(1) == io_tune.STEADY_MIN_FILES_SCREEN
+    assert io_tune.steady_min_files(3, 7) == 7
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "0")
+    assert io_tune.min_pick(8, 3, 0) == 40 and io_tune.min_pick(8, 3, 100) == 100
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "auto")   # read-ahead may double the window
+    assert io_tune.min_pick(8, 3, 0) == 80
+    assert io_tune.short_pass_warnings(40, 100, 500)
+    assert not io_tune.short_pass_warnings(100, 100, 500)
+    assert not io_tune.short_pass_warnings(40, 100, 40)    # the corpus has no more
+    a = io_tune.build_parser().parse_args(["x", "--out", "o", "--steady-min-files", "50"])
+    assert a.steady_min_files == 50
+
+
+def test_settings_that_run_alike_under_read_ahead_run_once():
+    """read-ahead widens the window to max(prefetch, 2 x downloads): 2 and 4 ring slots over 2
+    downloads become one setting; without it they differ"""
+    st = [{"prefetch": 2, "workers": 2, "conc": 16, "part_mib": 16},
+          {"prefetch": 4, "workers": 2, "conc": 16, "part_mib": 16},
+          {"prefetch": 4, "workers": 2, "conc": 32, "part_mib": 16}]
+    kept, gone = io_tune.collapse_settings(st, 100, read_ahead=True)
+    assert kept == [st[0], st[2]] and gone == [(st[1], st[0])]
+    assert io_tune.collapse_settings(st, 100, read_ahead=False) == (st, [])
+
+
+def test_collapse_keeps_the_same_representative_in_any_order():
+    """the smallest nominal prefetch (then fewest workers) runs, whatever the shuffled order"""
+    import itertools
+    st = [{"prefetch": p, "workers": w, "conc": 16, "part_mib": 16}
+          for p, w in ((4, 2), (2, 2), (3, 2), (2, 8))]
+    for perm in itertools.permutations(st):
+        kept, gone = io_tune.collapse_settings(list(perm), 100, read_ahead=True)
+        # (2, 2), (3, 2), (4, 2) all run as 2 downloads in a 4-slot window; (2, 8) too
+        assert kept == [st[1]] and {id(t) for t, k in gone} == {id(st[0]), id(st[2]), id(st[3])}
+        assert all(k is st[1] for _, k in gone)
+
+
+def test_collapse_prefers_a_member_an_experiment_can_express():
+    """12 slots over 8 readers is no whole window_per_reader; 16 over 8 runs the same under
+    read-ahead (a 16-slot window over 8 downloads) and is expressible, so it runs and prints
+    as io:, whatever the order"""
+    import itertools
+    st = [{"prefetch": p, "workers": w, "conc": 16, "part_mib": 16}
+          for p, w in ((12, 8), (16, 8), (6, 4), (8, 4))]
+    for perm in itertools.permutations(st):
+        kept, _ = io_tune.collapse_settings(list(perm), 100, read_ahead=True)
+        assert sorted((t["prefetch"], t["workers"]) for t in kept) == [(8, 4), (16, 8)]
+        for t in kept:
+            assert "NOT EXPRESSIBLE" not in io_tune.knob_lines(
+                {**t, "conc": 16, "part_mib": 16}, "total")[0]
+    # without an expressible member the smallest prefetch still runs
+    odd = [{"prefetch": p, "workers": 8, "conc": 16, "part_mib": 16} for p in (12, 14)]
+    kept, _ = io_tune.collapse_settings(odd, 100, read_ahead=True)
+    assert [t["prefetch"] for t in kept] == [12]
+
+
+def test_cost_follows_what_a_setting_runs_with():
+    """a nominal prefetch of 8 that runs as 4 slots (and 2 downloads) costs less than one
+    that runs as 6 slots; the nominal values only break ties"""
+    a = {**_t(8, 512, 3.0, readers=2), "workers": 2, "downloads": 2, "window": 4}
+    b = {**_t(6, 512, 3.0, readers=3), "workers": 3, "downloads": 3, "window": 6}
+    assert io_tune.cost(a) < io_tune.cost(b)
+    rec, _, _ = io_tune.recommend([b, a], None, 0.03)
+    assert rec is a
+    c = {**a, "prefetch": 4}
+    assert io_tune.cost(c) < io_tune.cost(a)    # same run, the smaller nominal first
+
+
+def _nic_rows(prefetch, gbps, flag=None, n=2, excluded=True):
+    return [{"prefetch": prefetch, "workers": prefetch, "conc": 16, "part_mib": 16,
+             "GBps": gbps, "GBps_pass": gbps, "wall_s": 1.0, "steady": True, "pass": i,
+             "readers": prefetch, "ring_GB": 0.1, "reader_cores": 1.0, "mem_peak_GB": 1.0,
+             "mem_base_GB": 0.5, "files_per_s": 1.0, "first_block_s": 0.1,
+             "steady_nic_flag": flag if i == 0 else None,
+             "steady_nic_excluded": bool(flag) and i == 0 and excluded} for i in range(n)]
+
+
+def test_a_nic_flagged_setting_is_never_ranked_recommended_or_the_ceiling():
+    """a pass the NIC contradicts is kept in the rows but its setting is listed only: not
+    ranked, recommended, compared or used as the ceiling, and the warning names it"""
+    keys = ["prefetch", "workers", "conc", "part_mib"]
+    rows = _nic_rows(4, 2.0) + _nic_rows(8, 9.0, "steady 9 GB/s > the NIC's 3")
+    table = io_tune.summarise(rows, keys)
+    flagged = next(t for t in table if t["prefetch"] == 8)
+    assert flagged["steady"] is False and flagged["GBps"] is None
+    assert flagged["GBps_nic_flagged"] == 9.0 and "NIC" in flagged["nic_flag"]
+    assert [t["prefetch"] for t in io_tune.ranked(table)] == [4]
+    rec, bar, _ = io_tune.recommend(table, None, 0.03)
+    assert rec["prefetch"] == 4 and bar == pytest.approx(0.97 * 2.0)
+    line = next(l for l in io_tune.format_table(table, None, 10) if l.split()[0] == "8")
+    assert "NIC FLAG, not ranked" in line
+    w = io_tune.nic_warnings(rows)
+    assert len(w) == 1 and "8/8/16/16" in w[0] and "not ranked, recommended" in w[0]
+    # the floor: a flagged files-in-flight setting is never the ceiling
+    floor = [{**r, "files_in_flight": r["prefetch"]} for r in rows]
+    ft = io_tune.summarise(floor, ["files_in_flight", "conc", "part_mib"])
+    assert io_tune.ceiling_of(ft) == 2.0
+    # nova-bf beside the harness: a flagged side is not compared
+    nbt = io_tune.novabf_table(
+        [{**r, "io_workers": 8, "novabf_window": 16, "process_cores": 1.0, "maxrss_GB": 1.0}
+         for r in _nic_rows(8, 5.0)], _nic_rows(8, 9.0, "x"), None, 0.03)
+    assert nbt[0]["pct_of_harness"] is None and not nbt[0]["below"]
+    assert "not compared: NIC flag" in io_tune.novabf_lines(nbt, 0.03)[1]
+
+
+def test_a_read_ahead_sweep_records_its_knobs_and_collapses(tmp_path, monkeypatch):
+    """with read-ahead on, each row says so (downloads, reader processes, window, both
+    knobs) and a setting that collapses into another runs once and is listed"""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    data = _corpus(tmp_path)                                         # 12 files
+    out = tmp_path / "out"
+    assert io_tune.main([str(data), "--column", "emb", "--recursive", "--out", str(out),
+                         "--prefetch", "2", "4", "--workers", "2", "--conc", "16",
+                         "--passes", "1", "--warmup-files", "1", "--no-floor", "--seed", "0",
+                         "--steady-min-waves", "1"]) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert len(rows) == 1
+    (r,) = rows
+    # no filter columns: the overlap cannot run, so it is recorded off (as nova-bf's)
+    assert (r["read_ahead"], r["read_ahead_setting"], r["rust_fetch_overlap"]) == (
+        "True", "True", "False")
+    assert (r["downloads"], r["readers"], r["reader_procs"], r["window"]) == ("2", "2", "4", "4")
+    # 12 files with 4 in flight (the read-ahead window, not the 2 downloads): a steady
+    # window of files 5..8
+    assert r["steady"] == "True" and r["steady_k"] == "4" and r["steady_files"] == "4"
+    assert float(r["GBps_pass"]) > 0 and float(r["GBps"]) > 0
+    s = json.load(open(out / "summary.json"))
+    assert s["read_ahead"] is True and len(s["collapsed"]) == 1
+    txt = open(out / "summary.txt").read()
+    assert "read-ahead on" in txt and "collapsed (runs as" in txt
+    # the table shows the ring's actual slots, and readers = downloads
+    line = next(x for x in txt.splitlines() if x.strip().startswith("4 ") and " 16 " in x)
+    assert line.split()[:4] == ["4", "16", "16", "2"]
+
+
+@pytest.mark.slow
+def test_a_paired_novabf_comparison_with_read_ahead(tmp_path, monkeypatch):
+    """read-ahead on for both: nova-bf reports it resolved on (and the overlap), each row
+    records both knobs, and nova-bf's GBps is over its steady window like the harness's"""
+    pytest.importorskip("nova_bf.compute")
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    # 12 files: 2 downloads, so 4 in flight under read-ahead (both systems' window), one wave
+    # between fill and drain
+    data = _corpus(tmp_path)
+    out = tmp_path / "out"
+    assert io_tune.main(_novabf_args(data, out, _nb_cfg(tmp_path), "--prefetch", "2",
+                                     "--novabf-points", "all", "--steady-min-waves", "1")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    nb = [r for r in rows if r["system"] == "novabf"]
+    paired = [r for r in rows if r["system"] == "harness_paired"]
+    assert len(nb) == len(paired) == 2 and not any(r.get("error") for r in nb)
+    for r in nb + paired:
+        # no columns besides the vectors: the overlap cannot run, recorded off on both sides
+        assert (r["read_ahead"], r["rust_fetch_overlap"]) == ("True", "False")
+        assert r["steady"] == "True" and float(r["GBps_pass"]) > 0 and r["steady_k"] == "4"
+    assert all(r["read_ahead_setting"] == "True" for r in nb)
+    # every pass's receipts beside the CSV, nova-bf's included
+    lines = [json.loads(x) for x in open(out / "sweep_receipts.jsonl")]
+    assert {d["system"] for d in lines} >= {"novabf", "harness_paired"}
+    assert all(len(d["receipts"]) == 12 for d in lines)
+
+
+@pytest.mark.slow
+def test_a_novabf_that_resolves_other_read_knobs_is_refused(tmp_path, monkeypatch):
+    """the harness reads ahead, nova-bf (its own environment) does not: an error row naming
+    the knob, never a comparison"""
+    pytest.importorskip("nova_bf.compute")
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    real = io_tune.novabf_env
+
+    def env(*a, **kw):
+        e = real(*a, **kw)
+        e["NOVA_BF_IO_READ_AHEAD"] = "0"
+        return e
+    monkeypatch.setattr(io_tune, "novabf_env", env)
+    data = _corpus(tmp_path, per=4)
+    out = tmp_path / "out"
+    assert io_tune.main(_novabf_args(data, out, _nb_cfg(tmp_path), "--prefetch", "2",
+                                     "--novabf-points", "all")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    (bad,) = [r for r in rows if r["system"] == "novabf"]
+    assert "read_ahead: harness True, nova-bf False" in bad["error"]
+    assert json.load(open(out / "summary.json"))["novabf"]["table"] == []
+
+
+# ---- steady floor, waves, unsteady settings, knobs -------------------------------------------
+def test_the_steady_waves_default_by_passes_and_the_flag_wins():
+    assert io_tune.steady_min_waves(1) == io_tune.STEADY_MIN_WAVES_SCREEN == 3
+    assert io_tune.steady_min_waves(2) == io_tune.steady_min_waves(3) == 3
+    assert io_tune.steady_min_waves(3, 2) == 2 and io_tune.steady_min_waves(1, 4) == 4
+    a = io_tune.build_parser().parse_args(["x", "--out", "o", "--steady-min-waves", "2"])
+    assert a.steady_min_waves == 2
+    with pytest.raises(SystemExit):
+        io_tune.main(["x", "--steady-min-waves", "0", "--out", "/nonexistent/o"])
+
+
+def test_the_floor_is_a_steady_rate_with_the_whole_pass_beside(monkeypatch):
+    """the floor's GBps is its steady window over the objects' completions (k = objects in
+    flight), its whole pass in GBps_pass; the ceiling compares steady with steady"""
+    files = [FileRef(f"/o{i}", 2**20) for i in range(12)]
+    url = {r.path: r.path for r in files}
+    rows = io_tune.floor_one(files, url, _FakeClient(), 2, 4, 1, 2, None, 0.15, 3)
+    assert all(r["steady"] and r["steady_k"] == 2 and r["steady_files"] == 8 for r in rows)
+    assert all(r["GBps"] == r["steady_GBps"] and r["GBps_pass"] > 0 for r in rows)
+    # one wave more than 12 objects hold at 2 in flight: no steady rate, never a ceiling
+    short = io_tune.floor_one(files, url, _FakeClient(), 2, 4, 1, 1, None, 0.15, 5)
+    assert short[0]["steady"] is False and short[0]["GBps"] is None
+    ft = io_tune.summarise(rows + [dict(short[0], files_in_flight=4)],
+                           ["files_in_flight", "conc", "part_mib"])
+    by = {t["files_in_flight"]: t for t in ft}
+    assert by[4]["GBps"] is None and by[4]["GBps_pass"] > 0 and by[4]["steady"] is False
+    assert io_tune.ceiling_of(ft) == by[2]["GBps"]
+    assert io_tune.ceiling_pass_of(ft) == max(by[2]["GBps_pass"], by[4]["GBps_pass"])
+    assert io_tune.ceiling_of([by[4]]) is None
+    assert io_tune.floor_warnings(False, short, None, []) == [io_tune.FLOOR_UNSTEADY]
+
+
+def _st(prefetch, gbps, steady=True, n=2, **kw):
+    return {"prefetch": prefetch, "workers": prefetch, "readers": prefetch, "conc": 16,
+            "part_mib": 16, "n": n, "GBps": gbps if steady else None,
+            "GBps_min": gbps if steady else None, "GBps_max": gbps if steady else None,
+            "GBps_pass": gbps, "steady": steady, "mem_peak_GB": 1.0, "wall_s": 1.0, **kw}
+
+
+def test_a_setting_without_a_steady_window_is_listed_but_never_ranked():
+    """no steady window in a pass: GBps blank, left out of the bar, the pick, the close calls
+    and the floor's comparison; listed last in the table, marked"""
+    table = [_st(1, 1.0), _st(2, 5.0, steady=False), _st(4, 2.0)]
+    assert [t["prefetch"] for t in io_tune.ranked(table)] == [1, 4]
+    rec, bar, basis = io_tune.recommend(table, None, 0.03)
+    assert rec["prefetch"] == 4 and bar == pytest.approx(0.97 * 2.0) and basis == "best"
+    assert all(t["steady"] for t in io_tune.close_calls(table, bar))
+    assert io_tune.floor_warnings(False, [{"GBps": 1.5}], 1.5, table)[0].startswith(
+        io_tune.FLOOR_BELOW)                     # 1.5 < 2.0 (the steady best), not < 5.0
+    lines = io_tune.format_table(table, None, 12)
+    assert "NO STEADY WINDOW, not ranked" in lines[-1] and lines[-1].split()[0] == "2"
+    assert io_tune.recommend([_st(2, 5.0, steady=False)], None, 0.03) == (None, None, None)
+
+
+def test_a_single_pass_screen_calls_every_setting_within_the_band_close():
+    """one pass: no spread, so the close calls are the settings within close_band x bar of
+    it (SCREEN_CLOSE_BAND by default); with more passes their own spread decides"""
+    assert io_tune.close_band(1) == io_tune.SCREEN_CLOSE_BAND == 0.10
+    assert io_tune.close_band(3) == 0.0 and io_tune.close_band(1, 0.05) == 0.05
+    table = [_st(1, 1.00, n=1), _st(2, 0.93, n=1), _st(4, 0.85, n=1)]
+    bar = 1.0
+    assert io_tune.close_calls(table, bar) == [table[0]]                 # no spread: exact only
+    got = io_tune.close_calls(table, bar, io_tune.close_band(1))
+    assert [t["prefetch"] for t in got] == [1, 2]
+    spread = [dict(table[1], n=3, GBps_min=0.9, GBps_max=1.0)]
+    assert io_tune.close_calls(spread, bar, io_tune.close_band(3)) == spread
+    assert "within 10%" in io_tune.close_call_head(0.10)
+    assert "within" not in io_tune.close_call_head(0.0).split("spread")[1]
+    a = io_tune.build_parser().parse_args(["x", "--out", "o", "--close-band", "0.2"])
+    assert a.close_band == 0.2
+
+
+def test_a_pass_without_a_steady_window_makes_its_setting_unsteady():
+    rows = [{"prefetch": 1, "conc": 16, "part_mib": 16, "pass": p, "GBps": g, "wall_s": 1.0,
+             "GBps_pass": 0.5, "steady": g is not None,
+             **({} if g is not None else {"steady_why": "4 files: fewer than 6"})}
+            for p, g in enumerate([1.0, None])]
+    (t,) = io_tune.summarise(rows, ["prefetch", "conc", "part_mib"])
+    assert t["steady"] is False and t["GBps"] is None and t["GBps_pass"] == 0.5
+    assert t["steady_why"] == "4 files: fewer than 6"
+    assert io_tune.ranked([t]) == []
+
+
+def test_novabf_knobs_must_match_the_harness():
+    """KNOB_KEYS (read-ahead, the overlap): a nova-bf that resolved any of them otherwise is
+    refused, naming it; read-ahead may be skipped (no warm-up resolved it)"""
+    ch = object.__new__(io_tune.NovabfChild)
+    ch.cfg_path = "nb.yaml"
+    ch.expect = {"read_ahead": True, "rust_fetch_overlap": True}
+    ch._check_knobs(dict(ch.expect))
+    with pytest.raises(ValueError, match="rust_fetch_overlap: harness True, nova-bf False"):
+        ch._check_knobs(dict(ch.expect, rust_fetch_overlap=False))
+    ch._check_knobs(dict(ch.expect, read_ahead=None), skip=("read_ahead",))
+    # no filter columns on the harness's side: it expects no overlap value, and nova-bf's
+    # (its id column fetched beside the vectors) is not compared
+    ch.expect = {"read_ahead": True, "rust_fetch_overlap": None}
+    ch._check_knobs({"read_ahead": True, "rust_fetch_overlap": True})
+    with pytest.raises(ValueError, match="read_ahead: harness True, nova-bf False"):
+        ch._check_knobs({"read_ahead": False, "rust_fetch_overlap": True})
+    ch.expect = None
+    ch._check_knobs({"rust_fetch_overlap": False})          # nothing to compare with
+
+
+def test_novabf_read_without_warmup_records_each_passs_own_resolution(tmp_path, capsys,
+                                                                    monkeypatch):
+    """--warmup-files 0: the settings record has no read-ahead resolution (no file was read);
+    every pass record carries the knobs as that pass resolved them. The config fetches its id
+    column beside the vectors, so the scan has a column read the overlap applies to."""
+    pytest.importorskip("nova_bf.compute")
+    from bench.data import novabf_read
+    data = _corpus(tmp_path, per=2)
+    monkeypatch.setenv("NOVABF_CORPUS", str(data))
+    monkeypatch.setenv("NOVABF_IO_WORKERS", "2")
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    files = sorted(str(p) for p in data.rglob("*.parquet"))
+    fl = tmp_path / "files.json"
+    fl.write_text(json.dumps(files))
+    cfg = _nb_cfg(tmp_path)
+    cfg.write_text(cfg.read_text().replace("dense_column: emb}",
+                                           "dense_column: emb, id_column: id}", 1))
+    assert novabf_read.main([str(cfg), "--files-from", str(fl), "--passes", "2",
+                             "--warmup-files", "0"]) == 0
+    recs = [json.loads(x[len(novabf_read.TAG):]) for x in capsys.readouterr().out.splitlines()
+            if x.startswith(novabf_read.TAG)]
+    (st,) = [r for r in recs if r["kind"] == "settings"]
+    assert st["io_read_ahead"] is None
+    passes = [r for r in recs if r["kind"] == "pass"]
+    assert len(passes) == 2 and all(r["files"] == len(files) for r in passes)
+    assert all(r["io_read_ahead"] is True and r["io_read_ahead_setting"] is True
+               for r in passes)
+    # the overlap as each pass resolved it (auto follows read-ahead), the pass's start on the
+    # monotonic clock (NIC samples line up with it), and the download counters when the
+    # build has them
+    assert all(r["rust_fetch_overlap"] is True and r["rust_fetch_overlap_setting"] == "auto"
+               for r in passes)
+    assert all(0 < r["t0_mono"] <= time.monotonic() for r in passes)
+    assert all(r["fetch_stats"] is None or "stalls" in r["fetch_stats"] for r in passes)
+    # vectors alone: no column read to overlap, so the record says off whatever the setting
+    capsys.readouterr()
+    assert novabf_read.main([str(_nb_cfg(tmp_path)), "--files-from", str(fl), "--passes", "1",
+                             "--warmup-files", "0"]) == 0
+    (p,) = [r for r in (json.loads(x[len(novabf_read.TAG):])
+                        for x in capsys.readouterr().out.splitlines()
+                        if x.startswith(novabf_read.TAG)) if r["kind"] == "pass"]
+    assert p["rust_fetch_overlap"] is False and p["rust_fetch_overlap_setting"] == "auto"
+
+
+@pytest.mark.slow
+def test_novabfs_window_counts_its_id_column_and_compares_on_vectors(tmp_path):
+    """nova-bf also fetches its id column: its GBps counts those bytes too (what its readers
+    download), vector_GBps the vectors alone, and the comparison with the harness (which reads
+    only the vectors) is on vector_GBps"""
+    pytest.importorskip("nova_bf.compute")
+    data = _corpus(tmp_path)
+    cfg = tmp_path / "nb.yaml"
+    cfg.write_text(NB_CFG.replace("IO_WORKERS", "${NOVABF_IO_WORKERS:-64}").replace(
+        "dense_column: emb}", "dense_column: emb, id_column: id}", 1))
+    out = tmp_path / "out"
+    assert io_tune.main(_novabf_args(data, out, cfg, "--prefetch", "2",
+                                     "--novabf-points", "all")) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    nb = [r for r in rows if r["system"] == "novabf"]
+    paired = [r for r in rows if r["system"] == "harness_paired"]
+    assert nb and not any(r.get("error") for r in nb)
+    for r, h in zip(nb, paired):
+        assert r["side_columns"] == "id" and r["steady"] == "True"
+        assert float(r["column_bytes"]) > float(r["vector_bytes"]) == float(h["column_bytes"])
+        assert float(r["GBps"]) > float(r["vector_GBps"]) > 0
+    (t,) = json.load(open(out / "summary.json"))["novabf"]["table"]
+    assert t["pct_of_harness"] == pytest.approx(t["vector_GBps"] / t["harness"]["vector_GBps"])

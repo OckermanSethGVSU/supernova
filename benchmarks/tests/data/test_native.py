@@ -6,6 +6,8 @@ groups), a refused file must fail loudly, and run.main must record the mode
 end to end for both engines."""
 
 import csv
+import dataclasses
+import os
 
 import numpy as np
 import pyarrow as pa
@@ -191,6 +193,18 @@ def test_client_per_process_and_settings():
     assert sources.native_client(None, 32, 8 << 20) is not a
 
 
+def test_client_cache_key_has_the_slow_factor(monkeypatch):
+    """a Client built under one NOVA_BF_RUST_FETCH_SLOW_FACTOR is never reused under
+    another, on either side"""
+    from nova_bf import io as nbio
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_SLOW_FACTOR", raising=False)
+    a, na = sources.native_client(None, 64, 8 << 20), nbio._native_client(None)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SLOW_FACTOR", "0")
+    b, nb = sources.native_client(None, 64, 8 << 20), nbio._native_client(None)
+    assert b is not a and nb is not na
+    assert sources.native_client(None, 64, 8 << 20) is b and nbio._native_client(None) is nb
+
+
 def test_client_threads_follow_the_process(monkeypatch):
     """The parent (inline reads, io_tune's floor) keeps rust_fetch's default runtime
     threads; a reader process's Clients get READER_CLIENT_THREADS, a Client of their own."""
@@ -210,7 +224,8 @@ def test_client_threads_follow_the_process(monkeypatch):
     assert made[-1]["threads"] == sources.READER_CLIENT_THREADS == 2 and b is not a
     assert "decode_threads" not in made[-1]
     # a reader process's decode settings reach its Client (a Client of their own)
-    monkeypatch.setattr(sources, "_CLIENT_DECODE", sources.reader_decode_settings(3, 4))
+    monkeypatch.setattr(sources, "_CLIENT_DECODE",
+                        sources.reader_decode_settings(3, 4, file_bytes=1))
     c = sources.native_client(None, 16, 8 << 20)
     assert (made[-1]["decode_threads"], made[-1]["decode_backlog_bytes"]) == (3, 256 << 20)
     assert (c.decode_threads, c.decode_backlog_bytes) == (3, 256 << 20) and c is not b
@@ -386,13 +401,15 @@ _BIG = sources.Footer(1_200_000, 12, 12 * 200_000_000, 1024, "halffloat", 16, 10
 
 
 def test_verify_guard_accepts_and_refuses_native_reads(monkeypatch):
-    """16 reader processes that may each decode on all 32 CPUs: on 100 GiB a dozen such
-    files fit (each process holds at most its file's chunks plus a page of scratch per
-    decode thread), thirty do not"""
+    """16 reader processes that may each decode on 32 threads (NOVA_BF_RUST_FETCH_DECODE_THREADS
+    = 512, a total split over them): on 100 GiB a dozen such files fit (each process holds at
+    most its file's chunks plus a page of scratch per decode thread), thirty do not"""
     monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
     monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "novabf_cpus", lambda: 32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "512")
     monkeypatch.setattr(guards, "mem_available_bytes", lambda: 100 * 2**30)
-    args = _fineweb_like_args(reader_pool="full")
+    args = _fineweb_like_args()
 
     def check(n):
         files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(n)]
@@ -404,10 +421,14 @@ def test_verify_guard_accepts_and_refuses_native_reads(monkeypatch):
 
 def test_filtered_verify_guard_sizes_reader_shares_by_downloads(monkeypatch):
     """a filtered run splits each file's download from its filter: more reader processes
-    than downloads, but the decode threads and backlog are shared per DOWNLOAD (as the
-    readers make their Clients), while every process is charged"""
+    than downloads, sharing nova-bf's decode threads and backlog, while every process is
+    charged"""
+    for k in ("NOVA_BF_RUST_FETCH_DECODE_THREADS", "NOVA_BF_RUST_FETCH_THREADS",
+              "NOVA_BF_RUST_FETCH_BACKLOG_MIB", "NOVA_BF_RUST_FETCH_STAGING_MIB"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
     monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "novabf_cpus", lambda: 32)
     monkeypatch.setattr(guards, "mem_available_bytes", lambda: 1 << 50)
     seen = []
     real = guards.native_read_bytes
@@ -421,5 +442,574 @@ def test_filtered_verify_guard_sizes_reader_shares_by_downloads(monkeypatch):
     assert processes > downloads
     files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(6)]
     guards.verify_memory_guard(args, files, {r.path: _BIG for r in files}, 1024, 10000, None)
-    assert seen == [{"decode_threads": 32 // downloads,
-                     "decode_backlog_bytes": max(256 << 20, (1 << 30) // downloads)}]
+    # every process gets nova-bf's whole decode threads (16 on 32 CPUs), a backlog of at
+    # least what one reader could fill of nova-bf's (its whole 1 GiB: these files' columns
+    # are larger) and its tokio threads; the guard charges the decode settings
+    assert sources.novabf_decode_threads() == 16
+    assert seen == [{"decode_threads": 16, "decode_backlog_bytes": 1 << 30}]
+
+
+# ---------------------------------------------------------------------------
+# filter columns fetched beside the dense read ($NOVA_BF_RUST_FETCH_OVERLAP)
+# ---------------------------------------------------------------------------
+
+FCOLS = ["text", "lang", "n"]
+
+
+def _filter_corpus(root, files=3, rows=900, d=64):
+    """Local files with a vector column and filter / payload columns of several kinds,
+    in several row groups."""
+    root.mkdir()
+    rng = np.random.default_rng(11)
+    out = []
+    for i in range(files):
+        x = rng.standard_normal((rows, d)).astype(np.float16)
+        t = make_dummy.vectors_table(x, "embedding", np.float16).append_column(
+            "text", pa.array([f"row {i}-{r} " + "lorem " * int(rng.integers(0, 40))
+                              for r in range(rows)])).append_column(
+            "lang", pa.array(rng.choice(["en", "de", "fr"], rows))).append_column(
+            "n", pa.array(rng.integers(0, 1000, rows)))
+        p = str(root / f"part-{i:05d}.parquet")
+        pq.write_table(t, p, row_group_size=200, compression="snappy")
+        out.append(p)
+    return out
+
+
+class _HookedClient:
+    """A rust_fetch Client with hooks around ``read_dense_into``; the rest passes through."""
+
+    def __init__(self, client, before=None, after=None):
+        self._c, self._before, self._after = client, before, after
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def read_dense_into(self, plan, *a, **k):
+        if self._before:
+            self._before(plan)
+        r = self._c.read_dense_into(plan, *a, **k)
+        if self._after:
+            self._after(plan)
+        return r
+
+
+def _hook_dense(monkeypatch, **hooks):
+    real = sources.native_client
+    monkeypatch.setattr(sources, "native_client",
+                        lambda *a, **k: _HookedClient(real(*a, **k), **hooks))
+
+
+def _read(path, overlap, monkeypatch, stats=None):
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, "1" if overlap else "0")
+    rec, extra = {}, {}
+    x = sources.read_file(FS, path, "embedding", stats=stats, mode="native", rec=rec,
+                          extra_columns=FCOLS, extra=extra)
+    return x, extra["table"], rec
+
+
+def test_filter_columns_overlap_identical_to_serial_and_arrow(tmp_path, monkeypatch):
+    for p in _filter_corpus(tmp_path / "c"):
+        x0, t0, r0 = _read(p, False, monkeypatch)
+        x1, t1, r1 = _read(p, True, monkeypatch)
+        at = {}
+        xa = sources.read_file(FS, p, "embedding", mode="arrow", extra_columns=FCOLS, extra=at)
+        assert x0.dtype == x1.dtype == xa.dtype
+        assert x0.tobytes() == x1.tobytes() == xa.tobytes()
+        assert t0.equals(t1) and t1.equals(at["table"])
+        # serial: the columns start after the dense read
+        assert r0["payload_overlap"] == 0 and r0["payload_start"] >= r0["w_start"]
+        assert r1["payload_overlap"] >= 0 and r1["payload_path"] == "native-fetch"
+        assert r1["payload_start"] <= r1["payload_end"] == r1["w_end"]
+
+
+def test_filter_columns_overlap_under_auto_only_when_reading_ahead(tmp_path, monkeypatch):
+    """auto: a read given read-ahead's FileDownloads runs the columns beside the dense read
+    (it passes the dense read an on_plan), one without reads them after it"""
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    monkeypatch.delenv(sources.NATIVE_OVERLAP_ENV, raising=False)
+    real, plans = sources.read_native, []
+
+    def spy(*a, on_plan=None, **k):
+        plans.append(on_plan is not None)
+        return real(*a, on_plan=on_plan, **k)
+    monkeypatch.setattr(sources, "read_native", spy)
+    outs = []
+    for dl in (None, sources.FileDownloads()):
+        extra = {}
+        outs.append(sources.read_file(FS, p, "embedding", mode="native", rec={},
+                                      extra_columns=FCOLS, extra=extra, downloads=dl))
+        if dl is not None:
+            dl.finish()
+    assert plans == [False, True] and outs[0].tobytes() == outs[1].tobytes()
+
+
+def test_filter_columns_fetch_beside_the_dense_read(tmp_path, monkeypatch):
+    """The dense chunk download waits for the columns' fetch and decode to finish: it can
+    only get there if the two overlap. The columns are pinned to the dense plan's ETag."""
+    import threading
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    done, pins = threading.Event(), []
+    real = sources._native_fetch_columns
+
+    def cols(*a, pin_etag=None, **k):
+        r = real(*a, pin_etag=pin_etag, **k)
+        pins.append(pin_etag)
+        done.set()
+        return r
+    monkeypatch.setattr(sources, "_native_fetch_columns", cols)
+    plans = []
+
+    def before(plan):
+        plans.append(plan.etag)
+        assert done.wait(30), "the filter columns were not fetched beside the dense read"
+    _hook_dense(monkeypatch, before=before)
+    stats = Stages()
+    x, t, rec = _read(p, True, monkeypatch, stats)
+    assert pins == plans and pins[0] is not None
+    # all of the columns' read ran under the dense read
+    assert rec["payload_overlap"] > 0 and rec["payload_overlap"] == pytest.approx(
+        rec["payload_fetch"] + rec["payload_read_table"], abs=0.05)
+    assert stats.get("payload_overlap") == rec["payload_overlap"]
+    monkeypatch.undo()
+    x0, t0, _ = _read(p, False, monkeypatch)
+    assert x.tobytes() == x0.tobytes() and t.equals(t0)
+
+
+def test_overlapped_filter_columns_refuse_a_rewritten_file(tmp_path, monkeypatch):
+    """Rewritten after the dense read, before the columns' fetch: the pin refuses it."""
+    import threading
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    newer = pq.read_table(p)
+    newer = newer.set_column(newer.schema.get_field_index("n"), "n",
+                             pa.array(np.arange(newer.num_rows)))
+    dense_done = threading.Event()
+    _hook_dense(monkeypatch, after=lambda plan: dense_done.set())
+    real = sources._native_fetch_columns
+
+    def cols(*a, **k):
+        assert dense_done.wait(30)
+        pq.write_table(newer, p, row_group_size=200, compression="snappy")
+        return real(*a, **k)
+    monkeypatch.setattr(sources, "_native_fetch_columns", cols)
+    with pytest.raises(NativeRefused, match="refused the filter columns.*object changed"):
+        _read(p, True, monkeypatch)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("half", ["dense", "columns", "both"])
+def test_filter_read_errors_in_either_half(tmp_path, monkeypatch, overlap, half):
+    import threading
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+
+    def dense(plan):
+        raise OSError("dense went away")
+    if half in ("dense", "both"):
+        _hook_dense(monkeypatch, before=dense)
+    if half in ("columns", "both"):
+        def cols(*a, **k):
+            raise OSError("columns went away")
+        monkeypatch.setattr(sources, "_native_fetch_columns", cols)
+    want = "dense went away" if half != "columns" else "columns went away"
+    with pytest.raises(OSError, match=want):
+        _read(p, overlap, monkeypatch)
+    assert not [t for t in threading.enumerate() if t.name == "bench-read-cols"]
+
+
+def test_missing_filter_column_raises_keyerror_either_way(tmp_path, monkeypatch):
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    for overlap in ("0", "1"):
+        monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, overlap)
+        with pytest.raises(KeyError, match="nope"):
+            sources.read_file(FS, p, "embedding", mode="native", rec={},
+                              extra_columns=["nope"], extra={})
+
+
+def test_bad_overlap_env_is_an_error(monkeypatch):
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, "maybe")
+    with pytest.raises(ValueError, match="NOVA_BF_RUST_FETCH_OVERLAP"):
+        sources.native_overlap_setting()
+    monkeypatch.delenv(sources.NATIVE_OVERLAP_ENV)
+    assert sources.native_overlap_setting() == "auto"
+
+
+@pytest.mark.parametrize("env, ahead, want", [
+    (None, True, True), (None, False, False), ("auto", True, True), ("auto", False, False),
+    ("1", False, True), ("0", True, False)])
+def test_overlap_follows_read_ahead_unless_set(monkeypatch, env, ahead, want):
+    """auto (the default): the columns' overlap is on exactly when the readers read ahead;
+    1 / 0 override it (read-ahead without the overlap stays testable)"""
+    if env is None:
+        monkeypatch.delenv(sources.NATIVE_OVERLAP_ENV, raising=False)
+    else:
+        monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, env)
+    assert sources.native_overlap_for(ahead) is want
+
+
+def test_the_columns_are_charged_beside_the_dense_read_only_with_the_overlap(tmp_path):
+    """overlap on: the dense read's transient + the columns; off (read after it): the larger
+    of the dense read and what its Client retains (staging pool cap, decode scratch) + the
+    columns"""
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    foot = sources.read_footer(FS, p, "embedding")
+    tight = {"decode_threads": 2, "decode_backlog_bytes": 1}
+    base = sources.native_dense_read_transient(foot, tight)
+    cols = sources.native_columns_read_bytes(foot, FCOLS)
+    on = sources.native_dense_read_transient(foot, tight, FCOLS, overlap=True)
+    off = sources.native_dense_read_transient(foot, tight, FCOLS, overlap=False)
+    assert on == base + cols and base <= off <= on
+    # a dense read whose staging outgrows rust_fetch's default cap raises it to its need
+    # first (native_raise_staging), so it retains all of it after the read
+    big = dataclasses.replace(foot, max_chunk_bytes=sources.NATIVE_STAGING_POOL_BYTES,
+                              num_row_groups=4)
+    b_on = sources.native_dense_read_transient(big, tight, FCOLS, overlap=True)
+    b_off = sources.native_dense_read_transient(big, tight, FCOLS, overlap=False)
+    assert b_off == b_on
+    files = [sources.FileRef(p, 0)]
+    assert guards.native_read_transient(files, {p: foot}, tight, FCOLS, False) == off
+
+
+def test_native_fetch_stats_sum_the_clients_and_count_per_file(monkeypatch):
+    """the process's Clients' download counters, summed (none without the method); a
+    file's are the difference over its read, as fetch_<name>"""
+    class C:
+        def __init__(self, n):
+            self.n = n
+
+        def fetch_stats(self):
+            return {"stalls": self.n, "retries": 2 * self.n}
+    a, b = C(1), C(3)
+    monkeypatch.setitem(sources._NATIVE, "pid", os.getpid())
+    monkeypatch.setitem(sources._NATIVE, "clients", {"a": a, "b": b, "old": object()})
+    before = sources.native_fetch_stats()
+    assert before == {"stalls": 4, "retries": 8}
+    a.n = 2
+    st = sources.Stages()
+    assert sources.add_fetch_stats(st, before) == {"stalls": 5, "retries": 10}
+    assert st.as_dict() == {"fetch_stalls": 1, "fetch_retries": 2}
+
+
+def test_footer_lists_other_columns_and_models_charge_them(tmp_path):
+    p = _filter_corpus(tmp_path / "c", files=1)[0]
+    foot = sources.read_footer(FS, p, "embedding")
+    md = pq.read_metadata(p)
+    want = {}
+    for i in range(md.num_row_groups):
+        for j in range(md.num_columns):
+            cc = md.row_group(i).column(j)
+            top = cc.path_in_schema.split(".")[0]
+            if top != "embedding":
+                c, u = want.get(top, (0, 0))
+                want[top] = (c + cc.total_compressed_size, u + cc.total_uncompressed_size)
+    assert foot.other_columns == want and set(want) == set(FCOLS)
+    cols = sum(c + u for c, u in want.values())
+    assert sources.native_columns_read_bytes(foot, FCOLS) == cols
+    assert sources.native_columns_read_bytes(foot, ()) == 0
+    assert sources.native_columns_read_bytes(foot, ["absent"]) == 0
+    tight = {"decode_threads": 2, "decode_backlog_bytes": 1}
+    base = sources.native_dense_read_transient(foot, tight)
+    assert sources.native_dense_read_transient(foot, tight, FCOLS) == base + cols
+    files = [sources.FileRef(p, 0)]
+    assert guards.native_read_transient(files, {p: foot}, tight, FCOLS) == base + cols
+    # a Footer built without the other columns charges none
+    bare = sources.Footer(10, 1, 160, 4, "float", 32, 10, "list", "SNAPPY")
+    assert sources.native_columns_read_bytes(bare, FCOLS) == 0
+
+
+def test_filtered_verify_guard_charges_the_filter_columns(monkeypatch):
+    import dataclasses
+    monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(guards, "mem_available_bytes", lambda: 1 << 50)
+    seen, per = [], []
+    real = guards.native_read_bytes
+
+    def spy(*a, **kw):
+        per.append(real(*a, **kw))
+        return per[-1]
+
+    def need(*pos, **kw):
+        seen.append(pos[8])
+        return 0
+    monkeypatch.setattr(guards, "native_read_bytes", spy)
+    monkeypatch.setattr(guards, "verify_memory_need", need)
+    big = dataclasses.replace(_BIG, other_columns={"text": (1_500_000_000, 3_000_000_000),
+                                                    "url": (50_000_000, 100_000_000)})
+    args = _fineweb_like_args(prefetch=4, workers=4, filter_config="f.yaml")
+    files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(6)]
+    footers = {r.path: big for r in files}
+    # the overlap set on: the columns held beside every dense read
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, "1")
+    guards.verify_memory_guard(args, files, footers, 1024, 10000, None)
+    guards.verify_memory_guard(args, files, footers, 1024, 10000, None, columns=["text"])
+    _, processes, _ = sources.reader_layout(4, 4, 6, split=True)
+    plain, filt = seen
+    assert filt - plain == processes * 4_500_000_000
+    # auto: the text column (over the auto limit) turns read-ahead off, and with it the
+    # overlap; read after the dense read, the columns are charged beside what its Client
+    # keeps: every staging buffer of the dense read, its cap having been raised to them
+    monkeypatch.delenv(sources.NATIVE_OVERLAP_ENV)
+    guards.verify_memory_guard(args, files, footers, 1024, 10000, None, columns=["text"])
+    serial = seen[-1]
+    assert plain < serial <= filt
+
+import os  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# read-ahead ($NOVA_BF_IO_READ_AHEAD): two readers per download take turns
+# ---------------------------------------------------------------------------
+
+
+def test_reader_layout_read_ahead():
+    assert sources.reader_layout(4, 4, 10, read_ahead=True) == (4, 8, 8)
+    # the filter split's layout either way (nova-bf's uncompacted cap: 1.5 x io_workers)
+    assert sources.reader_layout(4, 4, 10, split=True, read_ahead=True) == (4, 6, 8)
+    assert sources.reader_layout(4, 4, 10, split=True) == (4, 6, 8)
+    assert sources.reader_layout(16, 4, 10, read_ahead=True) == (4, 8, 16)
+    assert sources.reader_layout(4, 4, 5, read_ahead=True) == (4, 5, 8)
+    assert sources.reader_layout(1, 1, 1, read_ahead=True) == (1, 1, 1)  # one file: no turns
+    assert sources.reader_layout(4, 4, 10) == (4, 4, 4)
+
+
+def _source_blocks(path, ahead, monkeypatch, **kw):
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+    with ParquetSource(path, prefetch=2, workers=2, read_mode="native", **kw) as src:
+        src.start()
+        # two readers per download, but no more readers than files
+        assert src.readers == (min(4, len(src.files)) if ahead else 2) and src.downloads == 2
+        return [(b.offset, np.asarray(b.vectors).tobytes()) for b in src]
+
+
+@pytest.mark.parametrize("shape", ["fineweb", "onerg"])
+def test_read_ahead_blocks_identical(tmp_path, monkeypatch, shape):
+    path, column = _corpus(tmp_path / "c", shape)
+    on = _source_blocks(path, True, monkeypatch, column=column)
+    off = _source_blocks(path, False, monkeypatch, column=column)
+    assert on and on == off
+
+
+def test_read_ahead_filtered_blocks_identical(tmp_path, monkeypatch):
+    from bench.data.filters import reader as filtered
+    _filter_corpus(tmp_path / "c", files=5, rows=300)
+    job = filtered.FilterJob({"must": [{"field": "lang", "match": "en"}]}, threads=1,
+                             selfcheck=False)
+    got = {}
+    for ahead in (False, True):
+        monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+        with ParquetSource(str(tmp_path / "c"), column="embedding", prefetch=2, workers=2,
+                           read_mode="native", filter_job=job) as src:
+            src.start()
+            got[ahead] = [(b.offset, np.asarray(b.vectors).tobytes(),
+                           b.filter.row_mask().tobytes()) for b in src]
+    assert got[True] and got[True] == got[False]
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_next_file_starts_while_the_last_one_finishes(tmp_path, monkeypatch, ahead):
+    """One download: each file's read waits, after its downloads end, until the next file's
+    read has started -- only another reader taking its turn can start it. Downloads never
+    overlap (one permit)."""
+    import functools
+    import readhooks
+    path, column = _corpus(tmp_path / "c", "onerg")
+    _corpus(tmp_path / "c2", "onerg", seed=1)   # four files: two more in another directory
+    import shutil
+    for i, name in enumerate(sorted(os.listdir(tmp_path / "c2"))):
+        shutil.copy(tmp_path / "c2" / name, tmp_path / "c" / f"part-1{i:04d}.parquet")
+    names = sorted(os.listdir(tmp_path / "c"))
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    fn = functools.partial(readhooks.read_ahead_probe, marks=str(marks),
+                           after=dict(zip(names, names[1:])))
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+    with ParquetSource(path, column=column, prefetch=1, workers=1, read_mode="native",
+                       read_fn=fn) as src:
+        src.start()
+        if not ahead:
+            with pytest.raises(Exception, match="did not start while"):
+                list(src)
+            return
+        assert len(list(src)) == len(names)
+    t = [float((marks / f"{n}.start").read_text()) for n in names]
+    assert t == sorted(t)   # one download at a time, in file order
+
+
+def _hold_decode(tmp_path, monkeypatch, ahead, make_src, wait_s):
+    """Read every file once with each file's pyarrow decodes (they run after the file's
+    downloads have landed) held until the next file's read has started; returns the
+    files whose decode the next file did not start beside (``.late`` marks)."""
+    import functools
+    import readhooks
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+    src = make_src(lambda names: functools.partial(
+        readhooks.read_ahead_probe, marks=str(marks), after=dict(zip(names, names[1:])),
+        hold_decode=True, wait_s=wait_s))
+    with src:
+        src.start()
+        assert src.downloads == 1
+        n = len(list(src))
+    return n, sorted(p.name for p in marks.glob("*.late"))
+
+
+@pytest.mark.parametrize("overlap", ["0", "1"])
+@pytest.mark.parametrize("ahead", [True, False])
+def test_read_ahead_releases_the_download_before_the_filter_columns_decode(
+        tmp_path, monkeypatch, ahead, overlap):
+    """One download, a filtered read (vectors + filter columns, fetched beside the vectors
+    or after them): with read-ahead the next file starts while this file's filter columns
+    are still to decode -- the permit went back as the downloads landed; without it the
+    permit is held until the block is in its slot, so the decode waits in vain"""
+    from bench.data.filters import reader as filtered
+    monkeypatch.setenv(sources.NATIVE_OVERLAP_ENV, overlap)
+    paths = _filter_corpus(tmp_path / "c", files=4, rows=300)
+    names = [os.path.basename(p) for p in paths]
+    job = filtered.FilterJob({"must": [{"field": "lang", "match": "en"}]}, threads=1,
+                             selfcheck=False)
+    n, late = _hold_decode(tmp_path, monkeypatch, ahead, lambda fn: ParquetSource(
+        str(tmp_path / "c"), column="embedding", prefetch=1, workers=1, read_mode="native",
+        filter_job=job, read_fn=fn(names)), wait_s=10.0 if ahead else 1.0)
+    assert n == 4
+    if ahead:
+        assert late == []
+    else:
+        assert late == [f"{x}.late" for x in names[:-1]]
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_read_ahead_releases_the_download_before_a_multivector_decode(
+        tmp_path, monkeypatch, ahead):
+    """The multivector read (rust_fetch download, then pyarrow decode): with read-ahead the
+    next file starts before this one decodes"""
+    import functools
+    from bench.data.formats import multivector as multivec
+    root = tmp_path / "c"
+    root.mkdir()
+    rng = np.random.default_rng(3)
+    names = []
+    for i in range(3):
+        col = [rng.standard_normal((t, 8), dtype=np.float32).tolist()
+               for t in rng.integers(1, 5, 60)]
+        names.append(f"part-{i:05d}.parquet")
+        pq.write_table(pa.table({"vec": pa.array(col, pa.list_(pa.list_(pa.float32())))}),
+                       str(root / names[-1]), row_group_size=30)
+    n, late = _hold_decode(tmp_path, monkeypatch, ahead, lambda fn: ParquetSource(
+        str(root), column="vec", prefetch=1, workers=1, read_mode="native",
+        codec=multivec.CODEC,
+        # a read_fn of its own gets the codec as read_file would (ParquetSource adds it
+        # only to its default read_fn)
+        read_fn=functools.partial(fn(names), codec=multivec.CODEC)),
+        wait_s=10.0 if ahead else 1.0)
+    assert n == 3
+    assert late == ([] if ahead else [f"{x}.late" for x in names[:-1]])
+
+
+def test_auto_read_ahead_is_resolved_alike_in_both_readers(tmp_path, monkeypatch):
+    """auto: off once the columns fetched besides the vectors exceed the bound (compressed,
+    the first file's footer), else on; an explicit setting wins. The harness and nova-bf
+    resolve the same file and columns alike (nova-bf also counts its id column)."""
+    from types import SimpleNamespace
+    compute = pytest.importorskip("nova_bf.compute")
+    # two files: one file leaves no second reader, so a source falls back to read-ahead off
+    paths = _filter_corpus(tmp_path / "c", files=2, rows=900)
+    fs, files = sources.list_parquet(str(tmp_path / "c"))
+    foot = sources.read_footer(fs, files[0].path, "embedding")
+    store = SimpleNamespace(read_metadata=pq.read_metadata)
+    nb_files = [SimpleNamespace(read_path=paths[0])]
+    text = foot.other_columns["text"][0]
+    assert text > 0
+    monkeypatch.setattr(compute, "READ_AHEAD_AUTO_MAX_COLUMN_BYTES", text)
+    monkeypatch.setattr(sources, "READ_AHEAD_AUTO_MAX_COLUMN_BYTES", text)
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "auto")
+    for cols, on in ((["text"], True), (["text", "lang"], False), ([], True)):
+        h = sources.resolve_read_ahead(foot, cols)
+        n = compute.resolve_read_ahead(store, nb_files, cols)
+        assert h["on"] is n["on"] is on and h["setting"] == n["setting"] == "auto", cols
+        assert h["why"] == n["why"]
+    for env, on in (("1", True), ("0", False)):
+        monkeypatch.setenv(sources.READ_AHEAD_ENV, env)
+        assert sources.resolve_read_ahead(foot, ["text", "lang"])["on"] is on
+        assert compute.resolve_read_ahead(store, nb_files, ["text", "lang"])["on"] is on
+    # a source resolves it from its filter fields, and records why
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "auto")
+    from bench.data.filters import reader as filtered
+    for fields, on in ((["text"], True), (["text", "lang"], False)):
+        job = filtered.FilterJob({"must": [{"field": f, "match": "x"} for f in fields]},
+                                 threads=1, selfcheck=False)
+        src = ParquetSource(str(tmp_path / "c"), column="embedding", prefetch=1, workers=1,
+                            read_mode="native", filter_job=job)
+        assert src.read_ahead is on and src.read_ahead_setting == "auto"
+        assert ("<=" if on else ">") in src.read_ahead_why
+    # too few files for a second reader: off as the readers run it, with the reason
+    _filter_corpus(tmp_path / "one", files=1, rows=900)
+    job = filtered.FilterJob({"must": [{"field": "text", "match": "x"}]},
+                             threads=1, selfcheck=False)
+    src = ParquetSource(str(tmp_path / "one"), column="embedding", prefetch=1, workers=1,
+                        read_mode="native", filter_job=job)
+    assert src.read_ahead is False and src.read_ahead_setting == "auto"
+    assert src.read_ahead_why.startswith("off: 1 file(s)") and "<=" in src.read_ahead_why
+
+
+def test_read_ahead_keeps_each_processs_decode_share(tmp_path, monkeypatch):
+    """Read-ahead doubles the reader processes: each process's rust_fetch Client gets
+    nova-bf's one Client's decode threads either way"""
+    import readhooks
+    path, column = _corpus(tmp_path / "c", "onerg")
+    seen = {}
+    for ahead in (False, True):
+        monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+        with ParquetSource(path, column=column, prefetch=2, workers=2, read_mode="native",
+                           pa_cpu_threads=4, read_fn=readhooks.client_decode_probe) as src:
+            src.start()
+            got = [b.info for b in src]
+            assert src.downloads == 2 and src.readers == (min(4, len(got)) if ahead else 2)
+            want = [{k: v for k, v in d.items() if k != "threads"}
+                    for d in sources.reader_client_settings(
+                        src.readers, file_bytes=sources.reader_file_bytes(src.footers.values()),
+                        downloads=src.downloads)]
+            assert src.decode_threads()[0] == sources.novabf_decode_threads() * src.readers
+        seen[ahead] = {i["pid"]: i["client_decode"] for i in got}
+        assert all(d in want for d in seen[ahead].values())
+
+
+def test_read_ahead_reader_failure_is_raised(tmp_path, monkeypatch):
+    import functools
+    import readhooks
+    path, column = _corpus(tmp_path / "c", "onerg")
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1")
+    fn = functools.partial(readhooks.failing_read, fail="part-00001.parquet")
+    with ParquetSource(path, column=column, prefetch=2, workers=1, read_mode="native",
+                       read_fn=fn) as src:
+        src.start()
+        assert src.readers == 2 and src.downloads == 1
+        with pytest.raises(Exception, match="s3 went away"):
+            list(src)
+
+
+def test_read_ahead_guard_charges_every_reader(monkeypatch):
+    monkeypatch.setattr(guards, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(sources, "usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(guards, "mem_available_bytes", lambda: 1 << 50)
+    seen, per = [], []
+    real = guards.native_read_bytes
+
+    def spy(*a, **kw):
+        per.append(real(*a, **kw))
+        return per[-1]
+
+    def need(*pos, **kw):
+        seen.append(pos[8])
+        return 0
+    monkeypatch.setattr(guards, "native_read_bytes", spy)
+    monkeypatch.setattr(guards, "verify_memory_need", need)
+    args = _fineweb_like_args(prefetch=4, workers=4)
+    files = [sources.FileRef(f"f{i}", 5 << 30) for i in range(6)]
+    footers = {r.path: _BIG for r in files}
+    for ahead in ("0", "1"):
+        monkeypatch.setenv(sources.READ_AHEAD_ENV, ahead)
+        guards.verify_memory_guard(args, files, footers, 1024, 10000, None)
+    # 4 downloads: 4 reader processes, 6 with read-ahead (8, capped at the 6 files); every
+    # process is charged its read (its decode share shrinks as the processes grow)
+    assert len(per) == 2
+    assert seen[0] == 4 * per[0] and seen[1] == 6 * per[1]
