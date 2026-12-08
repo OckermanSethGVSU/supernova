@@ -1,5 +1,5 @@
-# FineWeb-10B filtered, per-query TEXT filters (a keyword phrase, plus URL domains) plus one
-# fixed text filter for all queries. Exact top-1000 cosine.
+# FineWeb-10B filtered, per-query TEXT filters (a keyword phrase, plus URL domains). Exact
+# top-1000 cosine. The fixed-filter comparison (and FAISS) is in structured.yaml.
 name: filtered_text
 modality: filtered
 corpus:
@@ -20,17 +20,12 @@ threads: 32
 filter:
   config: ../novabf/fineweb_filtered_k1000.yaml               # the filter definitions (the leg sets corpus.path)
 # text_per_query: each query must contain its keyword phrase, and should match one of its URL domains.
-# text_fixed: one fixed text match ("health") for the structured query set.
-# FAISS has no per-query filter, so it runs the fixed-filter search only.
 searches:
   - {name: text_per_query, systems: [novabf, cuvs_bitmap, cuvs_union]}
-  - {name: text_fixed, systems: [novabf, cuvs_bitmap, cuvs_gather, faiss_gather]}
 systems:
   novabf: {system: novabf, config: ../novabf/fineweb_filtered_k1000.yaml}
   cuvs_bitmap: {system: cuvs, filter_mode: bitmap}                        # bitmap prefilter
   cuvs_union: {system: cuvs, filter_mode: bitmap, filter_compact: union}  # + union compaction
-  cuvs_gather: {system: cuvs, filter_mode: gather}                        # passing rows only
-  faiss_gather: {system: faiss, filter_mode: gather}
 protocol: {rounds: 3}
 prep:
   # the shared queries (the float32 file of the public release), without the sparse column
