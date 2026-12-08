@@ -19,6 +19,10 @@ io:
   part_mib: 16
   read_mode: native
   range_scope: total
+  # off for every system: files_in_flight above is a memory limit (a decoded file is ~4 GB),
+  # and multivector is GPU-bound, so read-ahead's second reader per download would double the
+  # readers' memory for no gain
+  read_ahead: "off"
 threads: 32          # one per vCPU of the g5.8xlarge, for every leg
 copies:              # pinned and overlapped both ways, for every GPU baseline
   h2d: pinned

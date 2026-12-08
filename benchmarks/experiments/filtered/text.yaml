@@ -14,7 +14,8 @@ search: {k: 1000, metric: cosine}
 # FineWeb-100M: the first 101 files of the corpus in path order, 100,032,238 rows
 subset: {files: 101}
 # default I/O for every system: placeholders until tuned (a sweep over io.*)
-io: {files_in_flight: TODO, gets: TODO, part_mib: TODO, read_mode: native, range_scope: total}
+io: {files_in_flight: TODO, gets: TODO, part_mib: TODO, read_mode: native, range_scope: total,
+     read_ahead: "on"}
 threads: 32
 filter:
   config: ../novabf/fineweb_filtered_k1000.yaml               # the filter definitions (the leg sets corpus.path)
