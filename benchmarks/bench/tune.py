@@ -40,7 +40,9 @@ Measure nova-bf at the recommended setting by default.
 
 Apply the experiment's io.read_ahead setting (default auto) and automatic
 column overlap to all readers, matching `bench run` and overriding
-environment variables and nova-bf's config.
+environment variables and nova-bf's config. io.rust_fetch_multivector
+(default on) reaches all readers the same way, as
+NOVA_BF_RUST_FETCH_MULTIVECTOR.
 
 Outputs are saved to results/tune/<exp>/<UTC>_<sha>/.
 Recommendations are printed as `io:` overrides for unfiltered experiments
@@ -364,7 +366,8 @@ def _run_dir(root: str) -> str:
 
 def read_ahead_env(exp: dict) -> dict:
     """The read knobs as `bench run` sets them in every leg (leg.read_ahead_env: the
-    experiment's io.read_ahead, auto when unset, and the filter columns' overlap auto). The
+    experiment's io.read_ahead, auto when unset, the filter columns' overlap auto, and
+    io.rust_fetch_multivector, on when unset). The
     io_tune child, its harness readers and the nova-bf reader it starts all inherit them, so
     every reader resolves them alike. A different value already in the environment is
     overridden, with a note (an equivalent spelling, such as `true` for 1, is not)."""
@@ -478,6 +481,7 @@ def cmd_io(a, exp) -> int:
                           "novabf_system": nbc[0] if nbc else None, "novabf": s.get("novabf"),
                           "yaml_change": change, "chosen_from": rel,
                           "read_ahead": (exp.get("io") or {}).get("read_ahead"),
+                          "rust_fetch_multivector": (exp.get("io") or {}).get("rust_fetch_multivector") or "on",
                           "env_added": ra_env}),
                   f, indent=1, sort_keys=True)
     if rc != 0 or not rec:
@@ -647,6 +651,7 @@ def _filtered_record(exp, out, rel, cmd, rc, s, txt, nbc, log, ra_env=None) -> i
                           "novabf_system": nbc[0] if nbc else None, "missing": missing,
                           "yaml_change": change, "chosen_from": rel,
                           "read_ahead": (exp.get("io") or {}).get("read_ahead"),
+                          "rust_fetch_multivector": (exp.get("io") or {}).get("rust_fetch_multivector") or "on",
                           "env_added": ra_env or {}}),
                   f, indent=1, sort_keys=True)
     if change:

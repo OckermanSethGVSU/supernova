@@ -14,7 +14,7 @@ Top-level fields:
   search        {k, metric}
                 metric: ip | cosine (higher scores are better).
   io            {files_in_flight, gets, part_mib, read_mode, range_scope,
-                 window_per_reader, read_ahead, chosen_from}
+                 window_per_reader, read_ahead, rust_fetch_multivector, chosen_from}
                 Shared I/O settings, with per-system overrides.
                 chosen_from identifies the source I/O sweep.
                 files_in_flight: concurrent downloads (--workers / io_workers).
@@ -25,6 +25,11 @@ Top-level fields:
                 systems and I/O tuning through NOVA_BF_IO_READ_AHEAD,
                 overriding nova-bf's config. Column overlap is always auto.
                 Experiment-level only; sweepable.
+                rust_fetch_multivector: on | off (default on). Applied to all
+                systems and I/O tuning through NOVA_BF_RUST_FETCH_MULTIVECTOR,
+                overriding nova-bf's config, so every system reads multivector
+                columns through rust_fetch's native decoder or none does.
+                Experiment-level only; not sweepable.
   threads       int: required OMP thread count (0 = all usable CPUs).
   copies        {h2d, h2d_overlap, d2h, d2h_overlap}
                 GPU transfers default to pinned and overlapped.
@@ -102,7 +107,7 @@ SECTIONS = {
     "search": ({"k", "metric"}, {"k", "metric"}),
     "io": ({"files_in_flight", "gets", "part_mib"},
            {"files_in_flight", "gets", "part_mib", "read_mode", "range_scope", "window_per_reader",
-            "read_ahead", "chosen_from"}),
+            "read_ahead", "rust_fetch_multivector", "chosen_from"}),
     "copies": (set(), {"h2d", "h2d_overlap", "d2h", "d2h_overlap"}),
     "filter": ({"config"}, {"config"}),
     "protocol": (set(), {"rounds"}),
@@ -206,6 +211,12 @@ def validate(doc: dict, where: str = "") -> dict:
             try:
                 e["io"]["read_ahead"] = systems_base.check_read_ahead(e["io"]["read_ahead"],
                                                                       f"{where}io.read_ahead")
+            except systems_base.SystemError_ as exc:
+                raise ExperimentError(str(exc)) from None
+        if "rust_fetch_multivector" in e["io"]:
+            try:
+                e["io"]["rust_fetch_multivector"] = systems_base.check_rust_fetch_multivector(
+                    e["io"]["rust_fetch_multivector"], f"{where}io.rust_fetch_multivector")
             except systems_base.SystemError_ as exc:
                 raise ExperimentError(str(exc)) from None
     else:

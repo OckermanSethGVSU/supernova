@@ -75,16 +75,25 @@ def leg_read_ahead(exp: dict, sysr: dict):
     return "auto" if ra is None or (isinstance(ra, str) and "TODO" in ra) else ra
 
 
+def leg_rust_fetch_multivector(exp: dict) -> str:
+    """io.rust_fetch_multivector as every leg runs it: the experiment's value, "on" when
+    unset (experiment-level only, so no system's io can change it)."""
+    return (exp.get("io") or {}).get("rust_fetch_multivector") or "on"
+
+
 def read_ahead_env(exp: dict, sysr: dict) -> dict:
     """The leg's read knobs, set in every leg of any kind: NOVA_BF_IO_READ_AHEAD from
     io.read_ahead, auto when unset or still a TODO placeholder (a tune is how placeholders get
-    filled; `bench run` refuses them), and NOVA_BF_RUST_FETCH_OVERLAP auto. nova-bf and the
-    harness readers resolve both from these variables, which take precedence over nova-bf's
-    params.io_read_ahead / params.rust_fetch_overlap and any value in the job's environment,
-    so the two systems always resolve them alike."""
+    filled; `bench run` refuses them), NOVA_BF_RUST_FETCH_OVERLAP auto, and
+    NOVA_BF_RUST_FETCH_MULTIVECTOR from io.rust_fetch_multivector, on when unset. nova-bf and
+    the harness readers resolve all three from these variables, which take precedence over
+    nova-bf's params.io_read_ahead / params.rust_fetch_overlap / params.rust_fetch_multivector
+    and any value in the job's environment, so the two systems always resolve them alike."""
     ra = leg_read_ahead(exp, sysr)
+    mv = leg_rust_fetch_multivector(exp)
     return {systems_base.READ_AHEAD_ENV: systems_base.READ_AHEAD_VALUES[ra],
-            systems_base.OVERLAP_ENV: "auto"}
+            systems_base.OVERLAP_ENV: "auto",
+            systems_base.RUST_FETCH_MV_ENV: systems_base.RUST_FETCH_MV_VALUES[mv]}
 
 
 def corpus_url(c: dict) -> str:
@@ -294,7 +303,8 @@ def plan(exp: dict, search_name: str | None, system: str, rnd: int | None, run_d
                    e2e=e2e, argv=argv, env_add=env_add, cwd=CB, log=log, outputs=outputs,
                    knobs=sysr["knobs"], preset=sysr["preset"], system_kind=sysr["system"],
                    chosen_from=sysr.get("chosen_from"),
-                   read_ahead=leg_read_ahead(exp, sysr))
+                   read_ahead=leg_read_ahead(exp, sysr),
+                   rust_fetch_multivector=leg_rust_fetch_multivector(exp))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1046,6 +1056,10 @@ def _write_record(exp, spec, run_dir, failures, res, run, rss, wall, dev, e2e, c
         # placeholder); the readers' resolved value is in their rows (io_read_ahead,
         # io_read_ahead_setting)
         "read_ahead": spec.get("read_ahead"),
+        # io.rust_fetch_multivector as the leg ran it ("on" when unset); the harness rows
+        # record the readers' value (rust_fetch_multivector), nova-bf's timings its
+        # rust_fetch settings
+        "rust_fetch_multivector": spec.get("rust_fetch_multivector"),
         "ok": not failures, "failures": failures,
         "timed_seconds": res.get("timed_seconds") if not failures else None,
         "footer_read_s": res.get("footer_read_s"),

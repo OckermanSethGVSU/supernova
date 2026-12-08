@@ -567,7 +567,8 @@ def test_read_ahead_reaches_the_io_tune_child_over_the_env_and_is_recorded(tmp_p
     run, = glob.glob(str(tmp_path / "tune" / "s4_dense" / "*"))
     t = json.load(open(os.path.join(run, "tune.json")))
     assert t["read_ahead"] == "on" and t["env_added"] == {sources.READ_AHEAD_ENV: "1",
-                                                          sources.NATIVE_OVERLAP_ENV: "auto"}
+                                                          sources.NATIVE_OVERLAP_ENV: "auto",
+                                                          sources.NATIVE_MULTIVECTOR_ENV: "1"}
     # the readers' recorded setting (read_ahead_setting) then reads on, not auto
     monkeypatch.setenv(sources.READ_AHEAD_ENV, _FakeIoTune.env[sources.READ_AHEAD_ENV])
     assert sources.read_ahead_setting() is True
@@ -586,7 +587,26 @@ def test_unset_read_ahead_runs_the_tune_at_auto(tmp_path, monkeypatch, capsys):
     run, = glob.glob(str(tmp_path / "tune" / "s4_dense" / "*"))
     t = json.load(open(os.path.join(run, "tune.json")))
     assert t["read_ahead"] is None and t["env_added"] == {sources.READ_AHEAD_ENV: "auto",
-                                                          sources.NATIVE_OVERLAP_ENV: "auto"}
+                                                          sources.NATIVE_OVERLAP_ENV: "auto",
+                                                          sources.NATIVE_MULTIVECTOR_ENV: "1"}
+
+
+@pytest.mark.parametrize("setting,want", [(None, "1"), ("on", "1"), ("off", "0")])
+def test_rust_fetch_multivector_reaches_the_io_tune_child_over_the_env(tmp_path, monkeypatch,
+                                                                       capsys, setting, want):
+    """io.rust_fetch_multivector (on when unset) runs io_tune, and so its harness and nova-bf
+    readers, with NOVA_BF_RUST_FETCH_MULTIVECTOR over the job env's value; tune.json records it"""
+    from bench.data import sources
+    monkeypatch.setattr(T.subprocess, "Popen", _FakeIoTune)
+    monkeypatch.setenv(sources.NATIVE_MULTIVECTOR_ENV, "0" if want == "1" else "1")
+    sets = ["--set", f"io.rust_fetch_multivector={setting}"] if setting else []
+    assert T.main([os.path.join(FIX, "dense.yaml"), "--results", str(tmp_path), *sets]) == 0
+    assert _FakeIoTune.env[sources.NATIVE_MULTIVECTOR_ENV] == want
+    assert f"{sources.NATIVE_MULTIVECTOR_ENV}=" in capsys.readouterr().out   # overridden, noted
+    run, = glob.glob(str(tmp_path / "tune" / "s4_dense" / "*"))
+    t = json.load(open(os.path.join(run, "tune.json")))
+    assert t["rust_fetch_multivector"] == (setting or "on")
+    assert t["env_added"][sources.NATIVE_MULTIVECTOR_ENV] == want
 
 
 @pytest.mark.parametrize("now", ["true", "on", "yes", " 1 ", "TRUE"])

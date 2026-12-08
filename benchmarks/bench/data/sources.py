@@ -22,6 +22,7 @@ import mmap
 import multiprocessing as mp
 import multiprocessing.connection as mpc
 import os
+import re
 import resource
 import secrets
 import signal
@@ -139,6 +140,8 @@ class Footer:
     # total_uncompressed_size) over the file (all its leaves); what a filter
     # column fetch downloads and, roughly, what pyarrow decodes it to
     other_columns: dict | None = None
+    # multi-vector columns whose tokens are a fixed_size_list: its list_size
+    mv_list_size: int | None = None
 
 
 def _cgroup_cpu_quota():
@@ -271,9 +274,12 @@ def footer_from_metadata(md, path, column):
     sparse_bits = sparse[1].value_type.bit_width if sparse else None
     if mv is not None:
         dim = None  # per token, not per row: the decode finds it
+    mv_list_size = typ.value_type.list_size \
+        if mv is not None and pa.types.is_fixed_size_list(typ.value_type) else None
     return Footer(md.num_rows, md.num_row_groups, col_bytes, dim, str(vtyp), bits,
                   rg_rows, kind, codec, sparse_nnz, sparse_bits, mv_values,
-                  mv.bit_width if mv is not None else None, max_chunk, others)
+                  mv.bit_width if mv is not None else None, max_chunk, others,
+                  mv_list_size)
 
 
 def _mv_value_type(typ):
@@ -623,13 +629,34 @@ def read_file(fs, path, column, dtype=None, stats=None, size=None,
                                          extra_columns, extra, downloads)
     if codec is not None:
         if mode == "native":
+            if getattr(codec, "name", None) == "multivector":
+                fell_back = False
+                if native_multivector_enabled():
+                    # nova-bf's path with params.rust_fetch_multivector: rust_fetch
+                    # downloads the column's chunks and decodes them itself
+                    try:
+                        return _read_native_multivector(fs, path, column, dtype, stats,
+                                                        size, range_concurrency, range_bytes,
+                                                        footers, rec, out, codec, downloads)
+                    except NativeRefused as e:
+                        if e.fallback is None:
+                            raise
+                        # as nova-bf: a layout the decoder refuses is read the other way
+                        _warn_mv_fallback(e)
+                        fell_back = True
+                x = _read_native_fetched(fs, path, column, dtype, stats, size,
+                                         range_concurrency, range_bytes, footers, rec,
+                                         out, codec, downloads)
+                if fell_back and stats is not None:
+                    stats.add("native_fallbacks", 1)
+                return x
             if hasattr(codec, "decode_native"):
                 # nova-bf's path for a sparse column: rust_fetch downloads the
                 # column's chunks and decodes them itself
                 return _read_native_sparse(fs, path, column, dtype, stats, size,
                                            range_concurrency, range_bytes, footers, rec,
                                            out, codec, downloads)
-            # nova-bf's path for a multivector column: rust_fetch downloads it,
+            # a codec rust_fetch does not decode: rust_fetch downloads it,
             # pyarrow decodes
             return _read_native_fetched(fs, path, column, dtype, stats, size,
                                         range_concurrency, range_bytes, footers, rec, out,
@@ -807,7 +834,12 @@ class NativeRefused(ValueError):
 
     Raised for rust_fetch ``UnsupportedLayout`` / ``CorruptParquet`` /
     ``MemoryError`` or the pyarrow schema guard. nova-bf would read that file
-    with pyarrow instead; here a refused file fails the read."""
+    with pyarrow instead; here a refused file fails the read, except a refusal of
+    the native multivector decoder, which falls back to the rust_fetch download
+    and pyarrow decode (``fallback`` is its once-per-reason warning key; None
+    for a refusal that fails the read)."""
+
+    fallback = None
 
 
 def native_import():
@@ -831,6 +863,33 @@ def _env_bool(name, default=True):
     if raw in ("0", "false", "no", "off"):
         return False
     raise ValueError(f"{name} must be a boolean (1/0, true/false), got {raw!r}")
+
+
+NATIVE_MULTIVECTOR_ENV = "NOVA_BF_RUST_FETCH_MULTIVECTOR"
+
+
+def native_multivector_enabled():
+    """$NOVA_BF_RUST_FETCH_MULTIVECTOR (unset: on, as nova-bf's
+    params.rust_fetch_multivector default): multivector columns through rust_fetch's
+    native decoder instead of its download and pyarrow's decode."""
+    return _env_bool(NATIVE_MULTIVECTOR_ENV, True)
+
+
+_MV_FALLBACK_WARNED = set()
+_MV_FALLBACK_LOCK = threading.Lock()
+
+
+def _warn_mv_fallback(e):
+    """Warn once per reason (per process) that the native multivector decoder refused a
+    file and it was read with the rust_fetch download and pyarrow decode, as nova-bf's
+    ``fallback-multivector`` warning."""
+    with _MV_FALLBACK_LOCK:
+        if e.fallback in _MV_FALLBACK_WARNED:
+            return
+        _MV_FALLBACK_WARNED.add(e.fallback)
+    warnings.warn(f"{e}; reading it with the rust_fetch download and pyarrow decode "
+                  "(further files with this reason are not reported)", RuntimeWarning,
+                  stacklevel=3)
 
 
 def native_overlap_setting():
@@ -1774,6 +1833,121 @@ def _read_native_sparse(fs, path, column, dtype, stats, size, concurrency, part_
         x = codec.decode_native(read_into, plan, column, dtype, out, stats=stats)
     else:
         x = codec.decode_native(read_into, plan, column, dtype, out)
+    t2 = t3 = now()
+    if codec.needs_widen(x, dtype):
+        x = codec.widen(x, dtype)
+        t3 = now()
+    read_table = sum(t_read)
+    convert = (t2 - t1) - read_table
+    if stats is not None:
+        stats.add("fetch", t1 - t0)
+        stats.add("read_table", read_table)
+        stats.add("native_read", read_table)
+        stats.add("convert", convert)
+        stats.add("decode", read_table + convert)
+        stats.add("widen", t3 - t2)
+        stats.add("bytes", foot.column_bytes)
+        stats.add("rows", codec.rows(x))
+        stats.add("files", 1)
+        stats.add("native_fallbacks", 0)
+        stats.add("row_groups", foot.num_row_groups)
+        stats.peak("max_row_groups", foot.num_row_groups)
+    if rec is not None:
+        rec.update(w_start=t0, w_end=t3, fetch=t1 - t0, read_table=read_table,
+                   convert=convert, widen=t3 - t2, native_read=read_table,
+                   read_path="native", native_etag=plan.etag)
+    return x
+
+
+def native_mv_mismatch(foot, plan):
+    """Why pyarrow would not read the column as the plan's multi-vector list<list<float>>,
+    or None.
+
+    The multivector twin of ``native_schema_mismatch``, against the pyarrow-parsed
+    ``Footer`` (which honours ``ARROW:schema``): the same rows, value bound and width."""
+    if foot.mv_values is None:
+        return "pyarrow does not read the column as a multi-vector list<list<float>>"
+    if foot.num_rows != plan.n_rows:
+        return f"pyarrow's footer has {foot.num_rows} rows, rust_fetch {plan.n_rows}"
+    if foot.mv_values != plan.value_bound:
+        return f"pyarrow's footer bounds the values by {foot.mv_values}, rust_fetch " \
+               f"{plan.value_bound}"
+    bits = {"float16": 16, "float32": 32}.get(plan.value_dtype)
+    if foot.mv_value_bits != bits:
+        return f"pyarrow reads {foot.mv_value_bits}-bit values, rust_fetch {plan.value_dtype}"
+    return None
+
+
+def _read_native_multivector(fs, path, column, dtype, stats, size, concurrency, part_bytes,
+                             footers, rec, out, codec, downloads=None):
+    """``read_native`` for a multi-vector column: nova-bf's ``Store.read_multivector_versioned``.
+
+    ``multivector_plan`` (a HEAD + the footer GET), checked against pyarrow's footer, then
+    ``codec.decode_native``: ``read_multivector_into`` fetches the column's chunks
+    (ETag-pinned) and decodes each as it lands, straight into the packed block (``out``
+    unless widened afterwards). Timing as ``_read_native_sparse``. A refusal by the
+    decoder or the schema guard raises ``NativeRefused`` with ``fallback`` set, which
+    ``read_file`` reads with the rust_fetch download and pyarrow decode instead (as
+    nova-bf falls back to pyarrow); a ``__`` column or hive directory fails the read."""
+    t0 = now()
+    if size is None:
+        size = fs.get_file_info(path).size
+    if size == 0:
+        raise ValueError(f"{path}: empty file")
+    foot = footers.get(path) if footers is not None else None
+    if foot is None:
+        foot = read_footer(fs, path, column)  # pyarrow's view, for the schema guard
+        if footers is not None:
+            footers[path] = foot
+    rust_fetch = native_import()
+    refusals = (ValueError, MemoryError, rust_fetch.CorruptParquet)
+
+    def refused(why, fallback=False):
+        e = NativeRefused(f"{path}: --read-mode native refused this file ({why}); "
+                          "nova-bf would read it with pyarrow")
+        if fallback:
+            # keyed by the reason without the path or its numbers, as nova-bf's warning
+            e.fallback = re.sub(r"(?<![A-Za-z_\d])\d+", "N",
+                                str(why).replace(url, "").replace(path, ""))
+        return e
+    if column.startswith("__") or any("=" in seg for seg in path.split("/")[:-1]):
+        raise refused("a __ column or a hive k=v directory: io.py reads it with pyarrow "
+                      "(dataset semantics)")
+    url, region = native_url(fs, path)
+    client = native_client(region, concurrency, part_bytes)
+    if not (hasattr(client, "multivector_plan") and hasattr(client, "read_multivector_into")):
+        # nova-bf would read multivector files with pyarrow on such a build; native mode
+        # never reads another way, so the build must be updated.
+        raise RuntimeError(f"--read-mode native: the installed rust_fetch "
+                           f"({getattr(rust_fetch, '__version__', '?')}) has no native "
+                           "multivector decoder; rebuild python/nova-bf/rust_io (`make bf`) or "
+                           f"set {NATIVE_MULTIVECTOR_ENV}=0")
+    try:
+        plan = client.multivector_plan(url, column, None)
+    except refusals as e:
+        raise refused(f"{type(e).__name__}: {e}", fallback=True) from e
+    t1 = now()
+    why = native_mv_mismatch(foot, plan)
+    if why:
+        raise refused(why, fallback=True)
+    if plan.n_rows == 0:
+        raise ValueError(f"{path}: empty file")
+    native_raise_staging(client, plan, getattr(plan, "num_chunks", None))
+    t_read = []
+    landed = _native_landed(downloads.main if downloads is not None else None)
+    kw = {"landed": landed} if landed is not None else {}
+
+    def read_into(offsets, values, widen):
+        t = now()
+        try:
+            return client.read_multivector_into(plan, offsets, values,
+                                                native_chunks_in_flight(), widen, **kw)
+        except refusals as e:
+            raise refused(f"{type(e).__name__}: {e}", fallback=True) from e
+        finally:
+            t_read.append(now() - t)
+    x = codec.decode_native(read_into, plan, column, dtype, out,
+                            list_size=foot.mv_list_size)
     t2 = t3 = now()
     if codec.needs_widen(x, dtype):
         x = codec.widen(x, dtype)

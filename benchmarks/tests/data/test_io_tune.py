@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import numpy as np
 import pyarrow as pa
@@ -1187,6 +1188,67 @@ def _nb_codec_cfg(tmp_path, vt):
     return p
 
 
+def test_the_readers_record_the_multivector_decoder_only_where_it_reads(monkeypatch):
+    """reader_knobs: the native multivector switch as the harness readers resolve it
+    ($NOVA_BF_RUST_FETCH_MULTIVECTOR, unset on) for a native multivector read, None for any
+    other read (nothing to compare)"""
+    src = types.SimpleNamespace(read_ahead=False, read_ahead_setting="auto",
+                                read_ahead_why="x", rust_fetch_overlap=False,
+                                codec=multivec.CODEC, read_mode_effective="native")
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_MULTIVECTOR", raising=False)
+    assert io_tune.reader_knobs(src)["rust_fetch_multivector"] is True
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_MULTIVECTOR", "0")
+    assert io_tune.reader_knobs(src)["rust_fetch_multivector"] is False
+    for other in (dict(codec=sparse.CODEC), dict(codec=None), dict(read_mode_effective="arrow")):
+        assert io_tune.reader_knobs(
+            types.SimpleNamespace(**{**vars(src), **other}))["rust_fetch_multivector"] is None
+
+
+def test_novabf_must_resolve_the_multivector_decoder_as_the_harness():
+    """the harness readers on (variable unset), nova-bf off (its config): refused, naming
+    the switch and the variable; matched either way passes; None (not multivector) skips"""
+    ch = object.__new__(io_tune.NovabfChild)
+    ch.cfg_path = "nb.yaml"
+    ch.expect = {"read_ahead": True, "rust_fetch_overlap": None, "rust_fetch_multivector": True}
+    with pytest.raises(ValueError, match="rust_fetch_multivector: harness True, nova-bf False"
+                       ".*NOVA_BF_RUST_FETCH_MULTIVECTOR"):
+        ch._check_knobs({"read_ahead": True, "rust_fetch_multivector": False})
+    ch._check_knobs({"read_ahead": True, "rust_fetch_multivector": True})
+    ch.expect["rust_fetch_multivector"] = False
+    ch._check_knobs({"read_ahead": True, "rust_fetch_multivector": False})
+    ch.expect["rust_fetch_multivector"] = None
+    ch._check_knobs({"read_ahead": True, "rust_fetch_multivector": True})
+
+
+@pytest.mark.slow
+def test_a_novabf_without_the_multivector_decoder_the_harness_uses_is_refused(tmp_path,
+                                                                              monkeypatch):
+    """nova-bf's config turns the native multivector decoder off, the harness's environment
+    leaves it on: an error row naming the switch, never a comparison; the variable set
+    for both pairs them"""
+    pytest.importorskip("nova_bf.compute")
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_MULTIVECTOR", raising=False)
+    data, _ = _codec_corpus(tmp_path, "multivector")
+    cfg = _nb_codec_cfg(tmp_path, "multivector")
+    cfg.write_text(cfg.read_text().replace("rust_fetch_columns: true",
+                                           "rust_fetch_columns: true\n  rust_fetch_multivector: false"))
+    args = [str(data), "--column", "vec", "--modality", "multivector", "--recursive",
+            "--conc", "16", "--prefetch", "2", "--passes", "1", "--warmup-files", "1",
+            "--no-floor", "--novabf-config", str(cfg)]
+    out = tmp_path / "on"
+    assert io_tune.main(args + ["--out", str(out)]) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert all(r["rust_fetch_multivector"] == "True" for r in rows if r["system"] != "novabf")
+    (bad,) = [r for r in rows if r["system"] == "novabf"]
+    assert "rust_fetch_multivector: harness True, nova-bf False" in bad["error"]
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_MULTIVECTOR", "0")
+    out = tmp_path / "off"
+    assert io_tune.main(args + ["--out", str(out)]) == 0
+    rows = list(csv.DictReader(open(out / "sweep.csv")))
+    assert all(r["rust_fetch_multivector"] == "False" and not r.get("error") for r in rows)
+    assert json.load(open(out / "summary.json"))["novabf"]["table"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("modality", ["sparse", "multivector"])
 def test_novabf_reads_the_modalitys_column_through_its_own_reader(tmp_path, monkeypatch, modality):
@@ -1283,6 +1345,8 @@ PASS_COLUMNS |= {"rust_fetch_overlap_setting", "steady_t_lo", "steady_t_hi", "st
                  "steady_nic_excluded", *io_tune.FETCH_STAT_KEYS}
 # the readers' rust_fetch decode threads, in all and per process
 PASS_COLUMNS |= {"rust_fetch_decode_threads", "reader_rust_fetch_decode_threads"}
+# the native multivector decoder switch (blank but for a native multivector read)
+PASS_COLUMNS |= {"rust_fetch_multivector"}
 SUMMARY_KEYS = {"corpus", "modality", "column", "nova_bf_config", "files", "bytes", "instance",
                 "omp_num_threads", "nic_GBps", "floor", "sweep", "gpu_rate_GBps",
                 "ceiling_GBps", "target_GBps", "basis", "within", "close_band", "recommended",

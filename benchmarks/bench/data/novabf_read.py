@@ -10,7 +10,8 @@ pipeline (`nova_bf.compute.read_corpus`). Reads the supplied files in order
 and discards decoded data.
 
 Dense and sparse columns use rust_fetch's native readers; multivector
-columns use rust_fetch downloads followed by PyArrow and nova-bf decoding.
+columns use rust_fetch downloads followed by PyArrow and nova-bf decoding,
+or rust_fetch's native multivector reader with `rust_fetch_multivector`.
 Sparse projection and filter evaluation are skipped, but required filter
 columns are still read.
 
@@ -126,6 +127,7 @@ def main(argv=None):
               "conc": p.rust_fetch_concurrency, "part_mib": p.rust_fetch_part_mib,
               "rust_fetch": nio.rust_fetch_settings(), "rust_fetch_dense": p.rust_fetch_dense,
               "rust_fetch_sparse": p.rust_fetch_sparse,
+              "rust_fetch_multivector": nio.rust_fetch_multivector_enabled(),
               "io_thread_count": pa.io_thread_count(), "cpu_thread_count": pa.cpu_count(),
               "corpus": cfg.corpus.path, "vector_types": vts, "column": col,
               "id_column": cfg.corpus.id_column,

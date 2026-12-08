@@ -333,14 +333,10 @@ def manifest(exp: dict, run_dir: str, argv: list, overrides: list, dev: bool, en
         "paper": {k: os.environ.get(k) for k in ("PAPER_STACK_SHA", "PAPER_CODE_SHA",
                                                   "PAPER_ENV_PREFIX", "PAPER_RUN_DIR")},
         "env_check": envc,
-        # the read knobs in the job's environment. Every leg replaces the first two
-        # (leg.read_ahead_env: the experiment's io.read_ahead, auto when unset, and the
-        # overlap auto; each leg record's env_added and read_ahead), and its rows record
-        # what its readers resolved (io_read_ahead, rust_fetch_overlap).
-        # NOVA_BF_RUST_FETCH_SLOW_FACTOR: rust_fetch's
-        # slow-part retry (unset: off), read by both systems' clients
+        # the read knobs in the job's environment.
         "read_env": {k: os.environ.get(k) for k in ("NOVA_BF_IO_READ_AHEAD",
                                                      "NOVA_BF_RUST_FETCH_OVERLAP",
+                                                     "NOVA_BF_RUST_FETCH_MULTIVECTOR",
                                                      "NOVA_BF_RUST_FETCH_SLOW_FACTOR")},
         "host": socket.gethostname(), "platform": platform.platform(),
         "python": sys.executable, "cpu_count": os.cpu_count(),

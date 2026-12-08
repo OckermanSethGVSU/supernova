@@ -363,6 +363,11 @@ READ_AHEAD_VALUES = {"auto": "auto", "on": "1", "off": "0"}
 
 # Column overlap always follows read-ahead across all systems.
 OVERLAP_ENV = "NOVA_BF_RUST_FETCH_OVERLAP"
+# Shared toggle for native multivector decoding versus PyArrow decoding.
+# Enabled by default and applied uniformly to nova-bf and all baselines.
+# Experiment-level only; cannot be swept or overridden per system.
+RUST_FETCH_MV_ENV = "NOVA_BF_RUST_FETCH_MULTIVECTOR"
+RUST_FETCH_MV_VALUES = {"on": "1", "off": "0"}
 
 
 def check_read_ahead(v, where: str) -> str:
@@ -371,6 +376,15 @@ def check_read_ahead(v, where: str) -> str:
         v = "on" if v else "off"
     if v not in READ_AHEAD_VALUES:
         raise SystemError_(f"{where}: one of {list(READ_AHEAD_VALUES)}, not {v!r}")
+    return v
+
+
+def check_rust_fetch_multivector(v, where: str) -> str:
+    """io.rust_fetch_multivector as on / off (YAML reads a bare on / off as true / false)."""
+    if isinstance(v, bool):
+        v = "on" if v else "off"
+    if v not in RUST_FETCH_MV_VALUES:
+        raise SystemError_(f"{where}: one of {list(RUST_FETCH_MV_VALUES)}, not {v!r}")
     return v
 
 

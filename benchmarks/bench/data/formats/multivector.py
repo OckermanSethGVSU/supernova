@@ -247,6 +247,33 @@ def table_ragged(table, column, out=None):
     return x
 
 
+def native_ragged(read_into, plan, column, out=None, widen=False, list_size=None):
+    """``table_ragged`` with rust_fetch's multivector decoder: the same packed block, decoded
+    straight into ``out`` (a ring slot) or a new Arrow array, with no Arrow table in between.
+
+    ``plan`` is the file's ``rust_fetch.MultiVectorPlan``; ``read_into(offsets, values,
+    widen)`` decodes it into the given int64 array and byte buffer and returns ``(n_tok, dim,
+    null_docs, empty_docs)``. The block is laid out for ``plan.value_bound`` values (the
+    footer's upper bound on n_tok * dim); its offsets and tokens sections start where
+    ``table_ragged`` puts them for any value count, so only the header is rewritten once
+    the counts are known. ``widen``: float16 tokens decoded as float32. ``list_size``: the
+    tokens' ``fixed_size_list`` size when the Arrow schema gives one (it must equal the
+    decoded width). Refuses what ``table_ragged`` refuses (the decoder raises for it)."""
+    n = plan.n_rows
+    if n == 0:
+        raise ValueError(f"column {column!r} has no rows")
+    vdt = np.dtype(np.float32 if widen else plan.value_dtype)
+    x = new_packed(n, plan.value_bound, 1, vdt, out)
+    _, _, _, vb, o_o, o_t = header_fields(x)
+    offsets = np.ndarray((n + 1,), np.int64, buffer=x, offset=o_o)
+    n_tok, dim, _, _ = read_into(offsets, x[o_t:o_t + vb * plan.value_bound], widen)
+    if n_tok and list_size is not None and list_size != dim:
+        raise ValueError(f"column {column!r}: tokens are fixed_size_list<{list_size}> but "
+                         f"{dim} wide in the data")
+    del offsets
+    return new_packed(n, n_tok, dim, vdt, x if out is None else out)
+
+
 # ------------------------------------------------- GPU blocks (sub-file parts)
 
 def block_ranges(x, cap_bytes):
@@ -373,7 +400,11 @@ def widen_packed(x, dtype):
 
 class MultiVectorCodec:
     """sources.py's codec for multi-vector columns: decode, widen values, count rows, and
-    bound the block size from the footer. Stateless, so it pickles into reader processes."""
+    bound the block size from the footer. Stateless, so it pickles into reader processes.
+
+    ``decode_native`` is native read mode's decode unless $NOVA_BF_RUST_FETCH_MULTIVECTOR is
+    0 (sources.py calls it instead of fetching the column for pyarrow): rust_fetch's
+    multivector decoder, straight into the block."""
 
     name = "multivector"
 
@@ -383,6 +414,16 @@ class MultiVectorCodec:
                 and stored_value_dtype(typ) != np.dtype(dtype):
             out = None  # a host cast follows: decode into a new array, widen it later
         return table_ragged(table, column, out)
+
+    def decode_native(self, read_into, plan, column, dtype, out, list_size=None):
+        """``decode`` for native read mode (see ``native_ragged``). float16 tokens are
+        widened in the decode when ``dtype`` is float32; ``out`` as in ``decode``."""
+        widen = dtype is not None and np.dtype(dtype) == np.float32 \
+            and np.dtype(plan.value_dtype) == np.float16
+        got = np.dtype(np.float32) if widen else np.dtype(plan.value_dtype)
+        if out is not None and dtype is not None and got != np.dtype(dtype):
+            out = None  # a host cast follows: decode into a new array, widen it later
+        return native_ragged(read_into, plan, column, out, widen, list_size)
 
     def needs_widen(self, x, dtype):
         return dtype is not None and unpack(x).tokens.dtype != np.dtype(dtype)

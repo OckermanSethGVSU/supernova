@@ -33,6 +33,7 @@ import pyarrow.parquet as pq
 from bench.data.sources import (MAX_PREFETCH, NATIVE_CONCURRENCY, NATIVE_PART_BYTES, RANGE_SCOPES,
                           READ_MODES, native_import, native_overlap_for, native_url, InMemorySource, ParquetSource,
                           choose_read_mode, configure_arrow_pools, default_workers, list_parquet,
+                          native_multivector_enabled,
                           pool_split_str, read_footer, rss_bytes,
                           usable_cpu_count)
 from bench.data.filters import setup as filter_setup
@@ -353,9 +354,12 @@ def parse_args(argv=None):
                          "its native dense path (params.rust_fetch_dense: ranged "
                          "GETs of the column chunks + Rust decode, GIL released), "
                          "sparse its native sparse path (params.rust_fetch_sparse: the same, "
-                         "decoded into CSR), multivector its fetch path "
+                         "decoded into CSR), multivector its native multivector path "
+                         "(params.rust_fetch_multivector), or with "
+                         "NOVA_BF_RUST_FETCH_MULTIVECTOR=0 its fetch path "
                          "(params.rust_fetch_columns: rust_fetch downloads the column chunks, "
-                         "pyarrow decodes). A file "
+                         "pyarrow decodes). A multivector file the native decoder refuses "
+                         "is read through the fetch path, with a warning; any other file "
                          "the native reader refuses fails the run")
     ap.add_argument("--range-concurrency", type=int, default=NATIVE_CONCURRENCY,
                     help="the in-flight GET budget of the rust_fetch Clients (default "
@@ -1102,6 +1106,9 @@ def _main(argv=None):
                 and getattr(source, "filter_job", None) is not None
                 and bool(list(source.filter_job.fields))
                 and native_overlap_for(False)),
+            # the setting every reader decides the native multivector read from (as
+            # nova-bf's rust_fetch_settings records it), whatever the modality
+            "rust_fetch_multivector": native_multivector_enabled(),
             # process (prefetch > 0) or inline (prefetch 0)
             "reader": source.reader,
             # split for reader processes; n/a for the inline reader

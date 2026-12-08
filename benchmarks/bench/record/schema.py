@@ -32,6 +32,10 @@ CSV_FIELDS = [
     # Effective read-ahead, its configured setting and resolution reason,
     # and filter-column overlap. Blank for inline readers.
     "io_read_ahead", "io_read_ahead_setting", "io_read_ahead_why", "rust_fetch_overlap",
+    # NOVA_BF_RUST_FETCH_MULTIVECTOR as the readers resolve it (nova-bf's
+    # params.rust_fetch_multivector, unset: on): multivector columns through rust_fetch's
+    # native decoder
+    "rust_fetch_multivector",
     "reader_pa_cpu_threads",
     "reader_pa_io_threads",
     # Total and per-process rust_fetch decode threads, followed by

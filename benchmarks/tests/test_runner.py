@@ -482,6 +482,8 @@ def test_the_manifest_records_the_launch_id(tmp_path):
     exp = E.finish(E.load_raw(fx), fx)
     m = runner.manifest(exp, str(tmp_path), ["bench"], [], True, {}, LID)
     assert m["launch_id"] == LID
+    # the job env's read knobs, the native multivector switch among them
+    assert "NOVA_BF_RUST_FETCH_MULTIVECTOR" in m["read_env"]
     assert runner.manifest(exp, str(tmp_path), ["bench"], [], True, {})["launch_id"] is None
 
 

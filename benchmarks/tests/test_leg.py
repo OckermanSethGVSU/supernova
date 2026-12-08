@@ -907,6 +907,48 @@ def test_unset_read_ahead_sets_auto_in_every_leg_over_novabf_params(tmp_path, mo
         assert nbio.rust_fetch_overlap_enabled(False) is sources.native_overlap_for(False) is False
 
 
+def test_rust_fetch_multivector_is_validated_and_experiment_level_only():
+    for bad in ("maybe", "1", "auto"):
+        with pytest.raises(E.ExperimentError, match="io.rust_fetch_multivector"):
+            _exp("dense_coyo", [f"io.rust_fetch_multivector={bad}"])
+    assert _exp("dense_coyo", ["io.rust_fetch_multivector=on"])["io"]["rust_fetch_multivector"] == "on"
+    assert _exp("dense_coyo", ["io.rust_fetch_multivector=off"])["io"]["rust_fetch_multivector"] == "off"
+    # one system may not read differently from the others
+    with pytest.raises(SB.SystemError_):
+        SB.resolve("f", {"system": "faiss", "io": {"rust_fetch_multivector": "on"}})
+    with pytest.raises(SB.SystemError_):
+        SB.resolve("f", {"system": "faiss",
+                         "per_search": {"s": {"io": {"rust_fetch_multivector": "on"}}}})
+
+
+@pytest.mark.parametrize("setting,env,want", [(None, "0", True), ("off", "1", False),
+                                              ("on", "0", True)])
+def test_rust_fetch_multivector_reaches_every_leg_over_the_job_env_and_novabf_params(
+        tmp_path, monkeypatch, setting, env, want):
+    """io.rust_fetch_multivector (on when unset) sets NOVA_BF_RUST_FETCH_MULTIVECTOR in every
+    leg, so a stray job value and nova-bf's params.rust_fetch_multivector lose to it, and both
+    readers decide the native multivector read alike; the leg record keeps the setting"""
+    from bench.data import sources
+    from nova_bf import io as nbio
+    exp = _exp("dense_coyo", [f"io.rust_fetch_multivector={setting}"] if setting else [])
+    monkeypatch.setenv(SB.RUST_FETCH_MV_ENV, env)   # a stray value in the job's environment
+    monkeypatch.setitem(nbio._NATIVE_CFG, "multivector", not want)   # the config's own value
+    for name in ("novabf", "faiss", "cuvs"):
+        spec = L.plan(exp, exp["searches"][0]["name"], name, 1, str(tmp_path / "run"), dev=True)
+        assert spec["rust_fetch_multivector"] == (setting or "on")
+        assert spec["env_add"][SB.RUST_FETCH_MV_ENV] == ("1" if want else "0")
+        monkeypatch.setenv(SB.RUST_FETCH_MV_ENV, spec["env_add"][SB.RUST_FETCH_MV_ENV])
+        assert sources.native_multivector_enabled() is want
+        assert nbio.rust_fetch_multivector_enabled() is want
+        assert nbio.rust_fetch_settings()["multivector"] is want
+        monkeypatch.setenv(SB.RUST_FETCH_MV_ENV, env)
+        rec = L._write_record(exp, spec, str(tmp_path / "run"), ["not run"], {}, {
+            "exit_code": None, "wrapper": [], "started_unix": 0.0, "ended_unix": 0.0,
+            "children_maxrss_bytes": None}, [], None, True, False, [])
+        assert rec["rust_fetch_multivector"] == (setting or "on")
+        assert rec["env_added"][SB.RUST_FETCH_MV_ENV] == ("1" if want else "0")
+
+
 def test_the_novabf_sparse_batch_knob_reaches_its_config_variable(tmp_path):
     """sparse_batch -> $NOVABF_SPARSE_BATCH (the sparse config's sparse_batch_size), set only
     when the knob is; a non-positive or non-integer value is refused."""

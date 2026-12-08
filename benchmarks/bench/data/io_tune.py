@@ -73,6 +73,8 @@ Equivalent I/O settings (R readers, W slots per reader, C GETs, M MiB):
         rust_fetch_dense: true      (dense)
         rust_fetch_sparse: true     (sparse)
         rust_fetch_columns: true    (multivector)
+        rust_fetch_multivector: true   (multivector; false pairs with the harness run
+                                        under NOVA_BF_RUST_FETCH_MULTIVECTOR=0)
 
 Harness prefetch must be divisible by the reader count. nova-bf uses
 a window of 2 * io_workers regardless of harness prefetch.
@@ -83,6 +85,12 @@ Read-ahead and column overlap:
    downloads, expanding the harness window to max(prefetch, 2 * downloads).
    Equivalent resolved settings are collapsed. Paired comparisons require
    matching effective reader settings.
+
+   With multivector this includes the native multivector decoder: the
+   harness readers take it from NOVA_BF_RUST_FETCH_MULTIVECTOR (unset:
+   on), nova-bf from the same variable over its
+   params.rust_fetch_multivector, so a config that turns it off needs the
+   variable set for the harness too, or the pair is refused.
 
 Steady-state throughput:
    Exclude the first and last k file receipts to avoid pipeline fill and
@@ -287,7 +295,8 @@ def from_nova_bf_config(path):
             "exclude": c.exclude, "side_columns": sorted(side), "vector_types": kinds,
             "io_workers": p.io_workers, "conc": p.rust_fetch_concurrency,
             "part_mib": p.rust_fetch_part_mib, "rust_fetch_dense": p.rust_fetch_dense,
-            "rust_fetch_sparse": p.rust_fetch_sparse, "rust_fetch_columns": p.rust_fetch_columns}
+            "rust_fetch_sparse": p.rust_fetch_sparse, "rust_fetch_columns": p.rust_fetch_columns,
+            "rust_fetch_multivector": p.rust_fetch_multivector}
 
 
 def filter_files(files, include, exclude):
@@ -832,14 +841,19 @@ def reader_knobs(src):
     environment): read-ahead as resolved (and its setting and reason) and the filter
     columns' overlap, effective (auto follows read-ahead; off in arrow read mode, and
     with no filter columns), and its setting; the readers' rust_fetch decode threads in
-    all (nova-bf's Client's count per process) and per process."""
+    all (nova-bf's Client's count per process) and per process; and whether multivector
+    columns go through rust_fetch's native decoder (None unless the source reads a
+    multivector column in native mode: the only read the switch changes)."""
     total, per = src.decode_threads() if hasattr(src, "decode_threads") else (None, None)
+    mv = (getattr(getattr(src, "codec", None), "name", None) == "multivector"
+          and getattr(src, "read_mode_effective", None) == "native")
     return {"read_ahead": bool(src.read_ahead), "read_ahead_setting": src.read_ahead_setting,
             "read_ahead_why": src.read_ahead_why,
             "rust_fetch_decode_threads": total,
             "reader_rust_fetch_decode_threads": sources.pool_split_str(per) if per else None,
             "rust_fetch_overlap": bool(src.rust_fetch_overlap),
-            "rust_fetch_overlap_setting": sources.native_overlap_setting()}
+            "rust_fetch_overlap_setting": sources.native_overlap_setting(),
+            "rust_fetch_multivector": sources.native_multivector_enabled() if mv else None}
 
 
 def effective_layout(cfg, n_files, split=False, read_ahead=False):
@@ -1150,7 +1164,11 @@ class NovabfChild:
                           "read_ahead_setting": self.got.get("io_read_ahead_setting"),
                           "read_ahead_why": self.got.get("io_read_ahead_why"),
                           "rust_fetch_overlap": self.got.get("rust_fetch_overlap"),
-                          "rust_fetch_overlap_setting": rf.get("overlap")}
+                          "rust_fetch_overlap_setting": rf.get("overlap"),
+                          # the native multivector decoder: compared only where it changes
+                          # the read (the harness expects None elsewhere)
+                          "rust_fetch_multivector": (rf.get("multivector")
+                                                     if a.modality == "multivector" else None)}
             self.base.update(self.knobs)
             self._check_knobs(self.knobs, skip=tuple(k for k in KNOB_KEYS
                                                      if self.knobs.get(k) is None))
@@ -1169,8 +1187,9 @@ class NovabfChild:
             raise ValueError(
                 "nova-bf resolved other read knobs than the harness ("
                 + "; ".join(f"{k}: harness {h}, nova-bf {n}" for k, (h, n) in diff.items())
-                + "): set NOVA_BF_IO_READ_AHEAD / NOVA_BF_RUST_FETCH_OVERLAP for both, "
-                f"or align params.io_read_ahead / rust_fetch_overlap in {self.cfg_path}")
+                + "): set NOVA_BF_IO_READ_AHEAD / NOVA_BF_RUST_FETCH_OVERLAP / "
+                "NOVA_BF_RUST_FETCH_MULTIVECTOR for both, or align params.io_read_ahead / "
+                f"rust_fetch_overlap / rust_fetch_multivector in {self.cfg_path}")
 
     def _pump(self):
         """The child's output: records to the queue, the rest to the log; None at its end."""
@@ -1244,6 +1263,7 @@ class NovabfChild:
                 "fallbacks": rec["fallbacks"], "mem_base_GB": base_gb, "mem_peak_GB": mp.peak,
                 "rust_fetch_dense": rf.get("dense"), "rust_fetch_sparse": rf.get("sparse"),
                 "rust_fetch_columns": rf.get("columns"),
+                "rust_fetch_multivector": rf.get("multivector"),
                 "rust_fetch_threads": rf.get("threads"),
                 "rust_fetch_chunks": rf.get("chunks"), "rust_fetch_staging_mib": rf.get("staging_mib"),
                 "rust_fetch_decode_threads": rf.get("decode_threads"),
@@ -1521,8 +1541,9 @@ def run_setting(cfg, a, fs, files, footers, iface, cont, system="harness"):
 
 SETTING_KEYS = ["prefetch", "workers", "conc", "part_mib"]
 # the read knobs both systems must share for a comparison (recorded on every row), as
-# effective values: read-ahead as resolved, the columns' overlap as it follows it (or is set)
-KNOB_KEYS = ["read_ahead", "rust_fetch_overlap"]
+# effective values: read-ahead as resolved, the columns' overlap as it follows it (or is set),
+# the native multivector decoder (multivector only: None elsewhere, so not compared)
+KNOB_KEYS = ["read_ahead", "rust_fetch_overlap", "rust_fetch_multivector"]
 
 
 def novabf_settings(mode, settings, rec):
