@@ -1,6 +1,6 @@
-# nova-bf: exact top-1000 cosine search over FineWeb, restricted by a filter. Four searches:
+# nova-bf: exact top-1000 cosine search over FineWeb, restricted by a filter. Three searches:
 # text_per_query and structured_per_query give each query its own text or structured filter;
-# structured_fixed and text_fixed use one filter for every query. A leg runs one of them.
+# structured_fixed uses one filter for every query. A leg runs one of them.
 corpus:
   path: data/corpus
   dense_column: dense_embedding
@@ -46,18 +46,15 @@ searches:
     metric: cosine
     k: 1000
     rows: {column: query_set, isin: [structured]}
+    # Each corpus file holds one dump, so the dumps pick the live files (10 dumps spread over
+    # the years: 30 of the first 101 files) and language_score filters rows within them (about
+    # half pass): 14,545,295 of 100,032,238 rows.
     filter:
       must:
-        - {field: language_score, range: {gte: 0.9}}
-        - {field: dump, match: CC-MAIN-2013-20}
-  - name: text_fixed
-    vector_type: dense
-    metric: cosine
-    k: 1000
-    rows: {column: query_set, isin: [structured]}
-    filter:
-      must:
-        - {field: text, match_text: health}
+        - {field: language_score, range: {gte: 0.95}}
+        - {field: dump, match: [CC-MAIN-2013-48, CC-MAIN-2014-23, CC-MAIN-2014-49, CC-MAIN-2015-22,
+                                CC-MAIN-2015-48, CC-MAIN-2016-22, CC-MAIN-2016-50, CC-MAIN-2017-17,
+                                CC-MAIN-2017-43, CC-MAIN-2018-09]}
 params:
   io_workers: ${NOVABF_IO_WORKERS}
   rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}
