@@ -88,18 +88,18 @@ def test_the_side_columns_are_read_too(tmp_path, monkeypatch):
 
 
 def test_the_window_bounds_the_files_in_flight(tmp_path, monkeypatch):
-    """io_workers reader threads, never more than 2 x io_workers files between the start of a
-    read and the consumer taking it"""
+    """io_workers readers (two threads each with read-ahead), never more than 2 x io_workers
+    files between the start of a read and the consumer taking it"""
     root = _corpus(tmp_path / "c", sizes=[5] * 24)
     lock, live, peak, threads = threading.Lock(), [0], [0], set()
     real = compute._read_corpus_file
 
-    def counted(rd, gidx, f):
+    def counted(rd, gidx, f, **kw):
         with lock:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
             threads.add(threading.get_ident())
-        return real(rd, gidx, f)
+        return real(rd, gidx, f, **kw)
     monkeypatch.setattr(compute, "_read_corpus_file", counted)
     it = compute.read_corpus(_cfg(root, io_workers=3))
     for _ in it:
@@ -107,7 +107,7 @@ def test_the_window_bounds_the_files_in_flight(tmp_path, monkeypatch):
             live[0] -= 1
         time.sleep(0.02)          # a slow consumer: the readers fill the window
     # the window is reached; one more read may start between a permit's return and the count
-    assert peak[0] in (6, 7) and len(threads) <= 3
+    assert peak[0] in (6, 7) and len(threads) <= 6
 
 
 def test_runs_the_scans_own_reader(tmp_path, monkeypatch):
@@ -121,7 +121,7 @@ def test_runs_the_scans_own_reader(tmp_path, monkeypatch):
     calls, takes = [], []
     real_read, real_take = compute._read_corpus_file, compute._ScanReads.take
     monkeypatch.setattr(compute, "_read_corpus_file",
-                        lambda rd, g, f: calls.append(g) or real_read(rd, g, f))
+                        lambda rd, g, f, **kw: calls.append(g) or real_read(rd, g, f, **kw))
     monkeypatch.setattr(compute._ScanReads, "take",
                         lambda self, g: takes.append(g) or real_take(self, g))
     monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
@@ -319,3 +319,209 @@ def test_sparse_and_multivector_need_no_torch(tmp_path, vt):
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-2000:]
     assert r.stdout.split()[-1] == str(sum(SIZES))
+
+
+# --- read-ahead (params.io_read_ahead) ----------------------------------------
+
+
+def _scan(root, tmp_path, monkeypatch, out, **params):
+    pytest.importorskip("torch")
+    q = np.random.default_rng(2).standard_normal((4, 8), dtype=np.float32)
+    pq.write_table(pa.table({"emb": pa.array(list(q), pa.list_(pa.float32()))}),
+                   str(tmp_path / "q.parquet"))
+    cfg = _cfg(root, id_column="id", **params)
+    cfg.output.path = str(tmp_path / out)
+    monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+    compute.run_compute(cfg)
+    return {p.name: pq.read_table(str(p)).to_pydict()
+            for p in sorted((tmp_path / out).glob("*.parquet"))}
+
+
+def test_read_ahead_outputs_identical(tmp_path, monkeypatch):
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "0")
+    off = _scan(root, tmp_path, monkeypatch, "off")
+    off_read = [(g, n) for g, _f, n in compute.read_corpus(_cfg(root, io_workers=1))]
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    on = _scan(root, tmp_path, monkeypatch, "on")
+    assert off and off == on
+    assert [(g, n) for g, _f, n in compute.read_corpus(_cfg(root, io_workers=1))] == off_read
+
+
+class _Recorded(nio.FileDownloads):
+    """FileDownloads that keeps every instance, in the order the gates hand them out."""
+    made: list = []
+
+    def __init__(self):
+        super().__init__()
+        _Recorded.made.append(self)
+
+
+@pytest.mark.parametrize("scan", [False, True], ids=["read_corpus", "run_compute"])
+def test_next_file_downloads_while_the_last_one_finishes(tmp_path, monkeypatch, scan):
+    """One io_worker: file i's last step (its finite check, after its downloads) waits
+    until file i+1's dense read has started -- only possible with read-ahead. The
+    worker never downloads two files at once: file i+1's read starts only once every
+    download of file i has landed."""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    root = _corpus(tmp_path / "c", ids=True)
+    n = len(SIZES)
+    started = [threading.Event() for _ in range(n)]
+    early = []
+    monkeypatch.setattr(_Recorded, "made", [])
+    monkeypatch.setattr(compute, "FileDownloads", _Recorded)
+    real_dense = nio.Store.read_dense_versioned
+
+    def dense(self, read_path, column, **kw):
+        i = int(read_path.rsplit("f", 1)[1][:2])
+        # one gate: the gate hands out one FileDownloads per claimed file, in order
+        if i and not _Recorded.made[i - 1].done():
+            early.append(i)
+        started[i].set()
+        return real_dense(self, read_path, column, **kw)
+    monkeypatch.setattr(nio.Store, "read_dense_versioned", dense)
+    real_check = compute.check_finite
+
+    def check(arr, source, column, **kw):
+        if not source.startswith("corpus file"):   # the queries' own check
+            return real_check(arr, source, column, **kw)
+        i = int(source.rsplit("f", 1)[1][:2])
+        if i + 1 < n:
+            assert started[i + 1].wait(30), f"file {i + 1} did not start before {i} ended"
+        return real_check(arr, source, column, **kw)
+    monkeypatch.setattr(compute, "check_finite", check)
+    if scan:
+        _scan(root, tmp_path, monkeypatch, "o", io_workers=1)
+    else:
+        assert [m for _g, _f, m in compute.read_corpus(_cfg(root, io_workers=1))] == SIZES
+    assert not early, f"files {early} started before the previous file's downloads landed"
+
+
+@pytest.mark.parametrize("overlap", ["0", "1"])
+def test_gate_opens_when_the_downloads_land_not_after_the_decode(tmp_path, monkeypatch,
+                                                                 overlap):
+    """One io_worker, the id column read by rust_fetch's download + a pyarrow decode
+    (after the dense read, or beside it): each file's pyarrow decode is held until the
+    next file's dense read has started. That read can only start once the gate opens at
+    the downloads' end, before the decode; a gate held to the end of the file deadlocks
+    (the wait times out)."""
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", overlap)
+    root = _corpus(tmp_path / "c", ids=True)
+    n = len(SIZES)
+    started = [threading.Event() for _ in range(n)]
+    real_dense = nio.Store.read_dense_versioned
+
+    def dense(self, read_path, column, **kw):
+        started[int(read_path.rsplit("f", 1)[1][:2])].set()
+        return real_dense(self, read_path, column, **kw)
+    monkeypatch.setattr(nio.Store, "read_dense_versioned", dense)
+    real_fetched = nio.Store.read_columns_fetched
+    real_read_table = nio.pq.read_table
+    late, cur = [], threading.local()
+
+    def fetched(self, read_path, columns, **kw):
+        cur.i = int(read_path.rsplit("f", 1)[1][:2])
+        try:
+            return real_fetched(self, read_path, columns, **kw)
+        finally:
+            cur.i = None
+
+    def read_table(*a, **k):
+        i = getattr(cur, "i", None)   # set only inside a column fetch, on its thread
+        if i is not None and i + 1 < n and not started[i + 1].wait(10):
+            late.append(i)
+        return real_read_table(*a, **k)
+    monkeypatch.setattr(nio.pq, "read_table", read_table)
+    monkeypatch.setattr(nio.Store, "read_columns_fetched", fetched)
+    assert [m for _g, _f, m in compute.read_corpus(_cfg(root, io_workers=1,
+                                                         id_column="id"))] == SIZES
+    assert not late, f"files {late}: the next file did not start during their decode"
+
+
+@pytest.mark.parametrize("ahead", ["0", "1"])
+def test_read_ahead_failure_is_raised_as_without(tmp_path, monkeypatch, ahead):
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", ahead)
+    real = nio.Store.read_dense_versioned
+
+    def dense(self, read_path, column, **kw):
+        if read_path.endswith("f02.parquet"):
+            raise OSError("injected download failure")
+        return real(self, read_path, column, **kw)
+    monkeypatch.setattr(nio.Store, "read_dense_versioned", dense)
+    with pytest.raises(RuntimeError, match="injected download failure"):
+        list(compute.read_corpus(_cfg(root, io_workers=2)))
+    with pytest.raises(RuntimeError, match="injected download failure"):
+        _scan(root, tmp_path, monkeypatch, "o" + ahead)
+
+
+def test_read_ahead_is_recorded(tmp_path, monkeypatch):
+    import json
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "0")
+    _scan(root, tmp_path, monkeypatch, "o")
+    docs = [json.loads(p.read_text()) for p in (tmp_path / "o").rglob("*.json")]
+    assert any(d.get("params", {}).get("io_read_ahead") is False for d in docs), docs
+
+
+@pytest.mark.parametrize("ahead, overlap, want", [
+    ("1", None, True), ("0", None, False), ("0", "1", True), ("1", "0", False)])
+def test_the_columns_overlap_follows_read_ahead_unless_set(tmp_path, monkeypatch, ahead,
+                                                           overlap, want):
+    """params.rust_fetch_overlap auto: each file's id column is fetched beside its dense read
+    exactly when the scan reads ahead; NOVA_BF_RUST_FETCH_OVERLAP overrides it. The scan
+    records the effective value (and the setting)"""
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", ahead)
+    if overlap is None:
+        monkeypatch.delenv("NOVA_BF_RUST_FETCH_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", overlap)
+    seen = []
+    real = compute._read_corpus_file
+
+    def spy(rd, *a, **kw):
+        seen.append(rd.overlap_fetch)
+        return real(rd, *a, **kw)
+    monkeypatch.setattr(compute, "_read_corpus_file", spy)
+    got = [n for _g, _f, n in compute.read_corpus(_cfg(root, io_workers=2, id_column="id"))]
+    assert got == SIZES and set(seen) == {want}
+    res = compute._READ_AHEAD_CFG["resolved"]
+    assert res["on"] is (ahead == "1") and res["overlap"] is want
+    assert res["overlap_setting"] == ("auto" if overlap is None else overlap == "1")
+
+
+def test_no_columns_to_overlap_records_the_overlap_off(tmp_path, monkeypatch):
+    """only the dense column read (no id column, no filters): nothing can run beside the
+    dense read, so the recorded overlap is off even when set on"""
+    root = _corpus(tmp_path / "c")
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "1")
+    list(compute.read_corpus(_cfg(root, io_workers=2)))
+    res = compute._READ_AHEAD_CFG["resolved"]
+    assert res["on"] is True and res["overlap"] is False and res["overlap_setting"] is True
+
+
+def test_read_ahead_auto_leaves_the_id_column_out(tmp_path, monkeypatch):
+    """auto weighs the filter columns only, as the harness does: an id column, however
+    large against the limit, never turns read-ahead off"""
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "auto")
+    monkeypatch.setattr(compute, "READ_AHEAD_AUTO_MAX_COLUMN_BYTES", 0)
+    list(compute.read_corpus(_cfg(root, io_workers=2, id_column="id")))
+    res = compute._READ_AHEAD_CFG["resolved"]
+    assert res["on"] is True and res["why"] == "no columns besides the vectors"
+
+
+def test_the_effective_overlap_is_recorded(tmp_path, monkeypatch):
+    import json
+    root = _corpus(tmp_path / "c", ids=True)
+    monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "0")
+    monkeypatch.delenv("NOVA_BF_RUST_FETCH_OVERLAP", raising=False)
+    _scan(root, tmp_path, monkeypatch, "o")
+    docs = [json.loads(p.read_text()) for p in (tmp_path / "o").rglob("*.json")]
+    params = [d["params"] for d in docs if "rust_fetch_overlap" in d.get("params", {})]
+    assert params and params[0]["rust_fetch_overlap"] is False
+    assert params[0]["rust_fetch"]["overlap"] == "auto"
+    assert isinstance(params[0]["rust_fetch"]["fetch_stats"], dict)

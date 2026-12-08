@@ -20,6 +20,7 @@ Native downloading and decoding are enabled by default in nova-bf. Settings are 
 | `rust_fetch_dense` | `NOVA_BF_RUST_FETCH_DENSE` | `true` | Native dense vector loading. |
 | `rust_fetch_sparse` | `NOVA_BF_RUST_FETCH_SPARSE` | `true` | Native sparse vector loading. |
 | `rust_fetch_columns` | `NOVA_BF_RUST_FETCH_COLUMNS` | `true` | Native downloading of other columns, decoded by PyArrow. |
+| `rust_fetch_overlap` | `NOVA_BF_RUST_FETCH_OVERLAP` | `auto` | Download (and decode) a file's other columns beside its native dense read, pinned to the same object version, instead of after it. Raises a reader's peak by those columns' bytes during the dense read. `auto`: on exactly when the scan reads ahead (`io_read_ahead` as resolved). |
 | `rust_fetch_concurrency` | `NOVA_BF_RUST_FETCH_CONC` | `128` | Concurrent ranged reads per process. |
 | `rust_fetch_part_mib` | `NOVA_BF_RUST_FETCH_PART_MIB` | `16` | Ranged read size in MiB. |
 | `rust_fetch_chunks` | `NOVA_BF_RUST_FETCH_CHUNKS` | `8` | Column chunks downloading at once per file. |
@@ -30,7 +31,9 @@ Native downloading and decoding are enabled by default in nova-bf. Settings are 
 
 Staging memory is automatically sized from the chunks that can hold a buffer at once (downloading, waiting in the backlog, decoding) and the observed column-chunk sizes. Setting `rust_fetch_staging_mib` to `0` disables buffer retention.
 
-Resolved settings are recorded under `rust_fetch` in the nova-bf run record, with the client's decode counters (`Client.decode_stats()`: pages decompressed in place, through scratch or read uncompressed; dictionary pages and values; peak concurrent decodes; peak backlog bytes) under `rust_fetch.decode_stats`.
+Resolved settings are recorded under `rust_fetch` in the nova-bf run record, with the client's decode counters (`Client.decode_stats()`: pages decompressed in place, through scratch or read uncompressed; dictionary pages and values; peak concurrent decodes; peak backlog bytes) under `rust_fetch.decode_stats`. `Client.fetch_stats()` counts GET attempts and retries, and failed attempts by reason: `stalls` (no response or body bytes within `stall_timeout_s`, default 10 s, after which the part is retried), `part_timeouts` (the whole attempt over `part_timeout_s`), `slow_retries` (see below), other retryable `errors`; plus `failed_parts` and `head_failures`.
+
+Optional slow-GET retries (slow_factor, disabled by default) retry requests that exceed both slow_min_s (default 2 s) and slow_factor times the recent median part duration, adjusted for part size. At least four newer requests must have completed to distinguish slow requests from a uniformly slow connection. Final attempts are never interrupted. Disabled by default because retries restart from byte zero and can waste bandwidth on a saturated link. Stalled requests remain covered by the standard timeouts.
 
 ## API
 
@@ -59,6 +62,14 @@ out = rust_fetch.read_dense(
 indptr, indices, values, n_cols, null_rows, null_lists = rust_fetch.read_sparse(
     c, "s3://bucket/part-0.parquet", "sparse_embedding"
 )
+
+# Know when a read no longer needs the network: `landed` is raised (from
+# rust_fetch's own threads, without the GIL) once every column chunk has
+# downloaded, while the last decodes may still run. nova-bf's read-ahead
+# (params.io_read_ahead) starts the next file's downloads there.
+landed = rust_fetch.Landed()
+c.read_dense_into(plan, dest, 8, landed=landed)   # read_sparse_into takes it too
+landed.wait()                                      # GIL released; Ctrl-C works
 ```
 
 ## Compatibility and Limitations

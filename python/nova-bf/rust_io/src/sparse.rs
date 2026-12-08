@@ -1075,6 +1075,7 @@ pub async fn read_sparse(
     dest: CsrDest,
     in_flight: usize,
     stop: Arc<AtomicBool>,
+    landed: Option<Arc<crate::core::Landed>>,
 ) -> DResult<SparseResult> {
     check_outputs(&plan, dest.indptr_len as u64, dest.indices.len, dest.values.len)?;
     let n_units = 2 * plan.row_groups.len();
@@ -1100,7 +1101,7 @@ pub async fn read_sparse(
         let out = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u8, len) };
         decode_unit(&p, u, buf, out)
     };
-    run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, decode, |u, r| match r {
+    run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, landed.as_ref(), decode, |u, r| match r {
         Ok(Some(r)) => results[u] = Some(r),
         Ok(None) => {}
         Err(e) => {

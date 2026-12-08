@@ -46,6 +46,66 @@ fn dense_to_py(e: DenseError) -> PyErr {
     }
 }
 
+/// One-shot flag raised once all column chunks have downloaded and released
+/// their download slots, even if decoding is still in progress.
+/// Raised without the GIL; `wait()` releases the GIL while blocking.
+/// Failed or cancelled reads leave the flag unset.
+/// `set()` raises the flag from Python.
+#[pyclass(frozen, module = "rust_fetch")]
+struct Landed {
+    l: Arc<crate::core::Landed>,
+}
+
+#[pymethods]
+impl Landed {
+    #[new]
+    fn new() -> Self {
+        Self { l: Arc::new(crate::core::Landed::default()) }
+    }
+
+    fn set(&self) {
+        self.l.set();
+    }
+
+    fn is_set(&self) -> bool {
+        self.l.is_set()
+    }
+
+    /// Block until the flag is raised, or `timeout` seconds (None: no
+    /// limit); returns whether it is raised. The GIL is released while
+    /// waiting; on the main thread, signal handlers run every 100 ms.
+    #[pyo3(signature = (timeout=None))]
+    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        let deadline = match timeout {
+            Some(t) if t.is_finite() && t >= 0.0 => Some(std::time::Instant::now() + Duration::from_secs_f64(t)),
+            Some(t) if t.is_finite() => return Err(PyValueError::new_err("timeout must be >= 0")),
+            _ => None,
+        };
+        let on_main = is_main_thread(py);
+        loop {
+            let step = Duration::from_millis(100);
+            let d = match deadline {
+                Some(at) => at.saturating_duration_since(std::time::Instant::now()).min(step),
+                None => step,
+            };
+            let l = self.l.clone();
+            if py.allow_threads(move || l.wait_for(d)) {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+                return Ok(false);
+            }
+            if on_main {
+                py.check_signals()?;
+            }
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("rust_fetch.Landed(set={})", self.l.is_set())
+    }
+}
+
 /// Footer-derived plan for decoding one file's dense column; from
 /// `Client.dense_plan`. Read-only.
 #[pyclass(frozen, module = "rust_fetch")]
@@ -153,26 +213,33 @@ fn writable_dest(obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<u8>, Dest)> {
     Ok((buf, dest))
 }
 
-/// Thread-safe native downloader, shared across calls within a process.
+/// Thread-safe native downloader shared across calls within a process.
 ///
 /// Client(region=None, concurrency=64, part_size=16 MiB, connect_timeout_s=5,
 ///        part_timeout_s=60, retries=5, endpoint=None, allow_http=None, threads=None,
 ///        anonymous=False, access_key_id=None, secret_access_key=None, session_token=None,
-///        staging_pool_bytes=1 GiB, decode_threads=None, decode_backlog_bytes=1 GiB)
+///        staging_pool_bytes=1 GiB, decode_threads=None, decode_backlog_bytes=1 GiB,
+///        stall_timeout_s=10, slow_factor=0, slow_min_s=2)
 ///
-/// Uses standard AWS environment and instance credentials unless overridden.
-/// Explicit credentials replace environment credentials entirely.
-/// Anonymous mode sends unsigned requests. Region is resolved automatically
-/// if neither a region nor a custom endpoint is provided.
+/// Uses standard AWS credentials and automatic region resolution unless
+/// overridden. Explicit credentials replace environment credentials;
+/// anonymous mode sends unsigned requests.
 ///
-/// `concurrency` limits concurrent GETs across all client calls.
+/// `concurrency` limits concurrent GETs across all calls.
 /// `staging_pool_bytes` caps retained staging memory (0 disables reuse).
-/// `decode_threads` caps column-chunk decodes running at once across all
-/// calls (None: the usable CPUs minus `threads`, but at least half of them;
-/// a process sharing the machine with other readers should pass its share).
-/// `decode_backlog_bytes` caps chunk bytes downloaded but not yet being
-/// decoded; while it is full, further downloads wait (chunks being decoded
-/// are bounded by `decode_threads` instead).
+/// `decode_threads` limits concurrent column-chunk decodes (None: usable
+/// CPUs minus `threads`, with a minimum of half the usable CPUs).
+/// `decode_backlog_bytes` caps downloaded bytes awaiting decoding;
+/// further downloads wait when the backlog is full.
+///
+/// `stall_timeout_s` retries GETs that stop making progress, while
+/// `part_timeout_s` limits the total duration of each attempt.
+/// `slow_factor` and `slow_min_s` retry GETs exceeding both the minimum
+/// duration and a multiple of recent comparable part latencies, provided
+/// several newer parts have completed. Comparable parts are at least half
+/// `part_size`. The final attempt is exempt.
+/// `slow_factor=0` disables slow-part retries (the default), avoiding
+/// redundant downloads on saturated links.
 #[pyclass(frozen, module = "rust_fetch")]
 struct Client {
     // ManuallyDrop: see `Drop for Client`.
@@ -312,7 +379,9 @@ impl Client {
                         part_timeout_s=60.0, retries=5, endpoint=None, allow_http=None, threads=None,
                         anonymous=false, access_key_id=None, secret_access_key=None, session_token=None,
                         staging_pool_bytes=crate::core::DEFAULT_STAGING_POOL_BYTES, decode_threads=None,
-                        decode_backlog_bytes=crate::core::DEFAULT_DECODE_BACKLOG_BYTES))]
+                        decode_backlog_bytes=crate::core::DEFAULT_DECODE_BACKLOG_BYTES,
+                        stall_timeout_s=10.0, slow_factor=crate::core::DEFAULT_SLOW_FACTOR,
+                        slow_min_s=crate::core::DEFAULT_SLOW_MIN.as_secs_f64()))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         region: Option<String>,
@@ -331,6 +400,9 @@ impl Client {
         staging_pool_bytes: u64,
         decode_threads: Option<usize>,
         decode_backlog_bytes: u64,
+        stall_timeout_s: f64,
+        slow_factor: f64,
+        slow_min_s: f64,
     ) -> PyResult<Self> {
         let auth = S3Auth::from_args(anonymous, access_key_id, secret_access_key, session_token)
             .map_err(PyValueError::new_err)?;
@@ -342,6 +414,13 @@ impl Client {
         };
         let (connect_timeout, part_timeout) =
             (secs("connect_timeout_s", connect_timeout_s)?, secs("part_timeout_s", part_timeout_s)?);
+        let stall_timeout = secs("stall_timeout_s", stall_timeout_s)?;
+        let slow_min = secs("slow_min_s", slow_min_s)?;
+        if !(slow_factor == 0.0 || (slow_factor > 1.0 && slow_factor <= 1000.0)) {
+            return Err(PyValueError::new_err(format!(
+                "slow_factor must be 0 (off) or in (1, 1000], got {slow_factor}"
+            )));
+        }
         if !(1..=65_536).contains(&concurrency) {
             return Err(PyValueError::new_err(format!("concurrency must be in [1, 65536], got {concurrency}")));
         }
@@ -371,6 +450,9 @@ impl Client {
             part_size,
             retries,
             part_timeout,
+            stall_timeout,
+            slow_factor,
+            slow_min,
             connect_timeout,
             staging_pool_bytes,
             decode_threads,
@@ -517,19 +599,22 @@ impl Client {
     /// soon as it has landed (within the client's decode_threads and
     /// decode_backlog_bytes). Returns bytes written. On any error dest
     /// contents are unspecified.
-    #[pyo3(signature = (plan, dest, chunks_in_flight=8))]
+    /// `landed`: a `Landed` raised once every chunk has downloaded.
+    #[pyo3(signature = (plan, dest, chunks_in_flight=8, landed=None))]
     fn read_dense_into(
         &self,
         py: Python<'_>,
         plan: &DensePlan,
         dest: &Bound<'_, PyAny>,
         chunks_in_flight: usize,
+        landed: Option<&Landed>,
     ) -> PyResult<u64> {
         self.check_pid()?;
         let (buf, d) = writable_dest(dest)?;
         let (f, p) = (self.f.clone(), plan.p.clone());
         let stop = Arc::new(AtomicBool::new(false));
-        let r = self.wait(py, stop.clone(), dense::read_dense(f, p, d, chunks_in_flight, stop));
+        let landed = landed.map(|l| l.l.clone());
+        let r = self.wait(py, stop.clone(), dense::read_dense(f, p, d, chunks_in_flight, stop, landed));
         drop(buf);
         r?.map_err(dense_to_py)
     }
@@ -572,7 +657,9 @@ impl Client {
     /// a file the decoder does not reproduce or that contradicts its footer
     /// (and UnsupportedLayout if the object changed since the plan); on any
     /// error the outputs are unspecified.
-    #[pyo3(signature = (plan, indptr, indices, values, chunks_in_flight=8))]
+    /// `landed`: a `Landed` raised once every chunk has downloaded.
+    #[pyo3(signature = (plan, indptr, indices, values, chunks_in_flight=8, landed=None))]
+    #[allow(clippy::too_many_arguments)]
     fn read_sparse_into(
         &self,
         py: Python<'_>,
@@ -581,6 +668,7 @@ impl Client {
         indices: &Bound<'_, PyAny>,
         values: &Bound<'_, PyAny>,
         chunks_in_flight: usize,
+        landed: Option<&Landed>,
     ) -> PyResult<(u64, u64, u64, u64)> {
         self.check_pid()?;
         if plan.p.url.is_empty() {
@@ -591,7 +679,8 @@ impl Client {
         let csr = CsrBuffers::get(indptr, indices, values, None, "indptr, indices and values")?;
         let (f, p) = (self.f.clone(), plan.p.clone());
         let stop = Arc::new(AtomicBool::new(false));
-        let r = self.wait(py, stop.clone(), sparse::read_sparse(f, p, csr.dest, chunks_in_flight, stop));
+        let landed = landed.map(|l| l.l.clone());
+        let r = self.wait(py, stop.clone(), sparse::read_sparse(f, p, csr.dest, chunks_in_flight, stop, landed));
         drop(csr);
         let r = r?.map_err(dense_to_py)?;
         Ok((r.nnz, r.n_cols, r.null_rows, r.null_lists))
@@ -642,6 +731,28 @@ impl Client {
     /// ever reserved by landed chunks waiting to decode (`peak_backlog_bytes`).
     fn decode_stats(&self) -> std::collections::HashMap<&'static str, u64> {
         self.f.stats.snapshot().into_iter().collect()
+    }
+    /// Cumulative client request counters: GET attempts (`gets`, including
+    /// `retries`), retry causes (`stalls`, `part_timeouts`, `slow_retries`,
+    /// `errors`), exhausted part retries (`failed_parts`), and failed HEAD
+    /// requests (`head_failures`).
+    fn fetch_stats(&self) -> std::collections::HashMap<&'static str, u64> {
+        self.f.fetch_stats.snapshot().into_iter().collect()
+    }
+
+    #[getter]
+    fn stall_timeout_s(&self) -> f64 {
+        self.f.cfg.stall_timeout.as_secs_f64()
+    }
+
+    #[getter]
+    fn slow_factor(&self) -> f64 {
+        self.f.cfg.slow_factor
+    }
+
+    #[getter]
+    fn slow_min_s(&self) -> f64 {
+        self.f.cfg.slow_min.as_secs_f64()
     }
 
     fn __repr__(&self) -> String {
@@ -895,6 +1006,7 @@ fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("InvalidData", m.py().get_type::<InvalidData>())?;
     m.add_class::<Client>()?;
     m.add_class::<DensePlan>()?;
+    m.add_class::<Landed>()?;
     m.add("UnsupportedLayout", m.py().get_type::<UnsupportedLayout>())?;
     m.add("CorruptParquet", m.py().get_type::<CorruptParquet>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

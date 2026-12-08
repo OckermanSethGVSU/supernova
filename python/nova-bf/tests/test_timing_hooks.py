@@ -223,7 +223,12 @@ def test_hook_order_and_boundary(ds, shape, monkeypatch, reads):
     # nothing reads corpus data after done
     assert not [r for r in mine if r["phase"] == "after" and r["method"] != "read_schema"]
     # the tile-size sample reads footers from a thread pool, so it is found by method
-    sample = [r for r in mine if r["method"] == "read_metadata"]
+    # read-ahead "auto" reads the first file's footer once, inside the clock, to size
+    # the columns read besides the vectors (compute.resolve_read_ahead)
+    ahead = [r for r in mine if r["caller"] == "resolve_read_ahead"]
+    assert len(ahead) <= 1 and all(r["phase"] == "timed" and r["method"] == "read_metadata"
+                                   for r in ahead), ahead
+    sample = [r for r in mine if r["method"] == "read_metadata" and r["caller"] != "resolve_read_ahead"]
     if has_mv:
         # the tile-size sample reads the files' footers only, INSIDE the clock (D-S3-12)
         assert sample and all(r["phase"] == "timed" for r in sample), sample
@@ -259,11 +264,11 @@ def test_reader_failure_leaves_no_done(ds, monkeypatch):
     orig = Store.read_dense_versioned
     seen = []
 
-    def failing(self, read_path, column):
+    def failing(self, read_path, column, **kw):
         seen.append(read_path)
         if len(seen) == 2:
             raise OSError("injected read failure")
-        return orig(self, read_path, column)
+        return orig(self, read_path, column, **kw)
 
     monkeypatch.setattr(Store, "read_dense_versioned", failing)
     rec = Recorder()

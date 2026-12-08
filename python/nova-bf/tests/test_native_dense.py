@@ -75,8 +75,8 @@ def test_read_dense_matches_dense_to_2d(tmp_path, native_on, np_type, kind, comp
 @pytest.fixture
 def fresh_rust_fetch_cfg(monkeypatch):
     """Built-in defaults, no env overrides, restored afterwards."""
-    for k in ("DENSE", "SPARSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS", "STAGING_MIB",
-              "THREADS", "DECODE_THREADS", "BACKLOG_MIB"):
+    for k in ("DENSE", "SPARSE", "COLUMNS", "OVERLAP", "CONC", "PART_MIB", "CHUNKS",
+              "STAGING_MIB", "THREADS", "DECODE_THREADS", "BACKLOG_MIB"):
         monkeypatch.delenv(f"NOVA_BF_RUST_FETCH_{k}", raising=False)
     monkeypatch.setattr(nio, "_NATIVE_CFG", dict(nio._NATIVE_DEFAULTS))
     monkeypatch.setattr(nio, "_NATIVE_READERS", {"io_workers": None})
@@ -110,6 +110,51 @@ def test_config_disables_and_env_overrides_config(tmp_path, fresh_rust_fetch_cfg
     assert Store(str(tmp_path)).read_dense(str(p), "dense_embedding") is not None
     got = nio.rust_fetch_settings()
     assert got["dense"] is True and got["columns"] is False and got["concurrency"] == 9
+
+
+@pytest.mark.parametrize("cfg, env, ahead, want_setting, want", [
+    ("auto", None, True, "auto", True), ("auto", None, False, "auto", False),
+    (True, None, False, True, True), (False, None, True, False, False),
+    (True, "auto", False, "auto", False), ("auto", "0", True, False, False),
+    ("auto", "1", False, True, True), ("auto", None, None, "auto", False)])
+def test_overlap_auto_follows_read_ahead_and_explicit_wins(fresh_rust_fetch_cfg, monkeypatch,
+                                                            cfg, env, ahead, want_setting, want):
+    """params.rust_fetch_overlap (default auto) and NOVA_BF_RUST_FETCH_OVERLAP (1/0/auto):
+    auto is on exactly when the scan reads ahead (unresolved: off); explicit wins"""
+    nio.configure_rust_fetch(overlap=cfg)
+    if env is not None:
+        monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", env)
+    assert nio.rust_fetch_overlap_setting() == want_setting
+    assert nio.rust_fetch_overlap_enabled(ahead) is want
+    assert nio.rust_fetch_settings()["overlap"] == want_setting
+
+
+def test_overlap_defaults_to_auto(fresh_rust_fetch_cfg, monkeypatch):
+    from nova_bf.config import ParamsConfig
+    assert ParamsConfig().rust_fetch_overlap == "auto"
+    assert nio.rust_fetch_overlap_setting() == "auto"
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "maybe")
+    with pytest.raises(ValueError, match="NOVA_BF_RUST_FETCH_OVERLAP"):
+        nio.rust_fetch_overlap_setting()
+
+
+def test_fetch_stats_sum_the_clients(monkeypatch):
+    """the process's clients' download counters, summed; a client without them adds none;
+    the settings carry the clients' stall timeout"""
+    class C:
+        stall_timeout_s = 10.0
+
+        def __init__(self, n):
+            self.n = n
+
+        def fetch_stats(self):
+            return {"stalls": self.n, "retries": 2 * self.n}
+    monkeypatch.setitem(nio._NATIVE, "pid", os.getpid())
+    monkeypatch.setitem(nio._NATIVE, "clients", {"a": C(1), "b": C(2), "c": object()})
+    assert nio.rust_fetch_fetch_stats() == {"stalls": 3, "retries": 6}
+    assert nio.rust_fetch_settings()["stall_timeout_s"] == 10.0
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    assert nio.rust_fetch_fetch_stats() == {} and nio.rust_fetch_settings()["stall_timeout_s"] is None
 
 
 def test_bad_env_bool_is_an_error(fresh_rust_fetch_cfg, monkeypatch):
@@ -398,8 +443,10 @@ def test_interpreter_exit_with_daemon_readers_mid_call_does_not_abort(tmp_path):
 
 
 def test_file_rewritten_between_native_and_side_column_reads_is_reread(tmp_path, monkeypatch):
-    """Ids must never be paired with vectors from another file version."""
+    """Ids must never be paired with vectors from another file version (the
+    columns read after the dense read; see the overlap tests for beside it)."""
     cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     files = sorted(cdir.glob("*.parquet"))
     target = files[0]
@@ -409,8 +456,8 @@ def test_file_rewritten_between_native_and_side_column_reads_is_reread(tmp_path,
     tb = t.set_column(t.schema.get_field_index("dense_embedding"), "dense_embedding", _dense_col(vb))
     real = Store.read_dense_versioned
 
-    def rewrite_after(self, read_path, column):
-        r = real(self, read_path, column)
+    def rewrite_after(self, read_path, column, **kw):
+        r = real(self, read_path, column, **kw)
         if read_path.endswith(target.name):
             pq.write_table(tb, str(target), row_group_size=16)
         return r
@@ -1031,3 +1078,225 @@ def test_run_compute_sizes_the_auto_cap_by_its_io_workers_argument(tmp_path, fre
     assert rf["decode_threads"] >= 1 and rf["decode_stats"]["peak_decodes"] >= 1
     assert sum(rf["decode_stats"][k] for k in
                ("pages_in_place", "pages_via_scratch", "pages_uncompressed")) > 0
+
+
+# --- the columns' fetch beside the dense read (params.rust_fetch_overlap) ----
+
+
+class _ClientProxy:
+    """The process's rust_fetch Client with hooks around `read_dense_into`
+    (`before(plan)` / `after(plan)`); everything else passes through."""
+
+    def __init__(self, client, before=None, after=None):
+        self._c, self._before, self._after = client, before, after
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def read_dense_into(self, plan, *a, **k):
+        if self._before:
+            self._before(plan)
+        r = self._c.read_dense_into(plan, *a, **k)
+        if self._after:
+            self._after(plan)
+        return r
+
+
+def _hook_client(monkeypatch, **hooks):
+    real = nio._native_client
+
+    def get(region, s3=None):
+        c = real(region, s3)
+        return None if c is None else _ClientProxy(c, **hooks)
+
+    monkeypatch.setattr(nio, "_native_client", get)
+
+
+def _spy_columns(monkeypatch, before=None, log=None):
+    """Store.read_columns_fetched with `before(read_path)` run first and each
+    call's (read_path, thread name, result is None) appended to `log`."""
+    import threading
+
+    real = Store.read_columns_fetched
+
+    def spy(self, read_path, columns, etag=None, on_landed=None):
+        if before:
+            before(read_path)
+        r = real(self, read_path, columns, etag=etag, on_landed=on_landed)
+        if log is not None:
+            log.append((read_path, threading.current_thread().name, r is None))
+        return r
+
+    monkeypatch.setattr(Store, "read_columns_fetched", spy)
+
+
+@pytest.mark.parametrize("np_type", [np.float32, np.float16])
+@pytest.mark.parametrize("which", ["dense_filtered", "dense_only"])
+@pytest.mark.parametrize("id_column", ["sid", None])
+def test_overlap_outputs_identical_to_serial_and_pyarrow(tmp_path, monkeypatch, np_type, which,
+                                                         id_column):
+    cdir, qpath = _corpus(tmp_path, np_type)
+    log = []
+    _spy_columns(monkeypatch, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    ref = _run(cdir, qpath, tmp_path / "pyarrow", SEARCHES[which], id_column)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "0")
+    log.clear()
+    serial = _run(cdir, qpath, tmp_path / "serial", SEARCHES[which], id_column)
+    assert all(not t.startswith("bf-read-cols") for _, t, _ in log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "1")
+    log.clear()
+    overlap = _run(cdir, qpath, tmp_path / "overlap", SEARCHES[which], id_column)
+    if which == "dense_filtered" or id_column:
+        # every file's columns came from the background fetch, natively
+        assert len(log) == 4 and all(t == "bf-read-cols" and not none for _, t, none in log)
+    assert ref and ref == serial == overlap
+
+
+def test_columns_fetch_runs_beside_the_dense_read(tmp_path, monkeypatch):
+    """Each file's dense chunk download waits until that file's columns have
+    been fully fetched and decoded: it can only finish if the two overlap."""
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    done: dict = {}
+    lock = threading.Lock()
+
+    def event(path):
+        with lock:
+            return done.setdefault(os.path.realpath(path), threading.Event())
+
+    def before_dense(plan):
+        assert event(plan.url).wait(30), "the columns were not fetched beside the dense read"
+
+    _hook_client(monkeypatch, before=before_dense)
+    real = Store.read_columns_fetched
+
+    def cols(self, read_path, columns, etag=None, on_landed=None):
+        r = real(self, read_path, columns, etag=etag, on_landed=on_landed)
+        assert r is not None and r[1] == etag  # pinned to the dense read's version
+        event(read_path).set()
+        return r
+
+    monkeypatch.setattr(Store, "read_columns_fetched", cols)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    monkeypatch.setattr(Store, "read_columns_fetched", real)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    assert got == _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+
+def test_overlapped_columns_refuse_a_file_rewritten_after_the_dense_plan(tmp_path, monkeypatch):
+    """The background fetch is pinned to the dense read's ETag: a file
+    rewritten after the dense read finished, before the columns' HEAD, is
+    refused there and the whole file is re-read, never paired across versions."""
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    files = sorted(cdir.glob("*.parquet"))
+    target = files[0]
+    t = pq.read_table(str(target))
+    vb = np.random.default_rng(123).standard_normal((len(t), 12)).astype(np.float32)
+    tb = t.set_column(t.schema.get_field_index("dense_embedding"), "dense_embedding",
+                      _dense_col(vb))
+    ec = tmp_path / "expect" / "c"
+    ec.mkdir(parents=True)
+    for p in files:
+        pq.write_table(tb if p == target else pq.read_table(str(p)), str(ec / p.name),
+                       row_group_size=16)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    expected = _run(ec, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+    dense_done = threading.Event()
+    _hook_client(monkeypatch, after=lambda plan: plan.url.endswith(target.name)
+                 and dense_done.set())
+
+    def rewrite_first(read_path):
+        if read_path.endswith(target.name):
+            assert dense_done.wait(30)
+            pq.write_table(tb, str(target), row_group_size=16)
+
+    log = []
+    _spy_columns(monkeypatch, before=rewrite_first, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    assert [none for p, _, none in log if p.endswith(target.name)] == [True]  # refused
+    assert got == expected
+
+
+@pytest.mark.parametrize("overlap", ["0", "1"])
+@pytest.mark.parametrize("half", ["dense", "columns"])
+def test_error_in_either_half_is_raised_as_when_serial(tmp_path, monkeypatch, overlap, half):
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", overlap)
+
+    def boom(what):
+        def f(x):
+            if str(x).endswith("f2.parquet"):
+                raise RuntimeError(f"boom in the {what} read")
+        return f
+
+    # the threads that fetched f2's columns
+    f2_threads = []
+
+    def note(read_path):
+        if read_path.endswith("f2.parquet"):
+            f2_threads.append(threading.current_thread())
+
+    if half == "dense":
+        _hook_client(monkeypatch, before=lambda plan: boom("dense")(plan.url))
+        _spy_columns(monkeypatch, before=note)
+    else:
+        _spy_columns(monkeypatch, before=lambda p: (note(p), boom("columns")(p)))
+    with pytest.raises(RuntimeError, match=f"boom in the {half} read"):
+        _run(cdir, qpath, tmp_path / "o", SEARCHES["dense_filtered"])
+    # the failed file's column fetch did not outlive its read (the other
+    # reader may still be busy with another file)
+    if overlap == "0":
+        # serial: the columns are read on the reader thread, after a dense read
+        # that succeeded
+        assert [t.name for t in f2_threads] == ([] if half == "dense" else ["bf-read"])
+    else:
+        assert len(f2_threads) == 1 and f2_threads[0].name == "bf-read-cols"
+        assert not f2_threads[0].is_alive()
+
+
+def test_both_halves_failing_raise_the_dense_error(tmp_path, monkeypatch):
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+
+    def dense(plan):
+        raise RuntimeError("boom in the dense read")
+
+    def cols(read_path):
+        raise RuntimeError("boom in the columns read")
+
+    _hook_client(monkeypatch, before=dense)
+    _spy_columns(monkeypatch, before=cols)
+    with pytest.raises(RuntimeError, match="boom in the dense read"):
+        _run(cdir, qpath, tmp_path / "o", SEARCHES["dense_filtered"])
+
+
+def test_dense_fallback_after_the_columns_started_reads_with_pyarrow(tmp_path, monkeypatch):
+    """A dense read that declines after `on_pinned` (here a corrupt-chunk
+    refusal) drops the overlapped columns and reads the file as before."""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    ref = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+    def refuse(plan):
+        if plan.url.endswith("f2.parquet"):
+            raise rust_fetch.CorruptParquet("simulated corrupt chunk")
+
+    log = []
+    _hook_client(monkeypatch, before=refuse)
+    _spy_columns(monkeypatch, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    assert got == ref
+    # f2: the discarded background fetch, then the fallback's own (all columns)
+    assert [t for p, t, _ in log if p.endswith("f2.parquet")] == ["bf-read-cols", "bf-read"]

@@ -8,7 +8,7 @@
 //! data pages; plain/dictionary encoding; and uncompressed, Snappy,
 //! Gzip, Zstd, and LZ4_RAW compression.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parquet::basic::{
@@ -1985,32 +1985,21 @@ pub fn decode_chunk_stoppable(
 /// skipped or abandoned because the read was stopped.
 pub(crate) type UnitResult<T> = DResult<Option<T>>;
 
-/// Download the byte ranges `units` (offset, length) of `url`, pinned to
-/// `etag`, and decode each one with `decode(unit, bytes, scratch)` as soon as
-/// its bytes land, calling `done(unit, result)` as units finish (`unit` is
-/// `usize::MAX` for a task that panicked). Returns how many units were
-/// started: all of them unless the read was stopped.
+/// Download ETag-pinned byte ranges and decode each as its bytes arrive.
+/// Calls `done` as units complete and returns the number of units started.
 ///
-/// Three bounds let download and decode overlap without either running away:
-/// - at most `in_flight` units of THIS read download at once (they start in
-///   file order). A unit gives its download slot back as soon as its bytes
-///   have landed, so the next download starts while it waits or decodes;
-/// - before giving the slot back it reserves its size in the fetcher's
-///   decode backlog (`decode_backlog_bytes`), and keeps that reservation
-///   until it starts decoding, so when decoding falls behind, downloads wait
-///   instead of piling finished chunks up in memory;
-/// - decodes run on tokio's blocking pool, but at most `decode_threads` at
-///   once across every read on the fetcher.
+/// Downloads and decoding overlap under three limits:
+/// - `in_flight`: concurrent downloads per read.
+/// - `decode_backlog_bytes`: downloaded bytes awaiting decoding.
+/// - `decode_threads`: concurrent decodes across all reads on the fetcher.
 ///
-/// So the chunk bytes a fetcher holds are at most: those downloading
-/// (`in_flight` per read), those waiting (the backlog, plus one chunk per
-/// read whose slot waits for backlog room) and those decoding
-/// (`decode_threads` chunks).
+/// Downloads retain their slots until backlog space is available.
+/// `landed` signals when all downloads have released their slots,
+/// even if decoding is still running.
 ///
-/// Every task is joined before this returns, on error too: tasks are never
-/// aborted (an aborted task could leave a blocking decode still writing into
-/// the caller's buffer); `stop` stops new work instead, and `done` should
-/// raise it on an error.
+/// On error, `stop` prevents new work. All active tasks are joined before
+/// returning to prevent writes into caller buffers after return.
+/// Panicked tasks are reported to `done` with `unit = usize::MAX`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_units<T, D, H>(
     f: &Arc<Fetcher>,
@@ -2019,6 +2008,7 @@ pub(crate) async fn run_units<T, D, H>(
     units: &[(u64, u64)],
     in_flight: usize,
     stop: &Arc<AtomicBool>,
+    landed: Option<&Arc<crate::core::Landed>>,
     decode: D,
     mut done: H,
 ) -> usize
@@ -2028,6 +2018,12 @@ where
     H: FnMut(usize, UnitResult<T>),
 {
     let decode = Arc::new(decode);
+    let landing = landed.map(|flag| Arc::new(Landing { left: AtomicUsize::new(units.len()), flag: flag.clone() }));
+    if units.is_empty() {
+        if let Some(l) = &landing {
+            l.flag.set();
+        }
+    }
     let slots = Arc::new(tokio::sync::Semaphore::new(in_flight.max(1)));
     let url: Arc<str> = Arc::from(url);
     // Units waiting for backlog room or a decode permit wait on this instead
@@ -2058,10 +2054,12 @@ where
                     let u = next;
                     next += 1;
                     let (src, len) = units[u];
-                    let (f, url, decode, stop, etag, woken) =
-                        (f.clone(), url.clone(), decode.clone(), stop.clone(), etag.clone(), woken.clone());
+                    let (f, url, decode, stop, etag, woken, landing) = (
+                        f.clone(), url.clone(), decode.clone(), stop.clone(), etag.clone(), woken.clone(),
+                        landing.clone(),
+                    );
                     set.spawn(async move {
-                        (u, run_unit(f, &url, etag, src, len, slot, stop, woken, u, decode).await)
+                        (u, run_unit(f, &url, etag, src, len, slot, stop, woken, landing, u, decode).await)
                     });
                 }
             }
@@ -2082,6 +2080,13 @@ where
         }
     }
     next
+}
+
+/// A read's units still to land, and the flag raised when none is left
+/// (`run_units`'s `landed`).
+struct Landing {
+    left: AtomicUsize,
+    flag: Arc<crate::core::Landed>,
 }
 
 /// Counts one running decode in `DecodeStats` while alive (a guard, so a
@@ -2128,6 +2133,7 @@ async fn run_unit<T, D>(
     slot: tokio::sync::OwnedSemaphorePermit,
     stop: Arc<AtomicBool>,
     woken: Arc<tokio::sync::Notify>,
+    landing: Option<Arc<Landing>>,
     u: usize,
     decode: Arc<D>,
 ) -> UnitResult<T>
@@ -2160,6 +2166,11 @@ where
     };
     f.stats.peak_backlog_bytes.fetch_max(f.backlog_in_use(), Ordering::Relaxed);
     drop(slot);
+    if let Some(l) = &landing {
+        if l.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            l.flag.set();
+        }
+    }
     let permit = tokio::select! {
         p = f.decode.clone().acquire_owned() => p.expect("decode permits are never closed"),
         _ = stop_raised(&stop, &woken) => {
@@ -2203,6 +2214,7 @@ pub async fn read_dense(
     dest: Dest,
     in_flight: usize,
     stop: Arc<AtomicBool>,
+    landed: Option<Arc<crate::core::Landed>>,
 ) -> DResult<u64> {
     let need = plan.nbytes();
     if dest.len < need {
@@ -2226,7 +2238,7 @@ pub async fn read_dense(
         decode_chunk_stoppable(&p, c, buf, out, scratch, &s, &f2.stats)
     };
     let mut first_err: Option<DenseError> = None;
-    let started = run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, decode, |_, r: UnitResult<()>| {
+    let started = run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, landed.as_ref(), decode, |_, r: UnitResult<()>| {
         if let Err(e) = r {
             // One flag for the whole read: an error in any chunk (or the
             // caller) stops new chunks AND the parts of chunks already
@@ -2711,7 +2723,7 @@ mod staging_pool_tests {
     async fn read_plan(f: &Arc<Fetcher>, plan: Arc<DensePlan>, stop: Arc<AtomicBool>) -> DResult<Vec<u8>> {
         let mut out = vec![0x55u8; plan.nbytes() as usize];
         let dest = Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 };
-        read_dense(f.clone(), plan, dest, 4, stop).await?;
+        read_dense(f.clone(), plan, dest, 4, stop, None).await?;
         Ok(out)
     }
 
@@ -2959,7 +2971,7 @@ mod pipeline_tests {
         D: Fn(usize, &[u8], &mut Vec<u8>) -> DResult<Vec<u8>> + Send + Sync + 'static,
     {
         let mut got: Vec<UnitResult<Vec<u8>>> = (0..s.units.len()).map(|_| Ok(None)).collect();
-        let started = run_units(&s.f, URL, &None, &s.units, in_flight, stop, decode, |u, r| {
+        let started = run_units(&s.f, URL, &None, &s.units, in_flight, stop, None, decode, |u, r| {
             if r.is_err() {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -3005,6 +3017,47 @@ mod pipeline_tests {
         check_bytes(&s, &g2);
         assert_eq!(peak.load(Ordering::SeqCst), 2, "decode concurrency must reach, and never pass, decode_threads");
         all_released(&s);
+    }
+
+    /// `landed` is raised once every unit has downloaded, while decodes still
+    /// run: here every decode waits for it, so a flag raised only after the
+    /// last decode would leave them all waiting (and the read never ends).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn landed_is_raised_before_the_decodes_end() {
+        let s = setup(6, 6, 1 << 30).await;
+        let flag = Arc::new(crate::core::Landed::default());
+        let saw = Arc::new(AtomicUsize::new(0));
+        let (fl, sw) = (flag.clone(), saw.clone());
+        let decode = move |_u: usize, buf: &[u8], _s: &mut Vec<u8>| {
+            if fl.wait_for(Duration::from_secs(10)) {
+                sw.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(buf.to_vec())
+        };
+        let stop = no_stop();
+        let mut got: Vec<UnitResult<Vec<u8>>> = (0..s.units.len()).map(|_| Ok(None)).collect();
+        let n = run_units(&s.f, URL, &None, &s.units, 8, &stop, Some(&flag), decode, |u, r| got[u] = r).await;
+        assert_eq!(n, 6);
+        check_bytes(&s, &got);
+        assert!(flag.is_set());
+        assert_eq!(saw.load(Ordering::SeqCst), 6, "every decode must see the flag raised before it ends");
+        all_released(&s);
+    }
+
+    /// A read that is stopped before every unit has landed leaves `landed` alone;
+    /// one with no units raises it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn landed_not_raised_by_a_stopped_read() {
+        let s = setup(6, 2, 1 << 30).await;
+        let flag = Arc::new(crate::core::Landed::default());
+        let stop = Arc::new(AtomicBool::new(true));
+        let decode = |_u: usize, buf: &[u8], _s: &mut Vec<u8>| Ok(buf.to_vec());
+        run_units(&s.f, URL, &None, &s.units, 2, &stop, Some(&flag), decode, |_, _r: UnitResult<Vec<u8>>| {}).await;
+        assert!(!flag.is_set());
+        let empty = Arc::new(crate::core::Landed::default());
+        let decode = |_u: usize, buf: &[u8], _s: &mut Vec<u8>| Ok(buf.to_vec());
+        run_units(&s.f, URL, &None, &[], 2, &no_stop(), Some(&empty), decode, |_, _r: UnitResult<Vec<u8>>| {}).await;
+        assert!(empty.is_set());
     }
 
     /// Peak of (units downloaded) - (units decoded), seen at each decode start.

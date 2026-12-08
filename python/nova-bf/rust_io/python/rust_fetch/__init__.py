@@ -4,11 +4,11 @@ sparse-vector one (`Client.sparse_plan` / `read_sparse`, which fetch the column'
 chunks and decode them; `sparse_plan` / `decode_sparse` decode a file image already
 in memory)."""
 
-from ._rust_fetch import (Client, CorruptParquet, DensePlan, InvalidData, SparsePlan,
+from ._rust_fetch import (Client, CorruptParquet, DensePlan, InvalidData, Landed, SparsePlan,
                           UnsupportedLayout, __version__, chunk_spans, decode_sparse_into,
                           sparse_plan)
 
-__all__ = ["Client", "CorruptParquet", "DensePlan", "InvalidData", "SparsePlan",
+__all__ = ["Client", "CorruptParquet", "DensePlan", "InvalidData", "Landed", "SparsePlan",
            "UnsupportedLayout", "__version__", "chunk_spans", "decode_sparse",
            "decode_sparse_into", "read_dense", "read_sparse", "sparse_plan",
            "sparse_plan_from_image"]

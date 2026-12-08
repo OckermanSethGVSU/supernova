@@ -64,8 +64,11 @@ from nova_bf.dates import convert_table_date_columns, normalize_date_fields
 from nova_bf.ids import make_point_id
 from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
-    rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_settings,
-    rust_fetch_sparse_enabled,
+    rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_fetch_stats,
+    rust_fetch_settings,
+    rust_fetch_sparse_enabled, rust_fetch_overlap_enabled, rust_fetch_overlap_setting,
+    Background, FileDownloads,
+    READ_AHEAD_AUTO_MAX_COLUMN_BYTES, columns_compressed_bytes, native_landed,
     sparse_to_coo_parts, check_finite,
 )
 from nova_bf.results import (
@@ -7361,6 +7364,97 @@ class _ScanReads:
         return item
 
 
+def io_read_ahead_setting():
+    """`params.io_read_ahead` as configured for this run (True, False or
+    "auto"), overridden by NOVA_BF_IO_READ_AHEAD (1/0/auto)."""
+    from nova_bf.io import _env_bool
+
+    raw = os.environ.get("NOVA_BF_IO_READ_AHEAD", "").strip().lower()
+    if raw == "auto":
+        return "auto"
+    return _env_bool("NOVA_BF_IO_READ_AHEAD", _READ_AHEAD_CFG["setting"])
+
+
+def resolve_read_ahead(cstore, files, columns) -> dict:
+    """Whether this scan reads ahead: `{"on", "setting", "why"}`.
+
+    An explicit setting (`io_read_ahead_setting`) is taken as is. "auto" is on
+    unless the columns read besides the vectors (`columns`: the filter
+    fields, see `_scan_read_ahead`) of the scan's first file take more than
+    READ_AHEAD_AUTO_MAX_COLUMN_BYTES compressed (its footer, one read): read
+    ahead, a reader would then hold a second file's columns for no gain. The
+    first file stands for the corpus (corpus files are written alike)."""
+    setting = io_read_ahead_setting()
+    if setting != "auto":
+        return {"on": bool(setting), "setting": setting, "why": "set"}
+    if not columns or not files:
+        return {"on": True, "setting": "auto", "why": "no columns besides the vectors"}
+    try:
+        n = columns_compressed_bytes(cstore.read_metadata(files[0].read_path), columns)
+    except Exception as e:  # the read itself reports an unreadable file
+        return {"on": True, "setting": "auto", "why": f"footer unreadable ({type(e).__name__})"}
+    on = n <= READ_AHEAD_AUTO_MAX_COLUMN_BYTES
+    return {"on": on, "setting": "auto",
+            "why": f"other columns {n} B per file {'<=' if on else '>'} "
+                   f"{READ_AHEAD_AUTO_MAX_COLUMN_BYTES} B"}
+
+
+# params.io_read_ahead for the run being set up (see `_configure_rust_fetch`),
+# and what the last scan set up resolved it to (`resolve_read_ahead`).
+_READ_AHEAD_CFG = {"setting": "auto", "resolved": None}
+
+
+class _Gate:
+    """One io_worker's turn at the downloads: held from a file's claim until
+    that file's downloads are over (`FileDownloads.done`)."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cur: FileDownloads | None = None
+
+    def take(self) -> FileDownloads:
+        while True:
+            with self._lock:
+                cur = self._cur
+                if cur is None or cur.done():
+                    self._cur = dl = FileDownloads()
+                    return dl
+            # the holder's file: its native reads raise its flags from their
+            # own threads, so this waits with the GIL released and wakes as
+            # the last download lands
+            cur.wait()
+
+
+class _ReadGates:
+    """Read-ahead: each io_worker is two reader threads sharing one gate.
+
+    A thread takes its worker's gate before it claims a file; the gate opens
+    again as soon as every download of that file has landed
+    (`FileDownloads`: the native reads raise it as their last column chunk
+    lands, before its decode; a column fetch once its bytes are in, before
+    pyarrow decodes them), so the other thread starts the next file's footer
+    and downloads while this one finishes the file (last decodes, checks,
+    date columns, the hand-off). Each worker so downloads one file at a time,
+    as without read-ahead, and is at most one file ahead; the window
+    (`_ScanReads`) and, with filters, the uncompacted cap still bound the
+    files in flight.
+
+    Without read-ahead: one thread per worker and no gate.
+    """
+
+    def __init__(self, io_workers: int, on: bool):
+        self.threads = io_workers * (2 if on else 1)
+        self._gates = [_Gate() for _ in range(io_workers)] if on else None
+
+    def take(self, i: int) -> FileDownloads | None:
+        """Block until reader thread `i` may claim and download a file; return
+        the file's `FileDownloads` (the reader must `finish()` it once the
+        file is over), or None without read-ahead."""
+        if self._gates is None:
+            return None
+        return self._gates[i // 2].take()
+
+
 @dataclass
 class _CorpusRead:
     """The per-run settings a reader thread reads and decodes each corpus file
@@ -7386,6 +7480,11 @@ class _CorpusRead:
     sparse_q_min_pos: float = float("inf")
     query_vocab: object = None
     query_vocab_lut: object = None
+    # set by the scan's setup (`_scan_read_ahead`): read-ahead as resolved,
+    # and the columns' fetch beside the dense read (params.rust_fetch_overlap,
+    # whose auto follows read-ahead)
+    read_ahead: bool = False
+    overlap_fetch: bool = False
 
 
 def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
@@ -7443,11 +7542,18 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
     return (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_fetch,
             read_col_groups)
 
-def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
+def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     """Read and decode a corpus file for the filter-build stage.
 
     `table` holds only filter columns (None if no table is needed).
     `arrs` holds decoded vectors by vector type.
+    `downloads` (read-ahead's `FileDownloads`), if given, is raised once every
+    download of the file has landed: the last of the reader's own reads gets
+    `downloads.main` (a native read raises it as its last chunk lands, before
+    that chunk decodes; a column fetch once its bytes are in, before pyarrow
+    decodes them), a column fetch run beside the dense read its own flag, and
+    `main` is raised here at the latest once the file's reads are over (or
+    failed), before the checks and decodes that need no network.
     """
     cstore, vts_needed, dense_col = rd.cstore, rd.vts_needed, rd.dense_col
     sparse_col, multivector_col, id_col = rd.sparse_col, rd.multivector_col, rd.id_col
@@ -7465,18 +7571,59 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     # Native dense / sparse reads return decoded vectors; PyArrow reads only
     # the remaining columns to avoid downloading vector data twice.
     # None triggers the PyArrow fallback.
+    # The other columns' native download and pyarrow decode, run beside the
+    # native dense read: started once that read has pinned the object version
+    # (so both halves read the same version), joined below where the serial
+    # path would fetch them. Only when dense is the one native vector read:
+    # the columns are then fixed before the read starts.
+    overlap_cols = ([c for c in read_cols if c != dense_col]
+                    if (rd.overlap_fetch and use_native_dense and use_native_fetch
+                        and not use_native_sparse) else [])
+    cols_job = None
+    main = downloads.main if downloads is not None else None
+
+    def start_cols(etag):
+        nonlocal cols_job
+        part = downloads.add() if downloads is not None else None
+
+        def fetch():
+            try:
+                return cstore.read_columns_fetched(
+                    f.read_path, overlap_cols, etag=etag,
+                    on_landed=part.set if part is not None else None)
+            finally:
+                if part is not None:
+                    part.set()
+        cols_job = Background(fetch)
+
     try:
         # vector type -> its natively decoded vectors, all of one object version
         native: dict = {}
         native_etag = None
         if use_native_dense:
-            got = cstore.read_dense_versioned(f.read_path, dense_col)
+            # The dense read is this reader's last download when nothing is
+            # read after it: no native sparse read, and the other columns
+            # (if any) fetched beside it.
+            dense_last = not use_native_sparse and (
+                overlap_cols or not [c for c in read_cols if c != dense_col])
+            got = cstore.read_dense_versioned(
+                f.read_path, dense_col, on_pinned=start_cols if overlap_cols else None,
+                landed=main if dense_last else None)
             if got is not None:
                 native["dense"], native_etag = got
+            elif cols_job is not None:
+                # The dense read fell back after the columns started: the
+                # fallback below reads every column again, so drop these
+                # first (never both in memory at once).
+                cols_job.discard()
+                cols_job = None
         if use_native_sparse:
             # Pinned to the dense read's version, if there was one (None, and
             # so a pyarrow read of the column, if the file changed since).
-            got = cstore.read_sparse_versioned(f.read_path, sparse_col, etag=native_etag)
+            sparse_last = not [c for c in read_cols if c != sparse_col
+                               and not (c == dense_col and "dense" in native)]
+            got = cstore.read_sparse_versioned(f.read_path, sparse_col, etag=native_etag,
+                                               landed=main if sparse_last else None)
             if got is not None:
                 native["sparse"] = got[0]
                 if "dense" not in native:
@@ -7493,10 +7640,17 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
             fetch_pinned = False
             if rest_cols:
                 # Native download pinned to the SAME version as the
-                # native vector reads (None if that version is gone).
-                fetched = (cstore.read_columns_fetched(f.read_path, rest_cols,
-                                                       etag=native_etag)
-                           if use_native_fetch else None)
+                # native vector reads (None if that version is gone);
+                # already running if it overlaps the dense read.
+                if cols_job is not None and rest_cols == overlap_cols:
+                    job, cols_job = cols_job, None
+                    fetched = job.result()
+                    job = None
+                else:
+                    fetched = (cstore.read_columns_fetched(
+                        f.read_path, rest_cols, etag=native_etag,
+                        on_landed=main.set if main is not None else None)
+                               if use_native_fetch else None)
                 if fetched is not None:
                     table, fetch_pinned = fetched[0], True
                 else:
@@ -7522,7 +7676,8 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
                             f"rows but the other columns have {len(table)}"
                         )
         else:
-            fetched = (cstore.read_columns_fetched(f.read_path, read_cols)
+            fetched = (cstore.read_columns_fetched(
+                f.read_path, read_cols, on_landed=main.set if main is not None else None)
                        if use_native_fetch else None)
             table = (fetched[0] if fetched is not None
                      else cstore.read_columns(f.read_path, read_cols))
@@ -7532,6 +7687,15 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
         # of pyarrow's bare `No match for FieldRef`.
         _explain_corpus_read_error(exc, filter_users, cstore, f)
         raise
+    finally:
+        # Not joined above (the dense read raised): wait for the columns and
+        # drop them, so their read never outlives this file's. The dense
+        # read's error is the one raised, as when the reads ran in turn.
+        if cols_job is not None:
+            cols_job.discard()
+            cols_job = None
+        if main is not None:
+            main.set()
     # Per-file twin of the start-up check: a filtered field must not be
     # a list column in ANY file. The schema is already decoded -- free.
     if table is not None and filter_users:
@@ -7648,10 +7812,14 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f) -> list:
     return [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
 
 def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
-    """The run's rust_fetch settings from `cfg.params` (see `configure_rust_fetch`)."""
+    """The run's rust_fetch settings from `cfg.params` (see `configure_rust_fetch`),
+    and its read-ahead setting (`params.io_read_ahead`, resolved per scan by
+    `resolve_read_ahead`)."""
+    _READ_AHEAD_CFG["setting"] = cfg.params.io_read_ahead
+    _READ_AHEAD_CFG["resolved"] = None
     configure_rust_fetch(
         dense=cfg.params.rust_fetch_dense, sparse=cfg.params.rust_fetch_sparse,
-        columns=cfg.params.rust_fetch_columns,
+        columns=cfg.params.rust_fetch_columns, overlap=cfg.params.rust_fetch_overlap,
         concurrency=cfg.params.rust_fetch_concurrency,
         part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
         staging_mib=cfg.params.rust_fetch_staging_mib, threads=cfg.params.rust_fetch_threads,
@@ -7713,26 +7881,65 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
         use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
         use_native_sparse=use_native_sparse,
         corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
+    _scan_read_ahead(rd, mine)
     return _read_corpus_iter(rd, mine, io_workers)
+
+
+def _scan_read_ahead(rd: _CorpusRead, mine) -> dict:
+    """Resolve the scan's read-ahead (`resolve_read_ahead`) over the filter
+    columns its readers fetch besides the vectors, and from it the columns'
+    overlap (`rust_fetch_overlap_enabled`); sets `rd.read_ahead` /
+    `rd.overlap_fetch`, records both for the run's result (`overlap`,
+    `overlap_setting` beside read-ahead's keys) and logs them.
+
+    The id column (corpus.id_column) is left out of the read-ahead rule: the
+    benchmark harness resolves the same rule over the filter columns alone, and
+    both must reach the same decision for the same file. The recorded overlap
+    is the effective one: off when the scan has no overlapped read (the
+    columns' fetch runs beside a native dense read only, with native column
+    downloads, no native sparse read, and columns besides the dense one)."""
+    vector_cols = {rd.dense_col if "dense" in rd.vts_needed else None,
+                   rd.sparse_col if "sparse" in rd.vts_needed else None,
+                   rd.multivector_col if "multivector" in rd.vts_needed else None}
+    others = [c for c in rd.read_cols if c not in vector_cols
+              and (c != rd.id_col or c in rd.filter_cols)]
+    res = resolve_read_ahead(rd.cstore, [f for _g, f in mine], others)
+    rd.read_ahead = res["on"]
+    can_overlap = (rd.use_native_dense and rd.use_native_fetch and not rd.use_native_sparse
+                   and any(c != rd.dense_col for c in rd.read_cols))
+    rd.overlap_fetch = can_overlap and rust_fetch_overlap_enabled(res["on"])
+    res = {**res, "overlap": rd.overlap_fetch, "overlap_setting": rust_fetch_overlap_setting()}
+    _READ_AHEAD_CFG["resolved"] = res
+    logger.info("read-ahead %s (io_read_ahead %s: %s); columns' overlap %s "
+                "(rust_fetch_overlap %s)", "on" if res["on"] else "off", res["setting"],
+                res["why"], "on" if rd.overlap_fetch else "off", res["overlap_setting"])
+    return res
 
 
 def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
     sr = _ScanReads(mine, io_workers)
+    gates = _ReadGates(io_workers, rd.read_ahead)
 
-    def reader():
+    def reader(i):
         while True:
-            item = sr.claim()
-            if item is None:
-                return
+            dl = gates.take(i)
             try:
-                state = _read_corpus_file(rd, *item)
-                sr.fq.put((state[0], state[1], state[5]))
-                state = None
-            except Exception as exc:
-                sr.fq.put(exc)
-                return
+                item = sr.claim()
+                if item is None:
+                    return
+                try:
+                    state = _read_corpus_file(rd, *item, downloads=dl)
+                    sr.fq.put((state[0], state[1], state[5]))
+                    state = None
+                except Exception as exc:
+                    sr.fq.put(exc)
+                    return
+            finally:
+                if dl is not None:
+                    dl.finish()
 
-    threads = [Thread(target=reader, name="bf-read", daemon=True) for _ in range(io_workers)]
+    threads = [Thread(target=reader, args=(i,), name="bf-read", daemon=True)
+               for i in range(gates.threads)]
     for t in threads:
         t.start()
     try:
@@ -9267,6 +9474,7 @@ def run_compute(
             corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
             sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
             query_vocab=query_vocab, query_vocab_lut=query_vocab_lut)
+        _scan_read_ahead(rd, mine)
 
         # Separate reading and filtering so downloads continue during filter
         # evaluation and compaction. Without filters, the reader builds inline.
@@ -9437,12 +9645,13 @@ def run_compute(
             arrs = batches = batch_orig_rows = raw_stats = None
             keeps = leaf_arrays = ids = b = union = None
 
+        gates = _ReadGates(io_workers, rd.read_ahead)
         readers_lock = Lock()
-        readers_left = [io_workers]
+        readers_left = [gates.threads]
 
-        def reader():
+        def reader(i):
             try:
-                _read_files()
+                _read_files(i)
             finally:
                 # The LAST reader to finish, however it finished, queues one end
                 # marker per build thread. Markers then come after every file, so
@@ -9471,41 +9680,54 @@ def run_compute(
                     fq.put(exc)
                     return
 
-        def _read_files():
+        def _read_files(i):
             while True:
-                item = sr.claim()
-                if item is None:
-                    return
-                gidx, f = item
-                # Taken after `window`, before the download (and its clock)
-                # starts; the build stage owns it from the hand-off on.
-                handed_off = False
-                if uncompacted is not None:
-                    uncompacted.acquire()
-                # Propagate reader failures through the queue so the consumer does not block
-                # forever waiting for a file whose reader thread exited.
+                dl = gates.take(i)
                 try:
-                    state = _read_corpus_file(rd, gidx, f)
-                    # Hand the file to the filter-build stage. With filters it runs
-                    # on a build thread, so this reader can start its next download
-                    # now; this file keeps its `window` permit until consumed.
-                    if build_q is None:
-                        _build_file(state)
-                    else:
-                        build_q.put(state)
-                        handed_off = True
-                    state = None
-                except Exception as exc:
-                    # Keep the `window` permit held so surviving readers cannot race
-                    # ahead after failure; the `uncompacted` one is released.
-                    if uncompacted is not None and not handed_off:
-                        uncompacted.release()
-                    fq.put(exc)
-                    return
+                    if not _read_one(dl):
+                        return
+                finally:
+                    if dl is not None:
+                        dl.finish()
 
-        for _ in range(io_workers):
-            Thread(target=reader, name="bf-read", daemon=True).start()
-            if build_q is not None:
+        def _read_one(downloads) -> bool:
+            """Claim, read and hand off one file; False when no file is left or
+            the read failed (the thread then stops)."""
+            item = sr.claim()
+            if item is None:
+                return False
+            gidx, f = item
+            # Taken after `window`, before the download (and its clock)
+            # starts; the build stage owns it from the hand-off on.
+            handed_off = False
+            if uncompacted is not None:
+                uncompacted.acquire()
+            # Propagate reader failures through the queue so the consumer does not block
+            # forever waiting for a file whose reader thread exited.
+            try:
+                state = _read_corpus_file(rd, gidx, f, downloads=downloads)
+                # Hand the file to the filter-build stage. With filters it runs
+                # on a build thread, so this reader can start its next download
+                # now; this file keeps its `window` permit until consumed.
+                if build_q is None:
+                    _build_file(state)
+                else:
+                    build_q.put(state)
+                    handed_off = True
+                state = None
+            except Exception as exc:
+                # Keep the `window` permit held so surviving readers cannot race
+                # ahead after failure; the `uncompacted` one is released.
+                if uncompacted is not None and not handed_off:
+                    uncompacted.release()
+                fq.put(exc)
+                return False
+            return True
+
+        for i in range(gates.threads):
+            Thread(target=reader, args=(i,), name="bf-read", daemon=True).start()
+        if build_q is not None:
+            for _ in range(io_workers):
                 Thread(target=builder, name="bf-build", daemon=True).start()
 
         # Run-wide timing diagnostics. `io_wait` is consumer time blocked waiting for
@@ -10370,6 +10592,15 @@ def run_compute(
     # tile shape is always derived from `multivector_budget_mib`.
     doc["params"].update({
         "io_workers": io_workers,
+        # RESOLVED (NOVA_BF_IO_READ_AHEAD over the configured value; "auto"
+        # resolved from the first file's footer): on or off, then the setting
+        # it came from and why
+        "io_read_ahead": (_READ_AHEAD_CFG["resolved"] or {}).get("on"),
+        "io_read_ahead_setting": (_READ_AHEAD_CFG["resolved"] or {}).get("setting"),
+        "io_read_ahead_why": (_READ_AHEAD_CFG["resolved"] or {}).get("why"),
+        # RESOLVED: the columns' fetch beside the dense read (auto follows
+        # io_read_ahead); `rust_fetch.overlap` below is its setting
+        "rust_fetch_overlap": (_READ_AHEAD_CFG["resolved"] or {}).get("overlap"),
         "io_thread_count": itc,
         # RESOLVED, not configured
         "cpu_thread_count": cpu_n,
@@ -10397,8 +10628,10 @@ def run_compute(
         # RESOLVED native I/O settings (NOVA_BF_RUST_FETCH_* over the config),
         # and `decode_stats`: the process's rust_fetch decode counters at the
         # end of the run (cumulative per client; see rust_fetch_decode_stats).
-        # Per-file fallbacks to pyarrow are logged, not counted here.
-        "rust_fetch": {**rust_fetch_settings(), "decode_stats": rust_fetch_decode_stats()},
+        # `fetch_stats` its download counters (stalls, retries, timeouts; see
+        # rust_fetch_fetch_stats). Per-file fallbacks to pyarrow are logged, not counted here.
+        "rust_fetch": {**rust_fetch_settings(), "decode_stats": rust_fetch_decode_stats(),
+                       "fetch_stats": rust_fetch_fetch_stats()},
         # Per-query text combine: lazy `TextPart` combined on the device
         # (permitted unless NOVA_BF_NO_GPU_COMBO) and what actually ran.
         "text_filter_combine": {**filters_mod.combo_usage(), "permitted": use_combo},

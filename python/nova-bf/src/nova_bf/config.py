@@ -305,6 +305,15 @@ class ParamsConfig(BaseModel):
     # Pending files are capped at 2 * io_workers, with uncompacted files
     # further limited to 1.5 * io_workers to bound memory in filter-bound runs.
     io_workers: int = 16
+
+    # Read-ahead: each io_worker alternates between two reader threads,
+    # downloading the next file while the previous file finishes decoding
+    # and hand-off. Keeps the network busy without increasing concurrent
+    # downloads or the files-in-flight window.
+    # "auto": enabled unless auxiliary columns exceed 512 MiB compressed
+    # in the first file, avoiding unnecessary memory overhead.
+    # Does not affect results. Override: NOVA_BF_IO_READ_AHEAD (1/0/auto).
+    io_read_ahead: bool | Literal["auto"] = "auto"
     
     # pyarrow's global IO thread pool size = the TRUE S3 fetch concurrency (see
     # io_workers). 0 → leave pyarrow's default (~8). Raise it (e.g. 32) to test
@@ -334,6 +343,14 @@ class ParamsConfig(BaseModel):
     rust_fetch_dense: bool = True
     rust_fetch_sparse: bool = True
     rust_fetch_columns: bool = True
+    
+    # Overlap auxiliary column downloads with native dense reads, using the
+    # same object version. Increases per-reader memory but allows the next
+    # file's downloads to begin before decoding finishes.
+    # "auto": enabled when read-ahead is active. Does not affect results.
+    # Override: NOVA_BF_RUST_FETCH_OVERLAP (1/0/auto).
+    rust_fetch_overlap: bool | Literal["auto"] = "auto"
+    
     # Rust download settings:
     #   concurrency: Maximum simultaneous ranged GETs per process.
     #   part_mib: Size of each GET in MiB.
