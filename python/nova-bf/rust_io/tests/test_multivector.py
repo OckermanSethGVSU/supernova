@@ -20,9 +20,7 @@ import rust_fetch
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 COL = "mv"
-REAL = ("/home/seth-ockerman/data/pubmed_mv_sample/data/000/"
-        "0044c307-a271-8f02-e143-5e854614ba77.parquet")
-REAL_COL = "bge_m3_multivector_embedding"
+PUBMED_COL = "bge_m3_multivector_embedding"
 
 
 def _novabf_io():
@@ -432,22 +430,44 @@ def test_concurrent_reads_on_one_client(tmp_path):
         assert st["mv_pages"] > 0 and st["peak_page_decodes"] <= dt
 
 
-# ------------------------------------------------------------------ the real corpus file
+# ------------------------------------------------------------------ a PubMed-MV-shaped file
 
-@pytest.mark.skipif(not os.path.exists(REAL), reason="PubMed-MV sample file not present")
-def test_real_file_row_subset(tmp_path):
-    """The first rows of the real PubMed-MV file, rewritten the same way (snappy, one row
-    group), and the real file's plan."""
-    pf = pq.ParquetFile(REAL)
-    batch = next(pf.iter_batches(batch_size=150, columns=[REAL_COL]))
+PUBMED_ROWS = 40
+
+
+@pytest.fixture(scope="module")
+def pubmed_like(tmp_path_factory):
+    """A small file laid out like a PubMed-MV corpus file: pyarrow's default writer (snappy,
+    dictionary encoding that falls back to plain), one row group, the bge-m3 multivector column
+    (nullable `list<list<float32>>`, 1024 dims, ragged token counts) among other columns."""
+    rng = np.random.default_rng(7)
+    dim = 1024
+    docs = [rng.standard_normal((int(rng.integers(8, 41)), dim)).astype(np.float32)
+            for _ in range(PUBMED_ROWS)]
+    mv = pa.array([[list(tok) for tok in d] for d in docs],
+                  pa.list_(pa.list_(pa.float32())))
+    dense = pa.array([rng.standard_normal(dim).astype(np.float32) for _ in range(PUBMED_ROWS)],
+                     pa.list_(pa.float32()))
+    table = pa.table({"id": pa.array([f"doc{i}" for i in range(PUBMED_ROWS)]),
+                      "content": pa.array(["text"] * PUBMED_ROWS),
+                      "bge_m3_dense_embedding": dense,
+                      PUBMED_COL: mv})
+    path = str(tmp_path_factory.mktemp("pubmed") / "shard.parquet")
+    pq.write_table(table, path, compression="snappy")
+    return path
+
+
+def test_pubmed_like_row_subset(tmp_path, pubmed_like):
+    """The first rows of a PubMed-MV-shaped file, rewritten the same way (snappy, one row
+    group), and the whole file's plan."""
+    pf = pq.ParquetFile(pubmed_like)
+    batch = next(pf.iter_batches(batch_size=15, columns=[PUBMED_COL]))
     path = write(tmp_path, pa.Table.from_batches([batch]), compression="snappy")
-    check_all(path, REAL_COL)
-    plan = rust_fetch.Client().multivector_plan(REAL, REAL_COL)
-    assert (plan.n_rows, plan.value_dtype, plan.num_chunks) == (3000, "float32", 1)
+    check_all(path, PUBMED_COL)
+    plan = rust_fetch.Client().multivector_plan(pubmed_like, PUBMED_COL)
+    assert (plan.n_rows, plan.value_dtype, plan.num_chunks) == (PUBMED_ROWS, "float32", 1)
 
 
-@pytest.mark.skipif(not (os.path.exists(REAL) and os.environ.get("NOVA_BF_MV_REAL_FULL")),
-                    reason="set NOVA_BF_MV_REAL_FULL=1 (needs ~13 GB of memory)")
-def test_real_file_whole():
-    ref = ref_ragged(REAL, REAL_COL)
-    same(native_client(REAL, REAL_COL, decode_threads=8), ref)
+def test_pubmed_like_whole(pubmed_like):
+    ref = ref_ragged(pubmed_like, PUBMED_COL)
+    same(native_client(pubmed_like, PUBMED_COL, decode_threads=8), ref)
