@@ -55,6 +55,24 @@ def _sparse_rows_to_embeddings(rows) -> list[SparseEmbedding]:
     return embeddings
 
 
+# The saved prompt names SentenceTransformer.encode_query (True) and
+# encode_document (False) look for, in its order (sentence-transformers 5.x).
+_SIDE_PROMPTS = {True: ("query",), False: ("document", "passage", "corpus")}
+
+
+def _side_prompt(model, query: bool | None) -> str | None:
+    """The prompt text the entry's encode call prepends, as
+    sentence-transformers resolves it: the side's first saved prompt, else the
+    model's default prompt, else none."""
+    prompts = getattr(model, "prompts", None) or {}
+    names = _SIDE_PROMPTS[query] if query is not None else ()
+    for name in names:
+        if name in prompts:
+            return prompts[name] or None
+    default = getattr(model, "default_prompt_name", None)
+    return (prompts.get(default) or None) if default else None
+
+
 @EMBEDDERS.register("sentence_transformer")
 class SentenceTransformerDenseEmbedder(Embedder):
     output_kind = OutputKind.DENSE
@@ -73,6 +91,13 @@ class SentenceTransformerDenseEmbedder(Embedder):
         max_tokens: int | None = None,
         # Pin the Hub revision (a commit sha, tag or branch)
         revision: str | None = None,
+        # Which side of an asymmetric (prompted) model to encode: true = the
+        # query side (encode_query: the model's "query" prompt), false = the
+        # document side (encode_document: its "document" / "passage" /
+        # "corpus" prompt), unset = plain encode() (only the model's default
+        # prompt, if any). Models trained with prefixes (Nemotron, E5, ...)
+        # need it set on both entries, or they embed without the prefix.
+        query: bool | None = None,
     ):
         self._device = device or detect_device()
         torch_dtype = DTYPE_MAP.get(dtype, torch.float32)
@@ -102,6 +127,29 @@ class SentenceTransformerDenseEmbedder(Embedder):
             self._model.max_seq_length = min(self._model.max_seq_length, max_tokens)
         self._max_tokens = self._model.max_seq_length
         self._encode_lock = threading.Lock()
+        self._query = query
+        if query is None:
+            self._encode_fn = self._model.encode
+            side = _SIDE_PROMPTS[True] + _SIDE_PROMPTS[False]
+            prompts = getattr(self._model, "prompts", None) or {}
+            found = [n for n in side if n in prompts]
+            if found:
+                logger.warning(
+                    "%s has %s prompt(s) but this entry sets no `query`: it "
+                    "embeds without them (only the default prompt %r applies). "
+                    "Set `query: false` on document entries and `query: true` "
+                    "on query entries.",
+                    model, found, getattr(self._model, "default_prompt_name", None),
+                )
+        else:
+            name = "encode_query" if query else "encode_document"
+            self._encode_fn = getattr(self._model, name, None)
+            if self._encode_fn is None:  # sentence-transformers < 5.0
+                raise RuntimeError(
+                    f"`query: {str(query).lower()}` needs SentenceTransformer."
+                    f"{name} (sentence-transformers >= 5.0); this install lacks it"
+                )
+        self._instruction = _side_prompt(self._model, query)
 
     @property
     def model_name(self) -> str:
@@ -115,9 +163,15 @@ class SentenceTransformerDenseEmbedder(Embedder):
     def max_tokens(self) -> int:
         return self._max_tokens
 
+    @property
+    def instruction(self) -> str | None:
+        """The prompt prepended to every input on this entry's side (None if
+        none): a query embedder must use the same side's prompt."""
+        return self._instruction
+
     def _encode(self, batch: list[Any]) -> list[list[float]]:
         with self._encode_lock:
-            embeddings = self._model.encode(
+            embeddings = self._encode_fn(
                 batch,
                 batch_size=self._batch_size,
                 show_progress_bar=False,
