@@ -13,20 +13,43 @@ queries:
 search: {k: 1000, metric: cosine}
 # FineWeb-100M: the first 101 files of the corpus in path order, 100,032,238 rows
 subset: {files: 101}
-# default I/O for every system: placeholders until tuned (a sweep over io.*)
-io: {files_in_flight: TODO, gets: TODO, part_mib: TODO, read_mode: native, range_scope: total,
-     read_ahead: "on"}
+# Shared I/O defaults
+io: {files_in_flight: 4, gets: 512, part_mib: 16, read_mode: native, range_scope: total,
+     window_per_reader: 1, read_ahead: "on"}
 threads: 32
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
 filter:
   config: ../novabf/fineweb_filtered_k1000.yaml               # the filter definitions (the leg sets corpus.path)
 # text_per_query: each query must contain its keyword phrase, and should match one of its URL domains.
 searches:
-  - {name: text_per_query, systems: [novabf, cuvs_bitmap, cuvs_union]}
+  - {name: text_per_query, systems: [novabf, cuvs_bitmap]}
+# The bitmap line skips dead queries and files (filter_skip queries) with no compaction
+# (filter_compact none); cuVS merges each file's results on the host, overlapped with the next
+# search in a 1GiB RMM pool.
 systems:
-  novabf: {system: novabf, config: ../novabf/fineweb_filtered_k1000.yaml}
-  cuvs_bitmap: {system: cuvs, filter_mode: bitmap}                        # bitmap prefilter
-  cuvs_union: {system: cuvs, filter_mode: bitmap, filter_compact: union}  # + union compaction
-protocol: {rounds: 3}
+  novabf:
+    system: novabf
+    config: ../novabf/fineweb_filtered_k1000.yaml
+    per_search:
+      text_per_query: {io: {files_in_flight: 6, gets: 512, part_mib: 16}}
+  cuvs_bitmap:                                                            # bitmap prefilter
+    system: cuvs
+    filter_mode: bitmap
+    filter_skip: queries
+    filter_compact: none
+    cuvs_merge: host
+    cuvs_rmm_pool: 1GiB
+    gpu_events: "on"
+    gpu_memory_guard: "on"
+    per_search:
+      text_per_query: {io: {files_in_flight: 4, window_per_reader: 1, gets: 512, part_mib: 16}, filter_threads: 8}
+protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
 prep:
   # the shared queries (the float32 file of the public release), without the sparse column
   # (source relative to the repo root)

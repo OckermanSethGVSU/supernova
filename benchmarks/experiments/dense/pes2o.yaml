@@ -1,4 +1,4 @@
-# Pes2o-VE dense, exact top-1000 cosine: nova-bf vs FAISS vs cuVS (the paper's dense comparison).
+# Pes2o-VE dense, exact top-1000 cosine: nova-bf vs FAISS vs cuVS 
 name: dense_pes2o
 modality: dense
 corpus:
@@ -17,6 +17,8 @@ io:
   part_mib: 16
   read_mode: native
   range_scope: total
+  window_per_reader: 1 # harness ring slots per reader (nova-bf's window is its own)
+  read_ahead: auto     # the default: on, unless filter columns are large (no filters here)
 threads: 32          # one per vCPU of the g5.8xlarge, for every leg
 copies:              # pinned and overlapped both ways, for every GPU baseline
   h2d: pinned
@@ -29,14 +31,18 @@ systems:             # round-1 order
     system: novabf
     # stock nova-bf: no NOVABF_RANGED_CONC override
     config: ../novabf/pes2o_ve_k1000.yaml
-  # faiss.knn_gpu with a 512 MiB temp memory stack: the fastest setting of sweeps/dense_pes2o_memory
-  faiss: {system: faiss, preset: stock, temp_mem: 536870912}
-  # stock cuVS brute force, each file's results merged on the host (its merge sweep's winner)
-  cuvs: {system: cuvs, preset: stock, cuvs_merge: host}
+  # faiss.knn_gpu with a 512 MiB temp memory stack: the fastest temp memory measured
+  faiss: {system: faiss, preset: stock, temp_mem: 536870912, gpu_events: "on",
+          gpu_memory_guard: "on"}
+  # stock cuVS brute force in a 1GiB RMM pool, each file's results merged on the host (the
+  # faster merge measured).
+  cuvs: {system: cuvs, preset: stock, cuvs_merge: host, cuvs_rmm_pool: 1GiB, gpu_events: "on",
+         gpu_memory_guard: "on"}
 # legs write <this>/<run id>/<tag>
 novabf_output: ${WRITE}
-# no cold e2e leg here: the dense cold-start cost is measured once, on Coyo
 protocol: {rounds: 3}                       # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
 
 prep:
   stage:

@@ -1,9 +1,4 @@
 # FineWeb-100M sparse (gte), exact top-1000 dot: nova-bf vs cuVS (patched sparse) vs SPARe.
-# Tuned in order (outcomes in ../../SWEEPS.md): 1 `bench tune` on this file (I/O; sparse_io =
-# optional end-to-end cross-check); 2 sparse_fineweb_events / sparse_events (GPU events);
-# 3a sparse_spare_released (batched vs released SPARe, reported); 3b sparse_modes (SPARe mode +
-# projection); 4a sparse_cuvs (cuVS projection + batch sizes); 4b sparse_batchtune (nova-bf and
-# SPARe batch sizes); 5 sparse_fineweb_confirm (S3 vs local).
 
 name: sparse_fineweb
 modality: sparse
@@ -20,15 +15,14 @@ search: {k: 1000, metric: ip}                 # nova-bf config: dot
 # FineWeb-100M: the first 101 files of the corpus in path order (all in shard 00/), 100,032,238 rows
 subset: {files: 101}
 io:
-  # the default for every system (a system's own `io:` overrides it): 8 files in flight, 512
-  # ranged GETs of 16 MiB parts, picked by the read-only I/O tune (step 1) on the native
-  # pipelined sparse reader
-  chosen_from: tune/sparse_fineweb/20261207T000318Z_043782a
+  # the default for every system (a system's own `io:` overrides it)
   files_in_flight: 8
   gets: 512
   part_mib: 16
   read_mode: native
   range_scope: total
+  window_per_reader: 1 # harness ring slots per reader (nova-bf's window is its own)
+  read_ahead: auto     # the default: on, unless filter columns are large (no filters here)
 threads: 32          # one per vCPU of the g5.8xlarge, for every leg
 copies:              # pinned and overlapped both ways, for every GPU baseline
   h2d: pinned
@@ -42,20 +36,19 @@ systems:             # round-1 order: novabf, cuvs, spare
     # stock nova-bf: no NOVABF_RANGED_CONC override (its own defaults). sparse_batch 8192
     config: ../novabf/fineweb_100m_sparse_k1000.yaml
     sparse_batch: 8192
-    chosen_from: sweeps/sparse_batchtune_close/20261207T024812Z_043782a
-  # cuVS with nova-bf's query-vocabulary projection (nova-bf always projects inside its timed
-  # scan) at index batch 131072 x stock query batch: projection was faster at every batch
-  # setting, and 131072 was the fastest batch setting.
+  # each file's results merged on the host, overlapped with the next search, in a 1GiB RMM pool
   cuvs: {system: cuvs, preset: stock, sparse_project: query-vocab,
-         cuvs_sparse_batches: 131072xstock,
-         chosen_from: sweeps/sparse_cuvs_confirm/20261207T050317Z_043782a}
-  # our batched SPARe: dot mode with nova-bf's query-vocabulary projection, picked over batched
-  # iterative without projection; memory budget 4096 MiB
-  spare: {system: spare, preset: batched_dot, sparse_project: query-vocab, spare_max_mib: 4096}
+         cuvs_sparse_batches: 131072xstock, cuvs_merge: host,
+         cuvs_rmm_pool: 1GiB, gpu_events: "on", gpu_memory_guard: "on"}
+  spare: {system: spare, preset: batched_dot, spare_mode: dot, sparse_project: query-vocab,
+          spare_max_mib: 4096, spare_topk_layout: contiguous, no_spare_events: false,
+          gpu_events: "on", gpu_memory_guard: "on",
+          # 2 harness ring slots per reader: the faster setting measured for SPARe
+          io: {window_per_reader: 2}}
 novabf_output: ${WRITE}   # legs write <this>/<run id>/<tag>
 protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
-# the node's data prep: ship the MS MARCO shared queries file, then write its 10,000 sparse
-# queries (query_set dense_sparse, the public release's order) to queries.path
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
 prep:
   stage:
     - {key: FINEWEB_QUERIES, path: data/ms_marco_shared_queries_fp32.parquet,

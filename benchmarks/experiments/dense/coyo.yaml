@@ -20,32 +20,40 @@ io:
   read_mode: native
   range_scope: total
   window_per_reader: 2
+  read_ahead: auto     # the default: on, unless filter columns are large (no filters here)
 threads: 32          # one per vCPU of the g5.8xlarge, for every leg
 copies:              # pinned and overlapped both ways, for every GPU baseline
   h2d: pinned
   h2d_overlap: true
   d2h: pinned
   d2h_overlap: true
-search_name: coyo    # legs are coyo__<system>__r<N>
+search_name: coyo
+
 systems:             # round-1 order
   novabf:
     system: novabf
     # stock nova-bf: no NOVABF_RANGED_CONC override
     config: ../novabf/coyo_ve_k1000.yaml
-  # faiss.knn_gpu with a 512 MiB temp memory stack: the fastest setting of sweeps
-  faiss: {system: faiss, preset: stock, temp_mem: 536870912}
-  # stock cuVS brute force, each file's results merged on the host (its merge sweep's winner)
-  cuvs: {system: cuvs, preset: stock, cuvs_merge: host}
+  # faiss.knn_gpu with a 512 MiB temp memory stack: the fastest temp memory measured
+  faiss: {system: faiss, preset: stock, temp_mem: 536870912, gpu_events: "on",
+          gpu_memory_guard: "on"}
+  # stock cuVS brute force in a 1GiB RMM pool, each file's results merged on the host (the
+  # faster merge measured).
+  cuvs: {system: cuvs, preset: stock, cuvs_merge: host, cuvs_rmm_pool: 1GiB, gpu_events: "on",
+         gpu_memory_guard: "on"}
 # legs write <this>/<run id>/<tag>
 novabf_output: ${WRITE}
 # e2e: the cold first nova-bf process (Triton + CUDA JIT caches cleared, no
 # warmup), through the same nova-bf leg path (NOVA_BF_DEVICE=cuda, stock).
 e2e:
   system: novabf
+  keep_cache: false    # caches cleared before the cold run
   # ties ordered by the corpus `id` field, so the cold run is reproducible however the files
   # are listed or split; only its scores are compared with round 1 (hits are named by id)
   tiebreak: {mode: id, field: id}
 protocol: {rounds: 3}                       # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
 # the node's data prep (bench launch runs it before env/paper_run.sh): the `queries` step.
 prep:
   queries:
