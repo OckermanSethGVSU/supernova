@@ -299,7 +299,15 @@ def kernel_usage(
         "fused_rowmax_kernel": twopass.fuse_usage(),
         "sparse_posting_kernel": _sparse_posting_usage(),
         "per_query_mask": _pq_mask_usage(),
+        "text_bits_kernel": _text_bits_usage(),
     }
+
+
+def _text_bits_usage() -> dict:
+    """The per-query text filter bits kernel (`NOVA_BF_NO_TEXT_BITS_KERNEL`)."""
+    from nova_bf import text_bits_triton
+
+    return text_bits_triton.usage()
 
 
 def _pq_mask_usage() -> dict:

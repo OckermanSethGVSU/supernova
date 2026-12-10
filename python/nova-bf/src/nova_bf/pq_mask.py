@@ -160,13 +160,18 @@ def shift_to_zero(P, bit_offset: int, n_cols: int):
 class CellBits:
     """A per-query filter mask for one slice as packed bits (`bits`, a
     `(n_queries, ceil(n_cols / 8))` uint8 tensor, row stride free, column
-    stride 1). A set bit is an allowed cell."""
+    stride 1). A set bit is an allowed cell.
 
-    __slots__ = ("bits", "n_cols")
+    `dead`, when known: a sorted int64 numpy array of query rows whose mask
+    allows none of the `n_cols` cells, found from host data (it may miss
+    some). Informational; the selections below do not carry it."""
 
-    def __init__(self, bits, n_cols: int):
+    __slots__ = ("bits", "n_cols", "dead")
+
+    def __init__(self, bits, n_cols: int, dead=None):
         self.bits = bits
         self.n_cols = int(n_cols)
+        self.dead = dead
 
     @property
     def n_rows(self) -> int:

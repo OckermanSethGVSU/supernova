@@ -281,6 +281,9 @@ class RunPlan:
     # range bounds (`has`), combining operations (`ops`), and MatchAny
     # membership strides (`memb_strides`).
     leaf_bits: list = field(default_factory=list)
+    # Whether a per-query text filter may build its packed bits with the text
+    # bits kernel (`nova_bf.text_bits_triton`).
+    text_bits: bool = False
 
 
 def _width_candidates(widths, batch: int | None, lo: int = 1, hi: int | None = None) -> list[int]:
@@ -442,6 +445,29 @@ def _leaf_items(plan: RunPlan) -> list[WarmItem]:
                     grid, args, kw = pm.leaf_bits_call(kind, arr, q, out, n_q, n, w,
                                                        acc, op)
                     items.append(WarmItem("pq-leaf-bits", pm._leaf_bits, grid, args, kw))
+    return items
+
+
+def _text_bits_items(plan: RunPlan) -> list[WarmItem]:
+    """The text bits kernels (combine and gather): one version each per
+    single or windowed launch, since they specialize on no runtime value."""
+    from nova_bf import text_bits_triton as tb
+    if tb._text_bits is None or tb._gather_bits is None or not plan.text_bits:
+        return []
+    torch = _torch()
+    i64, i32, u8 = torch.int64, torch.int32, torch.uint8
+    items = []
+    for accum in (False, True):
+        grid, args, kw = tb.text_bits_call(
+            SpecTensor(u8, (3, 16)), 0, 16, SpecTensor(i64, (2, 1)),
+            SpecTensor(i64, (2, 1)), SpecTensor(i64, (2,)), SpecTensor(i64, (4,)),
+            SpecTensor(i32, (3,)), SpecTensor(i32, (4,)), 4, SpecTensor(u8, (4, 2)),
+            2, 0, 16, 0, 0, 2, accum=accum)
+        items.append(WarmItem("text-bits", tb._text_bits, grid, args, kw))
+        grid, args, kw = tb.gather_bits_call(
+            SpecTensor(u8, (3, 16)), 0, 16, SpecTensor(i32, (3,)), 3,
+            SpecTensor(i32, (16,)), 16, SpecTensor(u8, (3, 2)), 0, 0, 2, accum=accum)
+        items.append(WarmItem("text-bits-gather", tb._gather_bits, grid, args, kw))
     return items
 
 
@@ -664,6 +690,7 @@ def _mv_items(plan: RunPlan) -> list[WarmItem]:
 
 ITEM_SOURCES: list[Callable[[RunPlan], list[WarmItem]]] = [
     _topk_items, _fold_items, _twopass_items, _sparse_items, _mv_items, _leaf_items,
+    _text_bits_items,
 ]
 
 

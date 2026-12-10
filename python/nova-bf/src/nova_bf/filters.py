@@ -287,14 +287,15 @@ class TextPart:
     """
 
     __slots__ = ("parts", "n_rows", "and_idx", "or_idx", "combo_group",
-                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev")
+                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev", "_host")
 
     ONES = 0
     ZERO = 1
 
     def __init__(self, parts: np.ndarray, n_rows: int, and_idx: np.ndarray,
                  or_idx: np.ndarray, combo_group: np.ndarray,
-                 combo_of_query: np.ndarray, _parts_dev: dict | None = None):
+                 combo_of_query: np.ndarray, _parts_dev: dict | None = None,
+                 _host: dict | None = None):
         nb = (n_rows + 7) // 8
         if parts.ndim != 2 or parts.dtype != np.uint8 or parts.shape[1] != nb:
             raise ValueError(
@@ -341,6 +342,9 @@ class TextPart:
         # shared with every narrowing of this mask (they share `parts`), so the
         # table is uploaded only once.
         self._parts_dev = {} if _parts_dev is None else _parts_dev
+        # Host-side summaries of `parts` (`block_any`), shared with every
+        # narrowing like `_parts_dev`, and kept when device copies are released.
+        self._host = {} if _host is None else _host
 
     # -- PackedRowMask-compatible surface -----------------------------------
 
@@ -372,7 +376,8 @@ class TextPart:
         if cq.ndim != 1:
             raise ValueError("TextPart query indexing must keep one query axis")
         return TextPart(self.parts, self.n_rows, self.and_idx, self.or_idx,
-                            self.combo_group, cq, _parts_dev=self._parts_dev)
+                            self.combo_group, cq, _parts_dev=self._parts_dev,
+                            _host=self._host)
 
     def any(self) -> bool:
         """True if some query may allow some row (from the union: exact for
@@ -484,6 +489,18 @@ class TextPart:
                 out[-1] &= _tail_mask(self.n_rows)
         self._union = out
         return out
+
+    def block_any(self) -> np.ndarray:
+        """Per block of `parts` bytes and part, whether the part has a set bit
+        there (`text_bits_triton.block_any`), computed once and shared with every
+        narrowing. The text bits kernels use it to find, without a device
+        sync, the parts with no set bit in a slice."""
+        got = self._host.get("block_any")
+        if got is None:
+            from nova_bf import text_bits_triton
+
+            got = self._host["block_any"] = text_bits_triton.block_any(self.parts)
+        return got
 
     def union_rows(self) -> np.ndarray:
         """Return a Boolean mask of rows that may match at least one query."""

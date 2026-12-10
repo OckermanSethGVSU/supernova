@@ -675,7 +675,7 @@ def _clear_switches(monkeypatch):
     for var in ("NOVA_BF_NO_PRUNE", "NOVA_BF_NO_FOLD_KERNEL",
                 "NOVA_BF_NO_TOPK_KERNEL", "NOVA_BF_NO_TWOPASS",
                 "NOVA_BF_NO_FUSED_ROWMAX", "NOVA_BF_NO_SPARSE_POSTING",
-                "NOVA_BF_PQ_MASK"):
+                "NOVA_BF_PQ_MASK", "NOVA_BF_NO_TEXT_BITS_KERNEL"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -685,7 +685,8 @@ def test_kernel_usage_reports_the_resolved_switches(monkeypatch):
     assert {k: v["permitted"] for k, v in got.items()} == {
         "prune": True, "fold_kernel": True, "topk_kernel": True,
         "twopass": True, "fused_rowmax_kernel": True,
-        "sparse_posting_kernel": True, "per_query_mask": True}
+        "sparse_posting_kernel": True, "per_query_mask": True,
+        "text_bits_kernel": True}
 
     monkeypatch.setenv("NOVA_BF_NO_PRUNE", "1")
     monkeypatch.setenv("NOVA_BF_NO_FOLD_KERNEL", "1")
@@ -693,7 +694,8 @@ def test_kernel_usage_reports_the_resolved_switches(monkeypatch):
     assert {k: v["permitted"] for k, v in got.items()} == {
         "prune": False, "fold_kernel": False, "topk_kernel": True,
         "twopass": True, "fused_rowmax_kernel": True,
-        "sparse_posting_kernel": True, "per_query_mask": True}
+        "sparse_posting_kernel": True, "per_query_mask": True,
+        "text_bits_kernel": True}
 
     # `""` is unset-shaped and must not read as "disabled"
     monkeypatch.setenv("NOVA_BF_NO_PRUNE", "")
@@ -1064,7 +1066,7 @@ def test_kernel_usage_counters_actually_MOVE_in_a_real_run(tmp_path):
     kernels = doc["params"]["kernels"]
     assert set(kernels) == {"prune", "fold_kernel", "topk_kernel",
                             "fused_rowmax_kernel", "sparse_posting_kernel",
-                            "twopass", "per_query_mask"}, kernels
+                            "twopass", "per_query_mask", "text_bits_kernel"}, kernels
     base = {"permitted", "launches", "unavailable"}
     for name, entry in kernels.items():
         assert base <= set(entry), (name, entry)
@@ -1076,6 +1078,11 @@ def test_kernel_usage_counters_actually_MOVE_in_a_real_run(tmp_path):
         "live_query_slice_rows", "query_slice_rows", "live_fraction",
         "by_search"}, kernels["prune"]
     assert set(kernels["fold_kernel"]) == base, kernels["fold_kernel"]
+    # the text bits kernels also count the (query, slice) pairs they built,
+    # found dead, and zero-filled without a launch
+    assert set(kernels["text_bits_kernel"]) == base | {
+        "slices", "declines", "query_slices", "dead_query_slices",
+        "zero_filled_query_slices"}, kernels["text_bits_kernel"]
     # topk also counts launches compiled with the threshold-select fast path,
     # and launches that read a per-query filter as packed bits
     assert set(kernels["topk_kernel"]) == base | {

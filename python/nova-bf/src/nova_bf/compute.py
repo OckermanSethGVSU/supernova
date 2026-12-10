@@ -47,7 +47,7 @@ from nova_bf import manifest as run_manifest
 from nova_bf import mv_fp16
 from nova_bf import profiling
 from nova_bf import thresholds as _thresholds
-from nova_bf import pq_mask, topk_triton
+from nova_bf import pq_mask, text_bits_triton, topk_triton
 from nova_bf import twopass
 from nova_bf.config import BruteForceConfig, Filter, FilterCondition, SearchSpec
 from nova_bf.filters import (
@@ -3100,8 +3100,14 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
 
 def _combo_bits_device(cm: "TextPart", true_rows, device):
     """`_combo_mask_device` as packed bits (`pq_mask.CellBits`), or None if no
-    rows match. The shared combinations are aligned to bit 0 first (one small
-    shift over the distinct combinations), then gathered per query."""
+    rows match. Built by the text bits kernel (`nova_bf.text_bits_triton`)
+    where it can run; otherwise the shared combinations are aligned to bit 0
+    (one small shift over the distinct combinations), then gathered per
+    query. Both give the same bytes."""
+    if text_bits_triton.kernel_ok(device):
+        got = _combo_bits_kernel(cm, true_rows, device)
+        if got is not _KERNEL_DECLINED:
+            return got
     got = _combo_packed_device(cm, true_rows, device)
     if got is None:
         return None
@@ -3117,18 +3123,12 @@ def _combo_packed_device(cm: "TextPart", true_rows, device):
     (decided from host-side data, without a device sync)."""
     import torch
 
-    n_p, nb = cm.parts.shape
-    if cm.n_queries == 0 or nb == 0:
+    n = _combo_rows_live(cm, true_rows)
+    if n is None:
         return None
-    # Skip slices with no matching rows, using the host-side union to avoid GPU sync.
-    host_union = cm.union_packed()
+    n_p, nb = cm.parts.shape
     if isinstance(true_rows, slice):
         r0, r1 = true_rows.start, true_rows.stop
-        n = r1 - r0
-        if n <= 0:
-            return None
-        if not _packed_slice_any(host_union[None, :], r0, n):
-            return None
         b0, b1 = r0 >> 3, (r1 + 7) >> 3
         w = _resident_entry(cm, device).width
         k0, k1 = b0 // w, (b1 - 1) // w
@@ -3149,11 +3149,6 @@ def _combo_packed_device(cm: "TextPart", true_rows, device):
         filters_mod._count("device_builds")
         return R, cm.device_index(R.device)[3], r0 & 7, n
     sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
-    if not (host_union[true_rows >> 3] & sel).any():
-        return None
-    n = len(true_rows)
-    if n == 0:
-        return None     # nothing selected: same as the packed path
     # Gather each selected row's byte from every part on the device, keep only
     # the row's own bit, then repack to bits so the combine runs at bit width.
     # Done in chunks of rows (multiples of 8, so each chunk packs into whole
@@ -3175,6 +3170,183 @@ def _combo_packed_device(cm: "TextPart", true_rows, device):
     filters_mod._count("device_builds")
     del P
     return R, cm.device_index(R.device)[3], 0, n
+
+
+def _combo_rows_live(cm: "TextPart", true_rows):
+    """The number of selected rows `n`, or None when no query can allow any of
+    them, decided from host-side data (the row union) without a device sync."""
+    n_p, nb = cm.parts.shape
+    if cm.n_queries == 0 or nb == 0:
+        return None
+    host_union = cm.union_packed()
+    if isinstance(true_rows, slice):
+        r0, r1 = true_rows.start, true_rows.stop
+        n = r1 - r0
+        if n <= 0:
+            return None
+        if not _packed_slice_any(host_union[None, :], r0, n):
+            return None
+        return n
+    sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
+    if not (host_union[true_rows >> 3] & sel).any():
+        return None
+    n = len(true_rows)
+    if n == 0:
+        return None     # nothing selected: same as the packed path
+    return n
+
+
+# `_combo_bits_kernel` could not build this slice; take the torch chain.
+_KERNEL_DECLINED = object()
+
+
+def _text_bits_launch(fn, *a, **kw):
+    """One text bits kernel launch: the number of launches made, or None when
+    it failed (the kernels are then switched off for the process and the
+    caller takes the torch chain). Out-of-memory errors propagate.
+
+    Only errors raised by the launch call itself are caught: compilation,
+    argument binding, and launch errors the driver reports synchronously.
+    A fault while the kernel runs on the device is reported asynchronously,
+    at a later synchronizing call outside this guard, and is not caught."""
+    try:
+        return fn(*a, **kw)
+    except Exception as exc:
+        from nova_bf.tiebreak import _is_oom
+
+        if _is_oom(exc):
+            raise
+        text_bits_triton.disable(exc)
+        text_bits_triton.decline("failed")
+        return None
+
+
+def _combo_bits_kernel(cm: "TextPart", true_rows, device):
+    """Build per-query text masks using Triton, matching PyTorch output
+    including padding bits.
+
+    Host-side checks skip empty parts and all-zero combinations without
+    device synchronization. `dead` identifies queries known to match no
+    rows in the slice.
+
+    Contiguous slices require one combine launch per resident window.
+    Indexed slices gather and pack selected bits before combining them.
+
+    Returns `CellBits`, None if no rows match, or `_KERNEL_DECLINED`
+    when the slice requires fallback to PyTorch.
+    """
+    import torch
+
+    tb = text_bits_triton
+    n = _combo_rows_live(cm, true_rows)
+    if n is None:
+        return None
+    parts = cm.parts
+    n_p, nb = parts.shape
+    w_out = (n + 7) >> 3
+    if not tb.grid_fits(w_out):
+        tb.decline("grid")
+        return _KERNEL_DECLINED
+    if 8 * nb > tb.MAX_RUNTIME_INT or cm.n_queries > tb.MAX_RUNTIME_INT:
+        tb.decline("size")
+        return _KERNEL_DECLINED
+    blk = cm.block_any()
+    is_slice = isinstance(true_rows, slice)
+    if is_slice:
+        r0, r1 = true_rows.start, true_rows.stop
+        b0, b1 = r0 >> 3, (r1 + 7) >> 3
+        # The output's bits are rows r0 .. cover - 1: the slice, then (padding
+        # bits) the rows after it up to the end of its last source byte.
+        cover = min(r0 + 8 * w_out, 8 * b1)
+        live_real = tb.slice_part_live(parts, blk, r0, r1)
+        live = live_real | tb.slice_part_live(parts, blk, r1, cover)
+    else:
+        rows_np = np.ascontiguousarray(true_rows, dtype=np.int64)
+        live = live_real = tb.rows_part_live(parts, blk, rows_np)
+    c_live = tb.combo_liveness(live, cm.or_idx, cm.combo_group, cm.and_idx)
+    c_real = c_live if live_real is live else tb.combo_liveness(
+        live_real, cm.or_idx, cm.combo_group, cm.and_idx)
+    cq_np = cm.combo_of_query
+    qlist = np.flatnonzero(c_live[cq_np])
+    dead = np.flatnonzero(~c_real[cq_np])
+    n_q, n_live = cm.n_queries, len(qlist)
+    used = (tb.used_parts(live, cm.or_idx, cm.combo_group, cm.and_idx, c_live)
+            if not is_slice and n_live else np.zeros(0, dtype=np.int64))
+
+    ent = _resident_entry(cm, device)
+    W = ent.width
+    dev = ent.buf.device
+    or_t, group_t, and_t, cq_t = cm.device_index(dev)
+    # One upload per slice: part liveness, the live queries, and for a row
+    # list the parts to gather and the rows.
+    pieces = [live.astype(np.int32), qlist.astype(np.int32), used.astype(np.int32)]
+    if not is_slice:
+        pieces.append(rows_np.astype(np.int32))
+    host = np.concatenate(pieces)
+    up = torch.from_numpy(host).to(dev, non_blocking=True)
+    o1, o2, o3 = n_p, n_p + n_live, n_p + n_live + len(used)
+    plive_t, qlist_t, used_t = up[:o1], up[o1:o2], up[o2:o3]
+    zero_fill = n_live < n_q
+    launches = 0
+
+    if is_slice:
+        # Window k holds source byte columns [k W, (k + 1) W); output byte j
+        # reads source bytes b0 + j and b0 + j + 1.
+        plan = [(k, max(0, k * W - b0 - 1), min(w_out, (k + 1) * W - b0))
+                for k in range(b0 // W, (b1 - 1) // W + 1)]
+        accum = len(plan) > 1
+        out = (torch.zeros if accum or zero_fill else torch.empty)(
+            (n_q, w_out), dtype=torch.uint8, device=dev)
+        if n_live:
+            for k, j_lo, j_hi in plan:
+                win = _resident_window(cm, device, k)
+                got = _text_bits_launch(
+                    tb.launch_combine, win, k * W, k * W + int(win.shape[1]),
+                    and_t, or_t, group_t, cq_t, plive_t, qlist_t, n_live, out, w_out,
+                    b0, b1, r0 & 7, j_lo, j_hi, accum=accum)
+                if got is None:
+                    return _KERNEL_DECLINED
+                launches += got
+    else:
+        rows_t = up[o3:]
+        out = (torch.zeros if zero_fill else torch.empty)(
+            (n_q, w_out), dtype=torch.uint8, device=dev)
+        # The packed gather table holds a row per part (only the referenced
+        # ones are written or read), so it is built in chunks of output bytes
+        # that keep it within the byte budget.
+        chunk = max(1, _COMBINE_CHUNK_ROWS_BYTES // max(1, n_p))
+        for j0 in range(0, w_out if n_live else 0, chunk):
+            j1 = min(w_out, j0 + chunk)
+            i0, i1 = 8 * j0, min(n, 8 * j1)
+            if W >= nb:
+                wplan = [(0, j0, j1)]
+            else:
+                # Only the output bytes holding a row of window k need its launch.
+                ks = (rows_np[i0:i1] >> 3) // W
+                wplan = []
+                for k in np.unique(ks).tolist():
+                    pos = np.flatnonzero(ks == k) + i0
+                    wplan.append((k, int(pos[0]) >> 3, (int(pos[-1]) >> 3) + 1))
+            accum = len(wplan) > 1
+            P = (torch.zeros if accum else torch.empty)(
+                (n_p, j1 - j0), dtype=torch.uint8, device=dev)
+            for k, j_lo, j_hi in wplan:
+                win = _resident_window(cm, device, k)
+                got = _text_bits_launch(
+                    tb.launch_gather, win, k * W, k * W + int(win.shape[1]), used_t,
+                    len(used), rows_t, n, P, j0, j_lo, j_hi, accum=accum)
+                if got is None:
+                    return _KERNEL_DECLINED
+                launches += got
+            got = _text_bits_launch(
+                tb.launch_combine, P, j0, j1, and_t, or_t, group_t, cq_t, plive_t,
+                qlist_t, n_live, out, w_out, 0, w_out, 0, j0, j1, accum=False)
+            if got is None:
+                return _KERNEL_DECLINED
+            launches += got
+    filters_mod._count("device_builds")
+    tb.note_slice(launches, n_q, len(dead), n_q - n_live)
+    return pq_mask.CellBits(out, n, dead=dead)
 
 
 # Byte budget of one row chunk of the compacted gather (n_parts x rows bytes).
@@ -8210,6 +8382,12 @@ def _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
     if pq != "packed":
         return
     use_combo = filters_mod.combo_enabled()
+    # A per-query text condition builds a lazy text mask, whose packed bits
+    # the text bits kernel builds.
+    plan.text_bits = use_combo and text_bits_triton.kernel_ok(device) and any(
+        _is_per_query(s.filter) and any(c.match_text_from_query is not None
+                                        for c in s.filter.all_conditions())
+        for s in specs)
     if filter_n_q is None:
         filter_n_q = {f: (n_q if r is None else len(r)) for f, r in _union_rows_by_key(
             [s.filter for s in specs], spec_rows, n_q).items()}
@@ -8309,6 +8487,7 @@ def run_compute(
     # Check NOVA_BF_PQ_MASK before any setup, and start its usage record.
     pq_mask.configured()
     pq_mask.reset_usage()
+    text_bits_triton.reset_usage()
     from nova_bf import sparse_posting_triton as _sp
     _sp.reset()
     from nova_bf import precompile as _precompile
@@ -9543,6 +9722,12 @@ def run_compute(
                     sem.release()
             return release
 
+        # Whether packed text masks will be built by the text bits kernels
+        # (CUDA, kernels on, packed per-query masks): only then is the per-file
+        # part summary they read worth computing ahead.
+        warm_text_blocks = (text_bits_triton.kernel_ok(device)
+                            and pq_mask.mode(device) == "packed")
+
         def _build_file(state: list, release_uncompacted=None) -> None:
             # The filter-build stage for one read file: filters, leaf arrays,
             # batches and compaction, then the hand-off to the consumer. `state`
@@ -9598,6 +9783,10 @@ def run_compute(
                 if isinstance(mask, FilterPlan):
                     for part in mask.masks():
                         part.union_packed()
+                        # and the per-block summary the text bits kernels
+                        # use to skip empty parts per slice, when they will run
+                        if warm_text_blocks:
+                            part.block_any()
                 keeps[f] = mask
 
             # GPU-eligible filters share/deduplicate corpus leaf arrays.
