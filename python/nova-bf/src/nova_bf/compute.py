@@ -49,6 +49,7 @@ from nova_bf import profiling
 from nova_bf import thresholds as _thresholds
 from nova_bf import pq_mask, text_bits_triton, topk_triton
 from nova_bf import twopass
+from nova_bf import file_skip
 from nova_bf.config import BruteForceConfig, Filter, FilterCondition, SearchSpec
 from nova_bf.filters import (
     TextPart,
@@ -1555,6 +1556,8 @@ def _reset_prune_instrumentation() -> None:
 
 # Track how many query/slice rows survive pruning, overall and per search.
 # `live` stays on-device and is read back once per file; `rows` is host-known.
+# A group compacted by the file-level skip contributes its scored (live)
+# query rows only, so `rows` is the compacted count, not the full height.
 _LIVE_STATS: dict[int, dict] = {}
 
 
@@ -3868,6 +3871,19 @@ _TP_UNSET = object()
 _TP_OUT_DTYPE = _TP_UNSET
 
 
+def _tp_hint_key(g) -> tuple:
+    """The `_TP_LIVE_HINT` entry of a two-pass group. A group compacted by
+    the file-level skip keeps its own entry, so its live fractions (taken
+    over its live queries) do not bias the full group's."""
+    return g.get("hint_key", g["key"])
+
+
+def _tp_hint_rows(g, n_full: int) -> int:
+    """The query rows a two-pass group's live fraction is taken over: the
+    rows its members select (padding rows of a compacted group excluded)."""
+    return int(g.get("hint_rows", n_full))
+
+
 def _tp_cert_key(g, sl, device) -> tuple:
     """The execution configuration a slice's pass one is certified for."""
     Q = g["Q"]
@@ -4028,7 +4044,7 @@ def _twopass_launch(tp_groups, sl, device, step):
     st = twopass._STATS
     out = {}
     for score_key, g in tp_groups.items():
-        hint = _TP_LIVE_HINT.get(g["key"])
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
         if hint is None and force:
             hint = 0.0
         if hint is None or hint > thresh:
@@ -4172,7 +4188,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
         # Left in `launched` once consumed (consumption is idempotent), so an
         # exception anywhere below still has the caller release it.
         pre = launched.get(score_key) if launched else None
-        hint = _TP_LIVE_HINT.get(g["key"])
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
         if hint is None and force:
             # Verification runs engage before the hint exists; see
             # twopass.force_engage(). Strictly more work, never fewer guards.
@@ -4419,7 +4435,8 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
         if use_tiles:
             n_pairs_full = int(tile_live.numel())
             if not pass_one_oom:
-                _TP_LIVE_HINT[g["key"]] = n_pairs / max(1, n_pairs_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_pairs / max(
+                    1, n_pairs_full // max(1, n_full) * _tp_hint_rows(g, n_full))
             if n_pairs > twopass.TILE_CROSSOVER * n_pairs_full:
                 # Slice-mode GEMM is cheaper beyond the tile crossover.
                 twopass._STATS["tiles_crossover_bails"] += 1
@@ -4435,10 +4452,10 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             if not pass_one_oom:
                 # The row-level decision stood in for the tile one (OOM);
                 # the hint stays a fraction, now an over-estimate.
-                _TP_LIVE_HINT[g["key"]] = n_live / max(1, n_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_live / max(1, _tp_hint_rows(g, n_full))
         else:
             if not pass_one_oom:
-                _TP_LIVE_HINT[g["key"]] = n_live / max(1, n_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_live / max(1, _tp_hint_rows(g, n_full))
 
         if not use_tiles:
             M = _pass_two_height(n_live, n_full)
@@ -5361,7 +5378,7 @@ def _tp_all_engage(tp_groups) -> bool:
     force = twopass.force_engage()
     total = 0.0
     for g in tp_groups.values():
-        hint = _TP_LIVE_HINT.get(g["key"])
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
         if hint is None and force:
             hint = 0.0
         if hint is None or hint > thresh:
@@ -5420,6 +5437,7 @@ def _process_batch_group(
     spec_thr_ext: list | None = None,
     slice_filters=None,
     pq_mode: str | None = None,
+    group_config: "_GroupConfig | None" = None,
 ) -> float:
     """Process one vector-type batch, sharing work across search members.
 
@@ -5432,6 +5450,11 @@ def _process_batch_group(
     is used; otherwise the plain `select(m, rows, true_rows, cache)` callable,
     which returns no per-query cell masks. `pq_mode` is the run's per-query
     mask path (`pq_mask.mode`), required with `slice_filters`.
+
+    `group_config` is set for a group compacted by the file-level skip
+    (`_compact_group`): the shared-Gram decision and the two-pass groups are
+    then those of the full group, so a compacted call only takes paths the
+    full group takes (and the setup phase planned).
     """
     if (select is None) == (slice_filters is None):
         raise ValueError("pass exactly one of `select` and `slice_filters`")
@@ -5469,7 +5492,8 @@ def _process_batch_group(
     # prunes with its own pass one and never reads the shared Gram (see
     # `_twopass_groups`, `_note_share_gram`).
     if isinstance(batch, DenseCorpusBatch):
-        batch.share_gram = len({specs[m].metric for m in member_idxs}) > 1
+        batch.share_gram = (len({specs[m].metric for m in member_idxs}) > 1
+                            if group_config is None else group_config.share_gram)
 
     # Which members READ each score matrix.
     score_groups = _score_groups(member_idxs, specs, spec_cos_scale)
@@ -5507,9 +5531,14 @@ def _process_batch_group(
     # Otherwise, one-pass groups already require the full Gram, so pruning
     # the others would add work without avoiding that computation.
     share_gram = bool(getattr(batch, "share_gram", False))
-    gram_refusal = _share_gram_refusal(share_gram, tp_groups, score_groups)
-    if gram_refusal is not None:
-        tp_groups = {}
+    if group_config is None:
+        gram_refusal = _share_gram_refusal(share_gram, tp_groups, score_groups)
+        if gram_refusal is not None:
+            tp_groups = {}
+    else:
+        gram_refusal = group_config.gram_refusal
+        tp_groups = {k: g for k, g in tp_groups.items() if k in group_config.tp_keys}
+        group_config.mark_hints(tp_groups, spec_qsel)
 
     # Block-max sub-block skipping in the sparse posting kernel.
     skip_readers = _sparse_skip_readers(batch, member_idxs, specs, spec_qsel,
@@ -5959,9 +5988,9 @@ def _process_batch_group(
                     for mi, lv in lives:
                         qsel = spec_qsel[mi]
                         union[slice(None) if qsel is None else qsel] |= lv
-                    _TP_LIVE_HINT[g["key"]] = (
+                    _TP_LIVE_HINT[_tp_hint_key(g)] = (
                         int(union.sum(dtype=torch.int64).item())
-                        / max(1, n_full * n_tiles))
+                        / max(1, _tp_hint_rows(g, n_full) * n_tiles))
                     continue
 
                 union = torch.zeros(n_full, dtype=torch.bool, device=device)
@@ -5972,8 +6001,9 @@ def _process_batch_group(
                         union |= flat
                     else:
                         union[qsel] |= flat
-                _TP_LIVE_HINT[g["key"]] = (
-                    int(union.sum(dtype=torch.int64).item()) / max(1, n_full))
+                _TP_LIVE_HINT[_tp_hint_key(g)] = (
+                    int(union.sum(dtype=torch.int64).item())
+                    / max(1, _tp_hint_rows(g, n_full)))
             tp_probe[0] = False
 
     use_double_buffer = (
@@ -6932,6 +6962,7 @@ def _process_shared_batch(
     two_pass: bool = True,
     mv_prune=None,
     spec_thr_ext: list | None = None,
+    group_config: "_GroupConfig | None" = None,
 ) -> float:
     """Process one shared corpus batch for all searches of a vector type.
 
@@ -7086,7 +7117,292 @@ def _process_shared_batch(
         spec_cos_scale=spec_cos_scale,
         spec_thr_ext=spec_thr_ext,
         pq_mode=pq,
+        group_config=group_config,
     )
+
+
+# ---------------------------------------------------------------------------
+# File-level dead-query skip (see `nova_bf.file_skip`)
+# ---------------------------------------------------------------------------
+
+def _selector_rows(sel, n: int) -> np.ndarray:
+    """The row positions a query selector (`spec_qsel` / `spec_qrows`: None,
+    a slice or an index tensor) picks, as host int64, for an `n`-row member."""
+    if sel is None:
+        return np.arange(n, dtype=np.int64)
+    if isinstance(sel, slice):
+        start = 0 if sel.start is None else int(sel.start)
+        return np.arange(start, start + n, dtype=np.int64)
+    return sel.detach().cpu().numpy().astype(np.int64, copy=False)
+
+
+def _file_live(f, pm, leaf_arrays: dict, states: dict, vocab_sizes: dict, n_fq: int,
+               gpu_eligible: bool, summaries: dict) -> np.ndarray | None:
+    """Superset of filter `f`'s queries (in its mask rows) with a passing row
+    in this file, or None when no condition narrows it. `pm` is the file's
+    `keeps[f]`; `summaries` caches per-condition summaries across filters."""
+    if isinstance(pm, FilterPlan):
+        if pm.n_queries != n_fq:
+            return None
+        must = pm.struct_must
+        # The should group narrows only when it is made of per-query
+        # structured conditions alone; text or static members make it "maybe".
+        should = (pm.struct_should
+                  if pm.should_applies and pm.should_text is None and pm.static_or is None
+                  else None)
+    elif gpu_eligible:
+        must, should = f.must, (f.should or None)
+    else:
+        return None
+    for c in (*must, *(should or ())):
+        if c not in summaries and c in leaf_arrays:
+            st = states.get(c)
+            size = vocab_sizes.get(c) if st is None or st.vocab_size is None else st.vocab_size
+            if c.match_from_query is not None and size is None:
+                continue                    # vocabulary unknown: "maybe"
+            summaries[c] = file_skip.summarize(c, leaf_arrays[c], size)
+    return file_skip.filter_live(must, should, summaries, states, n_fq)
+
+
+class _Compaction:
+    """One vector-type group's state gathered down to its live queries: the
+    lists passed to `_process_shared_batch` in place of the run's own, and
+    the per-member state rows to write back."""
+
+    __slots__ = ("members", "Q", "q_norms", "spec_Q", "spec_q_norms", "top_key",
+                 "top_enc", "thr", "thr_ext", "cos_scale", "qsel", "qrows", "keeps",
+                 "query_gpu_by_filter", "filter_n_q", "live_idx", "height", "config")
+
+    def scatter(self, spec_top_key, spec_top_enc, spec_thr) -> None:
+        """Write the compacted members' state back into the run's state, at
+        the rows they were gathered from. Other rows are untouched."""
+        for m, li in self.live_idx.items():
+            spec_top_key[m].index_copy_(0, li, self.top_key[m])
+            spec_top_enc[m].index_copy_(0, li, self.top_enc[m])
+            spec_thr[m].index_copy_(0, li, self.thr[m])
+
+    def release(self) -> None:
+        """Drop the per-file query caches built for the compacted matrix."""
+        twopass.forget_query(self.Q)
+        for qn in self.q_norms:
+            _ROW_SCALE.pop(id(qn), None)
+
+
+_ALL_DEAD = "all_dead"
+
+
+def _plan_copy(pm: FilterPlan, n_queries: int) -> FilterPlan:
+    """`pm` with a different query height; every other field is shared."""
+    out = object.__new__(FilterPlan)
+    for name in FilterPlan.__slots__:
+        setattr(out, name, getattr(pm, name))
+    out._n_queries = int(n_queries)
+    return out
+
+
+class _GroupConfig:
+    """The execution configuration of a full (uncompacted) dense group,
+    imposed on its compacted call: whether the metrics share one Gram, which
+    score groups run in two passes, and why two-pass is off when the shared
+    Gram refused it."""
+
+    __slots__ = ("share_gram", "tp_keys", "gram_refusal")
+
+    def __init__(self, share_gram: bool, tp_keys: frozenset, gram_refusal: str | None):
+        self.share_gram = share_gram
+        self.tp_keys = tp_keys
+        self.gram_refusal = gram_refusal
+
+    def mark_hints(self, tp_groups: dict, spec_qsel: list) -> None:
+        """Give the compacted two-pass groups their own live-fraction hint
+        entries, taken over the rows their members select."""
+        for g in tp_groups.values():
+            cover = np.zeros(int(g["Q"].shape[0]), dtype=bool)
+            for m in g["members"]:
+                q = spec_qsel[m]
+                cover[slice(None) if q is None else q] = True
+            g["hint_key"] = (*g["key"], "file_skip")
+            g["hint_rows"] = int(cover.sum())
+
+
+def _full_group_config(member_idxs, specs, spec_Q, spec_q_norms, spec_qsel,
+                       spec_cos_scale, device, two_pass: bool) -> _GroupConfig:
+    """What `_process_batch_group` decides for the full group: the shared-Gram
+    flag and the two-pass score groups left after the shared-Gram refusal."""
+    groups = _score_groups(member_idxs, specs, spec_cos_scale)
+    prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+    tp = _twopass_group_plan(groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
+                             two_pass=two_pass)
+    share_gram = len({specs[m].metric for m in member_idxs}) > 1
+    refusal = _share_gram_refusal(share_gram, tp, groups)
+    return _GroupConfig(share_gram, frozenset(() if refusal is not None else tp),
+                        refusal)
+
+
+def _compact_group(member_idxs, specs, file_live: dict, qsel_np: list, qrows_np: list,
+                   spec_Q, spec_q_norms, spec_top_key, spec_top_enc, spec_thr,
+                   spec_thr_ext, spec_cos_scale, spec_qsel, spec_qrows, keeps,
+                   query_gpu_by_filter, filter_n_q, filter_is_gpu_eligible, device,
+                   cut: float, two_pass: bool = True):
+    """Determine whether to skip or compact a dense query group for this file.
+
+    Returns None to score the group unchanged, `_ALL_DEAD` if no queries
+    can match, or a `_Compaction` containing the live query rows.
+
+    Compaction retains the union of live rows, pads to a bucketed height,
+    and excludes members with no live queries. Padding rows are never
+    selected by any member.
+
+    Preserves the group's shared-Gram and two-pass settings. Compaction
+    is skipped for Euclidean scoring or when it would prevent an existing
+    two-pass group from using two-pass scoring.
+    """
+    import torch
+
+    live: dict[int, np.ndarray | None] = {}
+    total = n_live_pairs = 0
+    for m in member_idxs:
+        h = int(spec_thr[m].shape[0])
+        lv = file_live.get(specs[m].filter)
+        lm = None if lv is None else lv[qrows_np[m]]
+        live[m] = lm
+        total += h
+        n_live_pairs += h if lm is None else int(lm.sum())
+    file_skip.note_pairs(total, n_live_pairs)
+    if n_live_pairs == total:
+        file_skip.note_group("all_live")
+        return None
+    if n_live_pairs == 0:
+        file_skip.note_group("all_dead", skipped=total)
+        return _ALL_DEAD
+    if any(specs[m].metric == "euclidean" for m in member_idxs):
+        file_skip.note_group("euclidean")
+        return None
+
+    Q = spec_Q[member_idxs[0]]
+    n_full = int(Q.shape[0])
+    rows = {m: (qsel_np[m] if lm is None else qsel_np[m][lm]) for m, lm in live.items()}
+    U = np.unique(np.concatenate([r for r in rows.values()]))
+    height = file_skip.bucket_for(len(U), n_full, cut)
+    if height is None:
+        file_skip.note_group("above_cutoff")
+        return None
+
+    cp = _Compaction()
+    pad = np.concatenate([U, np.full(height - len(U), U[0], dtype=np.int64)])
+    pad_t = torch.from_numpy(pad).to(device)
+    cp.Q = Q.index_select(0, pad_t)
+    cp.height = height
+    # One compacted copy per distinct norm tensor, so members that shared one
+    # still share one (two-pass groups require it).
+    qn_map: dict[int, object] = {}
+    for m in member_idxs:
+        qn = spec_q_norms[m]
+        if qn is not None and id(qn) not in qn_map:
+            qn_map[id(qn)] = qn.index_select(0, pad_t)
+    cp.q_norms = list(qn_map.values())
+
+    cp.spec_Q = list(spec_Q)
+    cp.spec_q_norms = list(spec_q_norms)
+    cp.qsel = list(spec_qsel)
+    cp.members = [m for m in member_idxs if live[m] is None or live[m].any()]
+    for m in cp.members:
+        cp.spec_Q[m] = cp.Q
+        qn = spec_q_norms[m]
+        cp.spec_q_norms[m] = None if qn is None else qn_map[id(qn)]
+        # Always a selector (never None): the scoring loop maps a member's
+        # filter rows only when it has one.
+        cp.qsel[m] = _row_selector(np.searchsorted(U, rows[m]).astype(np.int64), device)
+
+    # The full group's configuration, and whether the compacted call can keep
+    # its two-pass groups. Two-pass eligibility is taken from the full group
+    # only: a compacted call may never gain it.
+    cp.config = _full_group_config(member_idxs, specs, spec_Q, spec_q_norms, spec_qsel,
+                                   spec_cos_scale, device, two_pass)
+    if cp.config.tp_keys:
+        groups = _score_groups(cp.members, specs, spec_cos_scale)
+        prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+        tp = _twopass_group_plan(groups, cp.spec_Q, cp.spec_q_norms, cp.qsel, device,
+                                 prune, two_pass=two_pass)
+        if not (cp.config.tp_keys & set(groups)) <= set(tp):
+            for qn in cp.q_norms:
+                _ROW_SCALE.pop(id(qn), None)
+            file_skip.note_group("two_pass_kept")
+            return None
+
+    cp.top_key, cp.top_enc, cp.thr = list(spec_top_key), list(spec_top_enc), list(spec_thr)
+    cp.thr_ext = list(spec_thr_ext) if spec_thr_ext is not None else None
+    cp.cos_scale, cp.qrows = list(spec_cos_scale), list(spec_qrows)
+    cp.keeps = dict(keeps)
+    cp.query_gpu_by_filter = dict(query_gpu_by_filter)
+    cp.filter_n_q = dict(filter_n_q)
+    cp.live_idx = {}
+
+    for m in cp.members:
+        lm = live[m]
+        # A member without a verdict and without mask rows would keep an
+        # unmapped mask under its new selector. It cannot get here: such a
+        # member reads every query row (its selector is None too), so the
+        # union above is the full height and `bucket_for` declined.
+        assert lm is not None or spec_qrows[m] is not None, (
+            f"search {specs[m].name!r}: compacted without a verdict or mask rows")
+        h = int(spec_thr[m].shape[0])
+        li_np = np.arange(h, dtype=np.int64) if lm is None else np.nonzero(lm)[0]
+        li = torch.from_numpy(li_np).to(device)
+        cp.live_idx[m] = li
+        cp.top_key[m] = spec_top_key[m].index_select(0, li)
+        cp.top_enc[m] = spec_top_enc[m].index_select(0, li)
+        cp.thr[m] = spec_thr[m].index_select(0, li)
+        if cp.thr_ext is not None and spec_thr_ext[m] is not None:
+            cp.thr_ext[m] = spec_thr_ext[m].index_select(0, li)
+        if spec_cos_scale[m] is not None:
+            cp.cos_scale[m] = spec_cos_scale[m].index_select(0, li).contiguous()
+
+    # Filter masks: narrowed to the live rows where the mask is built from
+    # per-query state alone; a plan with a text part keeps its full height and
+    # its members gather their live rows from it.
+    for f in dict.fromkeys(specs[m].filter for m in cp.members):
+        if f is None or not (filter_is_gpu_eligible.get(f) or isinstance(keeps.get(f), FilterPlan)):
+            continue
+        mems = [m for m in cp.members if specs[m].filter == f]
+        pm = keeps.get(f)
+        frows = {m: (qrows_np[m] if live[m] is None else qrows_np[m][live[m]]) for m in mems}
+        narrow = (f in query_gpu_by_filter
+                  and (not isinstance(pm, FilterPlan)
+                       or (pm.text is None and pm.should_text is None)))
+        if narrow:
+            L = np.unique(np.concatenate(list(frows.values())))
+            L_t = torch.from_numpy(L).to(device)
+            # Only the filter's own conditions: a full-height filter's dict
+            # is the run-wide one, holding every filter's conditions.
+            states = query_gpu_by_filter[f]
+            cp.query_gpu_by_filter[f] = {
+                c: _narrow_gpu_leaf_state(states[c], L_t)
+                for c in dict.fromkeys(f.all_conditions()) if c in states}
+            cp.filter_n_q[f] = int(len(L))
+            if isinstance(pm, FilterPlan):
+                cp.keeps[f] = _plan_copy(pm, len(L))
+            for m in mems:
+                pos = np.searchsorted(L, frows[m]).astype(np.int64)
+                cp.qrows[m] = _mask_rows_selector(pos, device)
+        else:
+            for m in mems:
+                cp.qrows[m] = _mask_rows_selector(frows[m], device)
+    # A uniform or unfiltered member has no mask rows to map.
+    file_skip.note_group("compacted", height, skipped=total - n_live_pairs,
+                         padded=height - len(U))
+    return cp
+
+
+def _mask_rows_selector(pos: np.ndarray, device):
+    """Mask-row selector for a compacted member: a slice when it is the
+    prefix `[0, n)` (a view that starts at row 0), else an index tensor (a
+    gathered copy, which also starts at row 0)."""
+    import torch
+
+    if len(pos) and int(pos[0]) == 0 and bool(np.all(np.diff(pos) == 1)):
+        return slice(0, len(pos))
+    return torch.from_numpy(np.ascontiguousarray(pos, dtype=np.int64)).to(device)
 
 
 def _load_query_columns(
@@ -8346,7 +8662,69 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
     plan.block_skip_elide = sbs.elides()
     _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
                   filter_n_q, gpu_query_by_filter, tp_members)
+    _file_skip_plan(plan, specs, spec_Q)
     return plan
+
+
+# Representative query heights for each way Triton specializes an integer
+# argument: the value 1, a multiple of 16, anything else.
+_HEIGHT_CLASS_REPS = (1, 16, 17)
+
+
+def _file_skip_plan(plan, specs, spec_Q) -> None:
+    """Add the kernel versions the file-level dead-query skip can launch.
+
+    A compacted dense group scores a query matrix of one of the bucketed
+    heights the run's cutoff can reach (`file_skip.usable_heights`), so
+    two-pass groups are planned at each of them (those a `slice-padded` run
+    admits; a group is never compacted below its floor). The compacted call
+    keeps the full group's shared-Gram flag and two-pass groups, so the
+    full group's score variants carry over; a group with a euclidean member
+    is never compacted. Member state, score rows and narrowed filter masks take any
+    height, so each is planned once per integer class. Compacted members read
+    freshly gathered query norms and mask rows (both start aligned, mask rows
+    at row 0) and score rows starting at row 0, or at any row when several
+    searches share the group."""
+    from nova_bf import precompile as pc
+
+    if not file_skip.enabled():
+        return
+    use_combo = filters_mod.combo_enabled()
+    dense = [m for m, s in enumerate(specs) if s.vector_type == "dense"]
+    if not any(_is_per_query(specs[m].filter)
+               and (_gpu_eligible(specs[m].filter)
+                    or (use_combo and _is_mixed(specs[m].filter)))
+               for m in dense):
+        return
+    if any(specs[m].metric == "euclidean" for m in dense):
+        return
+    Q = spec_Q[dense[0]]
+    if not hasattr(Q, "shape"):
+        return
+    buckets = file_skip.usable_heights(int(Q.shape[0]), file_skip.cutoff())
+    if not buckets:
+        return
+    tp_buckets = [b for b in buckets
+                  if not twopass.padded_mode() or twopass.padded_admits(b)]
+    several = len(dense) > 1
+    extra = []
+    for m in dense:
+        f0 = plan.searches[m]
+        pack = {(p[0], p[1], 0, True) for p in f0.pack}
+        if several:
+            pack |= {(p[0], p[1], None, True) for p in f0.pack}
+        pack = sorted(pack, key=repr)
+        bm = sorted({(*p, 0) for p in pack}, key=repr) if f0.bm_pack else []
+        for n in _HEIGHT_CLASS_REPS:
+            extra.append(pc.SearchFacts(
+                vector_type=f0.vector_type, metric=f0.metric, k=f0.k,
+                cos_scale=f0.cos_scale, n_q=n, pack=pack, bm_pack=bm))
+    plan.searches = list(plan.searches) + extra
+    plan.tp_groups = list(plan.tp_groups) + [
+        {**g, "rows": int(b)} for g in plan.tp_groups for b in tp_buckets]
+    plan.leaf_bits = list(plan.leaf_bits) + [
+        {**e, "n_q": n} for e in plan.leaf_bits if e["vt"] == "dense"
+        for n in _HEIGHT_CLASS_REPS]
 
 
 def _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
@@ -8488,6 +8866,10 @@ def run_compute(
     pq_mask.configured()
     pq_mask.reset_usage()
     text_bits_triton.reset_usage()
+    # File-level dead-query skip knobs (`nova_bf.file_skip`), checked up front.
+    fskip_on = file_skip.enabled()
+    fskip_cut = file_skip.cutoff()
+    file_skip.reset(fskip_on, fskip_cut if fskip_on else None)
     from nova_bf import sparse_posting_triton as _sp
     _sp.reset()
     from nova_bf import precompile as _precompile
@@ -9376,6 +9758,31 @@ def run_compute(
             n_q,
         )
 
+    # Host-side filter state and member query-row mappings for file-level
+    # skipping of dense queries. Copy only each filter's own conditions,
+    # sharing host copies across filters with the same state.
+    fskip_states: dict[Filter, dict] = {}
+    if fskip_on:
+        host_by_state: dict[int, file_skip.HostLeafState] = {}
+        for f in distinct_filters:
+            if (f is None or not filter_is_per_query[f] or f not in gpu_query_by_filter
+                    or not any(s.filter == f and s.vector_type == "dense" for s in specs)):
+                continue
+            states = gpu_query_by_filter[f]
+            fskip_states[f] = {}
+            for c in dict.fromkeys(f.all_conditions()):
+                if c not in states:
+                    continue
+                st = states[c]
+                if id(st) not in host_by_state:
+                    host_by_state[id(st)] = file_skip.HostLeafState(st)
+                fskip_states[f][c] = host_by_state[id(st)]
+    fskip_vocab = {c: len(v) for c, v in gpu_vocabs.items()}
+    fskip_qsel_np = [
+        _selector_rows(spec_qsel[m], int(spec_thr[m].shape[0])) for m in range(len(specs))]
+    fskip_qrows_np = [
+        _selector_rows(spec_qrows[m], int(spec_thr[m].shape[0])) for m in range(len(specs))]
+
     vt_spec_idxs: dict[str, list[int]] = {vt: [] for vt in vts_needed}
     for i, s in enumerate(specs):
         vt_spec_idxs[s.vector_type].append(i)
@@ -9818,6 +10225,19 @@ def run_compute(
                         union = _row_union_from_gpu_leaves(f, leaf_arrays, query_filter_vals, n_rows)
                         keeps[f] = union if union is not None else np.ones(n_rows, dtype=bool)
 
+            # File-level dead-query skip: which of each filter's queries could
+            # match some row of this file, from the leaf arrays just built (no
+            # extra reads; the file is read and decoded the same either way).
+            file_live: dict = {}
+            if fskip_states:
+                summaries: dict = {}
+                for f, states in fskip_states.items():
+                    lv = _file_live(f, keeps.get(f), leaf_arrays, states, fskip_vocab,
+                                    filter_n_q[f], filter_is_gpu_eligible[f], summaries)
+                    if lv is not None:
+                        file_live[f] = lv
+                summaries = None
+
             # Drop raw table references before compaction/next-file blocking.
             table = masks = mask = None
 
@@ -9875,9 +10295,9 @@ def run_compute(
             t2 = time.perf_counter()
 
             fq.put((gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays,
-                    n_rows, rsec, t2 - t1))
+                    n_rows, rsec, t2 - t1, file_live))
             arrs = batches = batch_orig_rows = raw_stats = None
-            keeps = leaf_arrays = ids = b = union = None
+            keeps = leaf_arrays = ids = b = union = file_live = None
 
         gates = _ReadGates(io_workers, rd.read_ahead)
         readers_lock = Lock()
@@ -10094,8 +10514,8 @@ def run_compute(
                 w0 = time.perf_counter()
                 # In file order; the file's window permit goes back, so a reader
                 # may start another.
-                gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows, rsec, fsec = sr.take(
-                    want_gidx)
+                (gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows,
+                 rsec, fsec, file_live) = sr.take(want_gidx)
                 io_wait += time.perf_counter() - w0
                 read_secs += rsec
                 filter_secs += fsec
@@ -10151,10 +10571,34 @@ def run_compute(
                         if coalesce_rows[vt] >= vt_batch_size[vt]:
                             gpu_secs += _flush_coalesce_group(vt)
                     else:
+                        # File-level dead-query skip: score only the queries
+                        # that can match this file (see `_compact_group`).
+                        cp = None
+                        if (file_live and vt == "dense"
+                                and isinstance(batches[vt], DenseCorpusBatch)
+                                and batches[vt].n_rows
+                                and any(specs[m].filter in file_live
+                                        for m in vt_spec_idxs[vt])):
+                            cp = _compact_group(
+                                vt_spec_idxs[vt], specs, file_live, fskip_qsel_np,
+                                fskip_qrows_np, spec_Q, spec_q_norms, spec_top_key,
+                                spec_top_enc, spec_thr, spec_thr_ext, spec_cos_scale,
+                                spec_qsel, spec_qrows, keeps, gpu_query_by_filter,
+                                filter_n_q, filter_is_gpu_eligible, device, fskip_cut,
+                                two_pass=cfg.params.two_pass == "auto")
+                        if cp is _ALL_DEAD:
+                            continue
+                        g = cp
                         gpu_secs += _process_shared_batch(
-                            batches[vt], vt_spec_idxs[vt], specs, spec_Q, spec_q_norms,
-                            spec_top_key, spec_top_enc, spec_thr,
-                            keeps, filter_is_per_query, filter_is_gpu_eligible, leaf_gpu, gpu_query_by_filter,
+                            batches[vt], vt_spec_idxs[vt] if g is None else g.members,
+                            specs, spec_Q if g is None else g.spec_Q,
+                            spec_q_norms if g is None else g.spec_q_norms,
+                            spec_top_key if g is None else g.top_key,
+                            spec_top_enc if g is None else g.top_enc,
+                            spec_thr if g is None else g.thr,
+                            keeps if g is None else g.keeps,
+                            filter_is_per_query, filter_is_gpu_eligible, leaf_gpu,
+                            gpu_query_by_filter if g is None else g.query_gpu_by_filter,
                             filter_share_count, vt_batch_size[vt], gidx, device, orig_rows=batch_orig_rows[vt],
                             ordinal_base=ordinal_base,
                             ordinal_row_ids=(
@@ -10164,8 +10608,10 @@ def run_compute(
                                     else file_ordinals[batch_orig_rows[vt]]
                                 )
                             ),
-                            spec_qsel=spec_qsel, spec_qrows=spec_qrows,
-                            filter_n_q=filter_n_q, spec_cos_scale=spec_cos_scale,
+                            spec_qsel=spec_qsel if g is None else g.qsel,
+                            spec_qrows=spec_qrows if g is None else g.qrows,
+                            filter_n_q=filter_n_q if g is None else g.filter_n_q,
+                            spec_cos_scale=spec_cos_scale if g is None else g.cos_scale,
                             multivector_budget_elements=(
                                 mv_budget_elements
                                 if vt == "multivector"
@@ -10179,8 +10625,13 @@ def run_compute(
                             two_pass=cfg.params.two_pass == "auto",
                             mv_prune=(
                                 mv_prune if vt == "multivector" else None),
-                            spec_thr_ext=spec_thr_ext,
+                            spec_thr_ext=spec_thr_ext if g is None else g.thr_ext,
+                            group_config=None if g is None else g.config,
                         )
+                        if g is not None:
+                            g.scatter(spec_top_key, spec_top_enc, spec_thr)
+                            g.release()
+                            g = cp = None
 
                 # This file's slices are all enqueued: return its lazy masks'
                 # resident `parts` buffers to the pool and drop their index
@@ -10869,6 +11320,14 @@ def run_compute(
         # Per-query text combine: lazy `TextPart` combined on the device
         # (permitted unless NOVA_BF_NO_GPU_COMBO) and what actually ran.
         "text_filter_combine": {**filters_mod.combo_usage(), "permitted": use_combo},
+        # File-level dead-query skip (NOVA_BF_FILE_SKIP). `pairs_total` counts
+        # the (query, file) pairs of dense, non-coalesced groups that got a
+        # verdict; `pairs_live` those that could match; `pairs_skipped` those
+        # actually left unscored (a group left whole scores its dead pairs
+        # too); `rows_padded` the padding rows compacted matrices scored. Per
+        # file and vector type: whether the group was compacted (with its
+        # padded height), skipped as all dead, or left whole and why.
+        "file_skip": file_skip.usage(),
         # Snapshot exchange statistics to avoid concurrent updates during serialization.
         "threshold_exchange_stats": dict(thr_exchange_stats),
 
@@ -10880,7 +11339,8 @@ def run_compute(
         # What actually RAN, not what the kill switches permitted.
         "kernels": run_manifest.kernel_usage(
             _PRUNE_APPLIED["count"],
-            # Keyed by SEARCH NAME, not member index
+            # Keyed by SEARCH NAME, not member index. Rows of a group compacted
+            # by the file-level skip count its live queries only.
             {specs[m].name: st for m, st in live_fractions().items()},
             two_pass_policy=cfg.params.two_pass,
         ),

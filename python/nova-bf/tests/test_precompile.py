@@ -1283,6 +1283,9 @@ def test_per_query_mask_plan_without_scan_state_covers_every_case(monkeypatch):
     from nova_bf.config import Filter, FilterCondition, RangeFromQuery
 
     monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
+    # The base plan only: the file-level skip's compacted heights are pinned
+    # in test_file_skip_heights_are_planned.
+    monkeypatch.setenv("NOVA_BF_FILE_SKIP", "0")
     f = Filter(must=[FilterCondition(field="t", match_from_query="q")],
                must_not=[FilterCondition(field="s", range_from_query=RangeFromQuery(gt="lo"))])
     specs = [_spec("dot", filt=f), _spec("dot", filt=f)]
@@ -1399,6 +1402,8 @@ def test_plan_from_config_uses_the_files_query_count(tmp_path, monkeypatch):
     for k in _PQ_ENV:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
+    # The base plan only (see test_file_skip_heights_are_planned).
+    monkeypatch.setenv("NOVA_BF_FILE_SKIP", "0")
     rng = np.random.default_rng(0)
     n = 40
     qpath = tmp_path / "q.parquet"
@@ -1430,3 +1435,56 @@ def test_plan_from_config_uses_the_files_query_count(tmp_path, monkeypatch):
     assert [s.n_q for s in plan.searches] == [40, 16]
     assert [e["n_q"] for e in plan.leaf_bits] == [40]
     assert any(it.label == "pq-leaf-bits" for it in pc.plan_items(plan))
+
+
+def test_file_skip_heights_are_planned(monkeypatch):
+    """The file-level dead-query skip scores dense groups at bucketed query
+    heights and member / mask heights of any integer class: the plan adds a
+    two-pass group per bucket, search variants for each height class with
+    row-0 views (and any-row views when several searches share the group),
+    and condition-kernel entries per height class. Off, the plan is
+    unchanged."""
+    from nova_bf import file_skip
+    from nova_bf.compute import _precompile_plan
+    from nova_bf.config import Filter, FilterCondition, RangeFromQuery
+
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    f = Filter(must=[FilterCondition(field="s", range_from_query=RangeFromQuery(gt="lo"))])
+    specs = [_spec("dot", filt=f)]
+    Q = torch.zeros(40, 8)
+
+    def plan(on):
+        monkeypatch.setenv("NOVA_BF_FILE_SKIP", "1" if on else "0")
+        return _precompile_plan(specs, [Q], [None], 40, {"dense": 64},
+                                cfg=_cfg(), device=CPU, mv_docs_per_slice=None,
+                                spec_q_norms=[None], spec_qsel=[None],
+                                spec_cos_scale=[None], spec_thr=None)
+
+    off, on = plan(False), plan(True)
+    assert [s.n_q for s in off.searches] == [40]
+    assert [s.n_q for s in on.searches] == [40, 1, 16, 17]
+    assert all((p[2], p[3]) == (0, True) for s in on.searches[1:] for p in s.pack)
+    assert all(p[4] == 0 for s in on.searches[1:] for p in s.bm_pack)
+    assert on.searches[1].bm_pack
+    assert off.tp_groups, "fixture: the group must be two-pass eligible"
+    rows = sorted(g["rows"] for g in on.tp_groups)
+    assert rows == sorted([40] + file_skip.bucket_heights(40)) == [16, 32, 40]
+    assert sorted(e["n_q"] for e in on.leaf_bits) == [1, 16, 17, 40]
+    assert len(pc.plan_items(on)) > len(pc.plan_items(off))
+    # only the heights the cutoff can reach (here 16: at most 12 live rows)
+    monkeypatch.setenv("NOVA_BF_FILE_SKIP_CUTOFF", "0.3")
+    assert sorted(g["rows"] for g in plan(True).tp_groups) == [16, 40]
+    monkeypatch.delenv("NOVA_BF_FILE_SKIP_CUTOFF")
+    # `slice-padded`: no two-pass height below its floor (never compacted to)
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(tp, "PADDED_MIN_QUERY_ROWS", 20)
+    assert sorted(g["rows"] for g in plan(True).tp_groups) == [32, 40]
+    monkeypatch.delenv("NOVA_BF_TWOPASS_RESCORE")
+    # a group with a euclidean member is never compacted: nothing added
+    specs[:] = [_spec("dot", filt=f), _spec("euclidean", filt=f)]
+    off2 = _precompile_plan(specs, [Q, Q], [None, None], 40, {"dense": 64}, cfg=_cfg(),
+                            device=CPU, mv_docs_per_slice=None, spec_q_norms=[None, None],
+                            spec_qsel=[None, None], spec_cos_scale=[None, None],
+                            spec_thr=None)
+    assert [s.n_q for s in off2.searches] == [40, 40]

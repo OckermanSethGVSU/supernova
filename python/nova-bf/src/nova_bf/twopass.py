@@ -2167,6 +2167,15 @@ def reset() -> None:
     _CERTIFIED = None
     _CERTIFIED_KEYS.clear()
 
+def forget_query(Q) -> None:
+    """Drop the cached query-side state built for query matrix `Q`. For a
+    matrix that lives for one corpus file only (the file-level dead-query
+    skip's compacted batch), so its half copy and norms do not stay resident
+    until evicted."""
+    for key in [k for k, v in _QCACHE.items() if v["Q"] is Q]:
+        del _QCACHE[key]
+
+
 def qcache_key(Q, row_scale=None) -> tuple:
     """`_QCACHE`'s key for one query-side state (see `query_side`)."""
     return (id(Q), id(row_scale))
