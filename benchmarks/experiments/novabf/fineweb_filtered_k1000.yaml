@@ -1,6 +1,6 @@
-# nova-bf: exact top-1000 cosine search over FineWeb, restricted by a filter. Three searches:
+# nova-bf: exact top-1000 cosine search over FineWeb, restricted by a filter. Four searches:
 # text_per_query and structured_per_query give each query its own text or structured filter;
-# structured_fixed uses one filter for every query. A leg runs one of them.
+# structured_fixed and structured_fixed50 use one filter for every query. A leg runs one of them.
 corpus:
   path: data/corpus
   dense_column: dense_embedding
@@ -55,6 +55,25 @@ searches:
         - {field: dump, match: [CC-MAIN-2013-48, CC-MAIN-2014-23, CC-MAIN-2014-49, CC-MAIN-2015-22,
                                 CC-MAIN-2015-48, CC-MAIN-2016-22, CC-MAIN-2016-50, CC-MAIN-2017-17,
                                 CC-MAIN-2017-43, CC-MAIN-2018-09]}
+  - name: structured_fixed50
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [structured]}
+    # Dumps: the 38 dumps of the first 101 files in name (chronological) order, dropping every 
+    # fifth starting with the first, which keeps 30; 77 of the 101 files are live. 
+    # language_score >= 0.93 then passes 50,757,359 of 100,032,238 rows.
+    filter:
+      must:
+        - {field: language_score, range: {gte: 0.93}}
+        - {field: dump, match: [CC-MAIN-2013-48, CC-MAIN-2014-15, CC-MAIN-2014-23, CC-MAIN-2014-35,
+                                CC-MAIN-2014-42, CC-MAIN-2014-49, CC-MAIN-2015-06, CC-MAIN-2015-11,
+                                CC-MAIN-2015-22, CC-MAIN-2015-27, CC-MAIN-2015-32, CC-MAIN-2015-40,
+                                CC-MAIN-2016-07, CC-MAIN-2016-18, CC-MAIN-2016-22, CC-MAIN-2016-30,
+                                CC-MAIN-2016-44, CC-MAIN-2016-50, CC-MAIN-2017-04, CC-MAIN-2017-09,
+                                CC-MAIN-2017-17, CC-MAIN-2017-22, CC-MAIN-2017-26, CC-MAIN-2017-30,
+                                CC-MAIN-2017-39, CC-MAIN-2017-43, CC-MAIN-2017-47, CC-MAIN-2017-51,
+                                CC-MAIN-2018-09, CC-MAIN-2018-13]}
 params:
   io_workers: ${NOVABF_IO_WORKERS}                  # files_in_flight of the search's io
   rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}    # gets of the search's io (512)
