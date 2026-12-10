@@ -1,15 +1,21 @@
-"""The data steps of an experiment's `prep:` section.
+"""Data preparation steps defined in an experiment's `prep:` section.
 
-Local steps (prep.stage), run by `bench launch` on this machine into the stage:
-  copy              copy the source file
-  filtered_queries  copy the queries without the given columns
+Local steps (prep.stage), run by `bench launch`:
+  copy              copy a source file into the stage
+  filtered_queries  copy queries, dropping specified columns
 
-Node steps, emitted as bash lines that the task runs before the job command:
-  queries           dense: a bench/prep script splits queries and ground truth
+Node steps, run before the job command:
+  queries           split dense queries and ground truth
   queries_src       copy a queries file to queries.path
-  textscan          filtered: build the staged nova_textscan, always (part of the build step)
+  textscan          build the staged nova_textscan (always part of the build)
 
-Every value comes from the YAML; this file keeps only the shape of each step.
+Cold-node launches (--no-prewarm --e2e-only) prepare queries locally and
+stage the resulting file. The node only links it into place, avoiding
+numpy and pyarrow imports before the cold run. Query values remain the
+same, but Parquet bytes may differ because preparation uses the launcher's
+Python environment. The file's SHA256 is recorded in launch.json.
+
+All step parameters come from the YAML.
 """
 
 from __future__ import annotations
@@ -79,6 +85,111 @@ def textscan_lines(exp: dict) -> list[str]:
         return [f'( . $W/env/activate.sh && python -m pip install -q --no-deps --force-reinstall '
                 f'./nova_textscan ) >> {RES}/textscan.log 2>&1 || {{ log "FAIL textscan (textscan.log)"; exit 1; }}']
     return []
+
+
+# ---------------------------------------------------------------------------------------------
+# the node's queries step, run on this machine for a cold-node launch
+# ---------------------------------------------------------------------------------------------
+PREPARED = "data/prepared"   # in the stage; a data/ dir, so it is not part of the code hash
+
+
+def has_node_queries_step(exp: dict) -> bool:
+    """True when node_prep would run a Python queries step on the node."""
+    pr = exp.get("prep") or {}
+    return bool(pr.get("queries") or pr.get("queries_src"))
+
+
+def _node_path(p: str) -> str:
+    """A node path as a bash word: ~/x as "$HOME/x", a relative path under the stage ($W)."""
+    if p.startswith("~/"):
+        return '"$HOME/' + p[2:] + '"'
+    return shlex.quote(p) if os.path.isabs(p) else '"$W/' + p + '"'
+
+
+LOCAL_QUERIES_TIMEOUT_S = 3600   # a queries step reads one queries file; an hour means stuck
+
+
+def local_queries(exp: dict, stage: str, dry_run: bool) -> dict | None:
+    """Run the experiment's queries step here, into the stage, as node_prep would run it on the
+    node: the same script with the same arguments (its output dir, the directory of
+    queries.path, becomes the stage's PREPARED dir; a prep.stage path becomes its staged copy),
+    or the same copy of prep.queries_src. Only the file the run reads (queries.path) is kept in
+    the stage; every output's sha256 is recorded. None when the experiment has no such step.
+    It runs under this (the launcher's) Python, so the values match a node-side run but the
+    parquet bytes may not. PrepError on any failure (the caller removes the partial launch).
+    dry_run: nothing is run, the record says what would be."""
+    import subprocess
+    import sys
+    pr = exp.get("prep") or {}
+    if not has_node_queries_step(exp):
+        return None
+    qpath = exp["queries"]["path"]
+    want = os.path.basename(qpath)
+    out_dir = os.path.join(stage, PREPARED)
+    rec = {"ran": "locally, at launch (bench launch: cold-node mode)", "ships": f"{PREPARED}/{want}",
+           "links_to": qpath}
+    if pr.get("queries"):
+        q = pr["queries"]
+        staged = {d["path"] for d in pr.get("stage") or []}
+        node_out = os.path.dirname(qpath)
+        args = [out_dir if x == node_out else os.path.join(stage, x) if x in staged
+                else paths.expand(x) for x in q["args"]]
+        rec.update(script=q["script"], args=list(q["args"]))
+        cmd = [sys.executable, os.path.join(stage, q["script"]), *args]
+    else:
+        rec.update(copy_of=pr["queries_src"])
+        cmd = None
+    if dry_run:
+        rec["dry_run"] = "WOULD run it (dry run: nothing run, nothing shipped)"
+        return rec
+    os.makedirs(out_dir, exist_ok=True)
+    if cmd is not None:
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=LOCAL_QUERIES_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise PrepError(f"local queries step {q['script']} did not finish within "
+                            f"{LOCAL_QUERIES_TIMEOUT_S} s (killed)") from None
+        except OSError as exc:
+            raise PrepError(f"local queries step {q['script']}: {exc}") from None
+        if p.returncode != 0:
+            raise PrepError(f"local queries step {q['script']} exit {p.returncode}: "
+                            f"{paths.mask(p.stderr[-1500:])}")
+        rec["stdout"] = paths.mask(p.stdout[-2000:])
+    else:
+        import pyarrow.fs as pafs
+        try:
+            fs, src = pafs.FileSystem.from_uri(paths.expand(pr["queries_src"]))
+            with fs.open_input_stream(src) as i, open(os.path.join(out_dir, want), "wb") as o:
+                shutil.copyfileobj(i, o, 1 << 24)
+        except (OSError, ValueError) as exc:
+            raise PrepError(f"local copy of prep.queries_src: {paths.mask(str(exc))[-500:]}") from None
+    outs = {}
+    for name in sorted(os.listdir(out_dir)):
+        f = os.path.join(out_dir, name)
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for b in iter(lambda: fh.read(1 << 22), b""):
+                h.update(b)
+        outs[name] = {"sha256": h.hexdigest(), "bytes": os.path.getsize(f)}
+        if name != want:   # not read by the run: recorded, not shipped
+            os.remove(f)
+    if want not in outs:
+        raise PrepError(f"local queries step wrote no {want} (queries.path {qpath}): {sorted(outs)}")
+    rec.update(outputs=outs, sha256=outs[want]["sha256"])
+    return rec
+
+
+def local_queries_node_lines(exp: dict) -> list[str]:
+    """The node's queries step for a cold-node launch: link the shipped file into place
+    (no Python, the file itself is not read)."""
+    if not has_node_queries_step(exp):
+        return []
+    qpath = exp["queries"]["path"]
+    want = os.path.basename(qpath)
+    dst = _node_path(qpath)
+    return ['log "STEP queries: prepared at launch (cold-node mode), linked into place"',
+            f'mkdir -p "$(dirname {dst})" && ln -sfn "$W/{PREPARED}/{want}" {dst} '
+            f'|| {{ log "FAIL link the shipped queries file"; exit 1; }}']
 
 
 # ---------------------------------------------------------------------------------------------

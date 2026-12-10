@@ -11,6 +11,16 @@ recorded.
 Results are matched to their launch ID to avoid collecting stale runs.
 
 --dry-run stages code and generates launch files without starting a node.
+
+Cold-node e2e measurement: `--no-prewarm --e2e-only --cluster <new name>` runs only the cold
+e2e leg on a fresh node whose disk was not prewarmed; the cluster must not exist yet. Nothing
+heavy reads the paper env's libraries before the leg. Some of the paper env's Python does run
+first and so warms libpython, the stdlib and PyYAML: the pip install of the staged code, bench
+run and the leg's own wrapper (bench leg). But no engine, numpy, pyarrow, boto3 or CUDA library
+is loaded: the queries step runs here at launch and its output ships in the stage; the
+environment check (env/check.py imports every engine) and the code / stack hashes run after the
+job (env/paper_run.sh --check-after, bench run --env-check after). A failed check still fails
+the job.
 --no-wait launches without waiting; --sync retrieves results later.
 
 Several launches may share one cluster (--cluster C): SkyPilot queues their jobs, and each job
@@ -35,6 +45,7 @@ import io as _io
 
 from bench import experiment as experiment_mod
 from bench import paths as private_paths
+from bench import timing
 from bench.prep import steps as prep
 from bench.prep.steps import RES
 
@@ -152,6 +163,35 @@ def prewarm_lines() -> list[str]:
             'log "prewarm $(( $(date +%s) - t0 ))s"']
 
 
+def no_prewarm_lines() -> list[str]:
+    """What the run block logs in place of prewarm_lines() under --no-prewarm: the first reads
+    of the paper env's libraries are left cold on purpose (a cold-node measurement)."""
+    return ['log "STEP prewarm SKIPPED on purpose (--no-prewarm): the paper env\'s shared libraries '
+            'are first read by the job itself, from the lazily restored volume"']
+
+
+def before_the_job(exp: dict, job: str, prewarm: bool, check_after: bool) -> list[str]:
+    """What the run block does on the node before the job command, for launch.json."""
+    out = ["build: pip install --no-deps of the staged nova-bf, rust_fetch (cargo build) and "
+           "bench into the paper env" + (" + nova_textscan" if exp["modality"] == "filtered" else "")]
+    out.append("prewarm: read every shared library of the paper env" if prewarm
+               else "prewarm: skipped (--no-prewarm)")
+    if job != "tune" or tune_reads_queries(exp):
+        if check_after and prep.has_node_queries_step(exp):
+            out.append("queries: prepared at launch, only linked into place on the node")
+        elif prep.has_node_queries_step(exp):
+            out.append("queries: the experiment's queries step (Python) on the node")
+    out.append("env/paper_run.sh: activate.sh, GPU state (nvidia-smi)" + (
+        "; env/check.py and the code / stack hashes after the job" if check_after
+        else ", env/check.py, code / stack hashes"))
+    if check_after:
+        out.append("bench run: parse the experiment (PyYAML), note the node's uptime and what "
+                   "~/res and ~/stages hold; no engine, numpy, pyarrow or boto3 import")
+        out.append("bench leg (the e2e leg's wrapper): other GPU processes (nvidia-smi), the "
+                   "kernel caches cleared, then nova-bf's engine starts")
+    return out
+
+
 LAUNCH_ID_RE = re.compile(r"\d{8}T\d{6}Z_(?:[0-9a-f]{7,40}|nogit)-[0-9a-f]{6}")   # new_launch_id()'s
 
 
@@ -175,20 +215,53 @@ def remote_run_log(launch_id: str) -> str:
 
 
 def run_line(exp_rel: str, job: str, sets: list[str], launch_id: str,
-             job_args: list[str] = ()) -> str:
+             job_args: list[str] = (), check_after: bool = False, prewarm: bool = True) -> str:
     """Build the benchmark command using the launch-specific staged directory.
 
     Pass the launch ID through the CLI for manifest tracking and result sync,
     keeping it out of the execution environment.
+
+    check_after: the environment check runs after the job instead of before it, in
+    paper_run.sh (--check-after) and in bench run (--env-check after): the cold-node mode.
+    prewarm false (--no-prewarm): bench run is told the node's disk was not prewarmed
+    (--prewarm no), which its manifest records. A prewarmed launch's line carries neither.
     """
     setargs = "".join(f" --set {shlex.quote(a)}" for a in sets)
     w = remote_stage(launch_id)
     cmd = job if job in ("sweep", "tune") else "run"
+    pr_flags = " --check-after" if check_after else ""
+    env_flag = " --env-check after" if check_after else ""
+    pre_flag = " --prewarm no" if not prewarm and cmd == "run" else ""
     # Append tune arguments last since they may contain `--`.
     extra = "".join(f" {shlex.quote(x)}" for x in job_args)
-    return (f"cd {w} && bash env/paper_run.sh --run-dir {RES}/paper_run_$(date -u +%Y%m%dT%H%M%SZ) "
-            f"python -m bench {cmd} {exp_rel} --launch-id {launch_id} --results {RES}{setargs}{extra} "
-            f"2>&1 | tee {remote_run_log(launch_id)}")
+    return (f"cd {w} && bash env/paper_run.sh --run-dir {RES}/paper_run_$(date -u +%Y%m%dT%H%M%SZ)"
+            f"{pr_flags} python -m bench {cmd} {exp_rel} --launch-id {launch_id} --results {RES}"
+            f"{env_flag}{setargs}{pre_flag}{extra} 2>&1 | tee {remote_run_log(launch_id)}")
+
+
+def fresh_cluster_check(cluster: str | None, dry_run: bool, runner=subprocess.run) -> str:
+    """The cold-node mode measures a node's first boot, so it needs a cluster of its own that
+    does not exist yet: an explicit --cluster that `sky status <cluster>` does not list in any
+    state (a stopped node kept its disk's warm blocks). Raises LaunchError otherwise; returns
+    what was checked, for launch.json. A dry run names the check without asking SkyPilot."""
+    if not cluster:
+        raise LaunchError("--no-prewarm --e2e-only (a cold-node measurement) needs --cluster "
+                          "<a new cluster name>: the node must be a fresh one, never a reused one")
+    if dry_run:
+        return f"not checked (dry run): `sky status {cluster}` must not list it"
+    try:
+        p = runner(["sky", "status", cluster], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LaunchError(f"could not check that cluster {cluster} is new (`sky status {cluster}`: "
+                          f"{type(exc).__name__}: {exc})") from None
+    if p.returncode != 0:
+        raise LaunchError(f"could not check that cluster {cluster} is new (`sky status {cluster}` "
+                          f"exit {p.returncode}: {(p.stderr or p.stdout)[-300:].strip()})")
+    if any(line.split()[:1] == [cluster] for line in p.stdout.splitlines()):
+        raise LaunchError(f"cluster {cluster} already exists (`sky status {cluster}` lists it): a "
+                          "cold-node measurement needs a fresh node; pick a new --cluster name "
+                          f"(or `sky down {cluster}` first)")
+    return f"`sky status {cluster}` listed no such cluster at launch"
 
 
 def tune_reads_queries(exp: dict) -> bool:
@@ -198,19 +271,26 @@ def tune_reads_queries(exp: dict) -> bool:
 
 
 def run_block(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str,
-              job_args: list[str] = ()) -> str:
-    """The task's `run:` script: setup, build, prewarm, node prep, then the job command
-    between markers. Everything runs from this launch's own stage on the node ($W)."""
+              job_args: list[str] = (), prewarm: bool = True, check_after: bool = False) -> str:
+    """The task's `run:` script: setup, build, prewarm (unless ``prewarm`` is false), node prep,
+    then the job command between markers. Everything runs from this launch's own stage on the
+    node ($W). With ``check_after`` (the cold-node e2e mode) the queries were prepared at launch
+    and the node only links them into place (prep.local_queries)."""
+    if job == "tune" and not tune_reads_queries(exp):
+        node_prep = []   # a tune reads the corpus only: no queries to prepare
+    elif check_after:
+        node_prep = prep.local_queries_node_lines(exp)
+    else:
+        node_prep = prep.node_prep(exp)
     L = ["set -uo pipefail",
          f"W={remote_stage(launch_id)}; mkdir -p {RES} ~/data; cd $W",
          f'log() {{ echo "[$(date -u +%FT%TZ)] $*" | tee -a {RES}/progress.log; }}',
          PATHS_LINE,
          *build_lines(exp),
-         *prewarm_lines(),
-         # a tune reads the corpus only: no queries to prepare (but a filtered tune's)
-         *([] if job == "tune" and not tune_reads_queries(exp) else prep.node_prep(exp)),
+         *(prewarm_lines() if prewarm else no_prewarm_lines()),
+         *node_prep,
          RUN_BEGIN,
-         run_line(exp_rel, job, sets, launch_id, job_args),
+         run_line(exp_rel, job, sets, launch_id, job_args, check_after, prewarm),
          RUN_END]
     return "\n".join(L) + "\n"
 
@@ -225,7 +305,7 @@ def extract_run_line(task_yaml_text: str) -> str:
 
 
 def task(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str, stage: str,
-         job_args: list[str] = ()) -> dict:
+         job_args: list[str] = (), prewarm: bool = True, check_after: bool = False) -> dict:
     """The SkyPilot task: env/node.yaml's keys plus the name, a file mount that copies the
     local `stage` to this launch's own directory on the node, and the generated run block."""
     node = load_node()
@@ -236,7 +316,7 @@ def task(exp: dict, exp_rel: str, job: str, sets: list[str], launch_id: str, sta
         if node.get(k) is not None:
             t[k] = copy.deepcopy(node[k])
     t.setdefault("file_mounts", {})[remote_stage(launch_id)] = stage
-    t["run"] = run_block(exp, exp_rel, job, sets, launch_id, job_args)
+    t["run"] = run_block(exp, exp_rel, job, sets, launch_id, job_args, prewarm, check_after)
     return t
 
 
@@ -523,6 +603,45 @@ def run_verdict(run_dir: str) -> list[str]:
     return out
 
 
+def check_order_problems(path: str, required: bool) -> list[str]:
+    """What failed in env/paper_run.sh --check-after's record (check_order.txt at ``path``):
+    the library check after the job (check_exit not 0, or results=NOT TRUSTWORTHY) or the
+    code / stack hashing after it (hashed=FAILED). With ``required`` (a check-after launch) a
+    missing file, check_exit line or hashed line fails too: that step never ran."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return ([f"no {os.path.basename(path)} from env/paper_run.sh --check-after (the checks "
+                 "after the job never ran)"] if required else [])
+    out = []
+    exits = [x.split("=", 1)[1] for x in lines if x.startswith("check_exit=")]
+    bad_exit = [e for e in exits if e.strip() != "0"]
+    if bad_exit:
+        out.append(f"paper_run.sh: env/check.py after the job FAILED (check_exit={bad_exit[0]}; "
+                   f"{path}): the results are not trustworthy")
+    elif any(x.startswith("results=NOT TRUSTWORTHY") for x in lines):
+        out.append(f"paper_run.sh: results=NOT TRUSTWORTHY ({path})")
+    hashed = [x for x in lines if x.startswith("hashed=")]
+    if "hashed=FAILED" in hashed:
+        out.append(f"paper_run.sh: the code / stack hashes after the job FAILED ({path})")
+    if required and not exits:
+        out.append(f"paper_run.sh: the check after the job never ran ({path})")
+    if required and not hashed:
+        out.append(f"paper_run.sh: the code / stack hashes after the job never ran ({path})")
+    return out
+
+
+def paper_run_problems(run_dir: str, node_res: str, required: bool) -> list[str]:
+    """check_order_problems for the paper_run.sh dir of the job that wrote ``run_dir`` (its
+    manifest's paper.PAPER_RUN_DIR, synced under ``node_res``)."""
+    pr = ((_manifest(run_dir).get("paper") or {}).get("PAPER_RUN_DIR") or "").rstrip("/")
+    if not pr:
+        return (["the run's manifest names no paper_run.sh dir (PAPER_RUN_DIR), so its "
+                 "check_order.txt cannot be read"] if required else [])
+    return check_order_problems(os.path.join(node_res, os.path.basename(pr), "check_order.txt"),
+                                required)
+
+
 def sweep_verdict(run_dir: str) -> list[str]:
     """What failed in a synced sweep run: run_verdict's rule, plus its sweep_table.csv."""
     out = run_verdict(run_dir)
@@ -620,6 +739,9 @@ def sync(launch_dir: str, runner=subprocess.call) -> int:
     warnings = []
     for d in mine:
         problems += [f"{d}: {x}" for x in verdict(os.path.join(dest, d))]
+        # a check-after job (cold-node mode): its checks after the job are paper_run.sh's
+        problems += [f"{d}: {x}" for x in paper_run_problems(
+            os.path.join(dest, d), os.path.join(node_dir, "res"), bool(rec.get("check_after")))]
         warnings += [f"{d}: {x}" for x in notes(os.path.join(dest, d))]
     with open(os.path.join(launch_dir, "synced.json"), "w") as f:
         json.dump({"rsync": cmds, "exit": rcs, "launch_id": lid, "runs": mine,
@@ -681,6 +803,18 @@ def main(argv=None) -> int:
                     help="= --set prep.queries_src=URI (sparse / multivector: fetched to queries.path)")
     ap.add_argument("--textscan", action="store_true",
                     help="= --set prep.textscan=true (filtered: also build the staged nova_textscan)")
+    ap.add_argument("--e2e-only", action="store_true",
+                    help="= --set protocol.e2e_only=true (--job run): run only the experiment's "
+                         "cold e2e leg, no warm rounds")
+    ap.add_argument("--no-prewarm", action="store_true",
+                    help="skip the run block's prewarm step (reading the paper env's libraries "
+                         "once), so the job reads them cold; recorded in launch.json and the "
+                         "run's manifest. Cold only on a fresh node: use a new --cluster. With "
+                         "an e2e-only run (the cold-node mode, which requires a --cluster that "
+                         "does not exist yet) the queries are also prepared here and shipped, "
+                         "and the environment check and code hashes move to after the leg "
+                         "(paper_run.sh --check-after, bench run --env-check after); otherwise "
+                         "they still run first")
     ap.add_argument("--stage", default=None, help="stage dir (default <launch dir>/stage)")
     ap.add_argument("--results", default=RESULTS)
     ap.add_argument("--dry-run", action="store_true", help="write the task + file list, launch nothing")
@@ -700,6 +834,10 @@ def main(argv=None) -> int:
         a.set.append(f"prep.queries_src={a.queries_src}")
     if a.textscan:
         a.set.append("prep.textscan=true")
+    if a.e2e_only:
+        if a.job != "run":
+            ap.error("--e2e-only goes with --job run")
+        a.set.append("protocol.e2e_only=true")
     if a.tune_args is not None and a.job != "tune":
         ap.error("--tune-args goes with --job tune")
     a.job_args = shlex.split(a.tune_args or "")
@@ -726,6 +864,12 @@ def launch(a) -> int:
         if "sweep" in raw:
             raise LaunchError(f"{exp_rel}: a sweep file (launch it with --job sweep)")
         exp = experiment_mod.finish(raw, path)
+    e2e_only = timing.e2e_only(exp)
+    if e2e_only and a.job != "run":
+        raise LaunchError("protocol.e2e_only: an e2e-only run is a `--job run` launch")
+    # a cold-node e2e measurement: no check before the leg (it would read the libraries first)
+    check_after = e2e_only and a.no_prewarm
+    fresh = fresh_cluster_check(a.cluster, a.dry_run) if check_after else None
     if a.job == "tune":
         # io TODOs are what a tune measures; anything else it refuses is refused here, before
         # a node is started
@@ -789,6 +933,20 @@ def launch(a) -> int:
             else prep.data_plan(exp, srcs))
     data_lines = [f"data {d['path']}: WOULD {d['how']} {d['source']} (dry run: not copied)"
                   for d in plan] if a.dry_run else prep.stage_data(stage, plan)
+    # the cold-node mode prepares the queries here, so no queries script runs on the node
+    try:
+        local_q = prep.local_queries(exp, stage, a.dry_run) if check_after else None
+    except prep.PrepError as exc:
+        # nothing of this launch is usable: its record dir goes (with the stage, when it is
+        # inside it); a --stage elsewhere is left, and safe to delete
+        shutil.rmtree(launch_dir, ignore_errors=True)
+        left = "" if stage.startswith(launch_dir + os.sep) else (
+            f"; the stage {stage} is left as it is (safe to delete)")
+        raise prep.PrepError(f"{exc} (removed the partial launch dir {launch_dir}{left})") from None
+    if local_q and not a.dry_run:
+        data_lines.append(f"data {local_q['ships']}: prepared locally "
+                          f"({local_q.get('script') or 'copy'}) "
+                          f"sha256 {local_q['sha256']}")
     csha = code_sha(stage)
     staged = [f"staged {_utc()} commit={st['commit']} ({a.rev}) from {st['source']}",
               f"code sha256: {csha}", f"dirty: {'yes' if st['dirty'] else 'no'}",
@@ -799,7 +957,8 @@ def launch(a) -> int:
     with open(os.path.join(stage, "STAGED"), "w") as f:
         f.write(_home_masked("\n".join(staged) + "\n"))
     shutil.copy2(os.path.join(stage, "STAGED"), os.path.join(launch_dir, "STAGED"))
-    t = task(exp, exp_rel, a.job, a.set, launch_id, stage, a.job_args)
+    t = task(exp, exp_rel, a.job, a.set, launch_id, stage, a.job_args, not a.no_prewarm,
+             check_after)
     task_path = os.path.join(launch_dir, "task.yaml")
     with open(task_path, "w") as f:
         f.write(dump_task(t))
@@ -815,9 +974,21 @@ def launch(a) -> int:
            "experiment_text": open(path).read(), "sets": a.set, "job": a.job, "job_args": a.job_args, "results_dir": rel,
            "commit": st["commit"], "rev": a.rev, "dirty": st["dirty"], "dirty_paths": st["dirty_paths"],
            "allow_dirty": a.allow_dirty,
+           # false: the node's disk was not prewarmed (--no-prewarm), the job read it cold
+           "prewarm": not a.no_prewarm, "e2e_only": e2e_only,
+           # true: env/check.py ran after the job, not before (paper_run.sh --check-after)
+           "check_after": check_after,
+           # cold-node mode: the queries step, run here at launch (prep.local_queries)
+           "local_queries": local_q,
+           # cold-node mode: the cluster did not exist before this launch (sky status)
+           "fresh_cluster": fresh,
+           # what the node runs before the job command (the cold leg reads the rest first)
+           "before_the_job": before_the_job(exp, a.job, not a.no_prewarm, check_after),
            "stage_source": st["source"], "stage": stage, "remote_stage": remote_stage(launch_id),
            "code_sha": csha, "stack_sha": stack_sha(os.path.join(stage, "env", "versions.env")),
-           "node": node, "cluster": cluster, "sky_command": cmd, "run_line": run_line(exp_rel, a.job, a.set, launch_id, a.job_args),
+           "node": node, "cluster": cluster, "sky_command": cmd,
+           "run_line": run_line(exp_rel, a.job, a.set, launch_id, a.job_args, check_after,
+                                not a.no_prewarm),
            "data": plan, "prep": exp["prep"], "results_root": os.path.abspath(a.results), "dry_run": a.dry_run,
            "launch_id": launch_id, "paths": private_paths.record([exp, a.set]),
            "local_dirs": st["local_dirs"]}

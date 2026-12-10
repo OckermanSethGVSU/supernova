@@ -28,6 +28,12 @@ bench tune experiments/filtered/structured.yaml -- --variant structured_fixed:ga
 # Run an experiment on SkyPilot
 bench launch experiments/<name>.yaml
 
+# Cold first boot: only the e2e leg (needs an `e2e:` block) on a fresh node, with no disk
+# prewarm and the environment check moved to after the leg (`bench run --e2e-only` locally).
+# The cluster must not exist yet; the summary flags a node that was not fresh (other launches'
+# stages or results on it, or up for over 2 h when the leg started)
+bench launch experiments/<name>.yaml --cluster <new name> --no-prewarm --e2e-only
+
 # Verify the experimental environment
 bench check
 

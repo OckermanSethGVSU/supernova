@@ -6,6 +6,9 @@ that verification results are present and match the current run.
 
 Generates summary.csv and summary.md with timing results, errors, and
 reproducibility information. Exits with an error if any checks fail.
+
+An e2e-only run (protocol.e2e_only) has no warm rounds: no medians and no
+missing-round problems; summary.md says so and reports the e2e leg alone.
 """
 
 from __future__ import annotations
@@ -107,7 +110,9 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
     require_checks=False (`--no-checks`)."""
     if exp is None:
         exp = json.load(open(os.path.join(run_dir, "experiment.json")))
-    R = rounds or int(exp["protocol"]["rounds"])
+    e2e_only = bool((exp.get("protocol") or {}).get("e2e_only"))
+    # an e2e-only run has no warm rounds: any round leg in it is not a leg of this run
+    R = 0 if e2e_only else rounds or int(exp["protocol"]["rounds"])
     legs = load_legs(run_dir)
     problems = []
     by_key: dict = {}
@@ -131,8 +136,9 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
         key = (L.get("search"), L.get("system"))
         rnd = L.get("round")
         if key not in wanted or not isinstance(rnd, int) or not 1 <= rnd <= R:
+            has = "no warm rounds (e2e-only)" if e2e_only else f"rounds 1..{R}"
             problems.append(f"{L.get('tag')}: not a leg of this run (search {key[0]!r}, system "
-                            f"{key[1]!r}, round {rnd!r}; the experiment has rounds 1..{R}): not counted")
+                            f"{key[1]!r}, round {rnd!r}; the experiment has {has}): not counted")
             continue
         if L["tag"] != f"{key[0]}__{key[1]}__r{rnd}":   # the tag names this leg
             problems.append(f"{L['tag']}: the record says search {key[0]!r} system {key[1]!r} "
@@ -153,8 +159,8 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
         # only the first record of a (search, system, round) gets here; a later one is a
         # problem above, which also drops the stored first one
         by_key.setdefault(key, {})[int(L["round"])] = L
-    # every scheduled (search, system) must be there, every round
-    for s in exp["searches"]:
+    # every scheduled (search, system) must be there, every round (none in an e2e-only run)
+    for s in [] if e2e_only else exp["searches"]:
         for sy in s["systems"]:
             by_key.setdefault((s["name"], sy), {})
     # coverage: every timed pass covers the run's files (module docstring)
@@ -223,6 +229,7 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
     for L in e2e:
         if not L.get("ok"):
             problems.append(f"e2e {L['system']}: excluded: {'; '.join(L.get('failures') or [])}")
+    problems += env_check_after_problems(run_dir)
     checks = os.path.join(run_dir, "checks.json")
     if require_checks:
         try:
@@ -241,6 +248,35 @@ def summarize(run_dir: str, exp: dict | None = None, rounds: int | None = None,
     return rows, problems, excluded, e2e
 
 
+def env_check_after_problems(run_dir: str) -> list[str]:
+    """The cold path's own failures, read from manifest.json so a later `bench summarize` /
+    `bench verify` keeps them: an environment check moved after the legs (env_check mode
+    "after") that did not pass or never ran; a code hash taken after the legs that differs from
+    STAGED's or could not be taken (code_sha_check); a cold-node run whose node was not fresh
+    (runner.fresh_node_problems). Such results cannot be trusted."""
+    try:
+        m = json.load(open(os.path.join(run_dir, "manifest.json")))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(m, dict):
+        return []
+    out = []
+    ec = m.get("env_check") or {}
+    if isinstance(ec, dict) and ec.get("mode") == "after" and ec.get("exit") != 0:
+        what = "never ran" if ec.get("exit") is None else f"FAILED (exit {ec.get('exit')})"
+        out.append(f"env/check.py {what} after the legs (manifest.json env_check; "
+                   "logs/env_check.txt): not shown to be the pinned environment, so these "
+                   "results are not trustworthy")
+    cc = m.get("code_sha_check")
+    if isinstance(cc, dict) and cc.get("ok") is False:
+        why = cc.get("error") or (f"computed {cc.get('computed')}, STAGED {cc.get('staged')}")
+        out.append(f"the code checked after the legs does not match what was staged ({why}): the "
+                   "code that ran is not the staged code")
+    from bench import runner
+    out += runner.fresh_node_problems(m.get("cold") or {})
+    return out
+
+
 def expected_files(run_dir: str, exp: dict, expect_files: int | None = None) -> tuple:
     """(file count every timed pass must cover, where it comes from), or (None, None):
     --expect-files, else subset.files, else manifest.json's corpus listing n_files."""
@@ -257,13 +293,14 @@ def expected_files(run_dir: str, exp: dict, expect_files: int | None = None) -> 
     return None, None
 
 
-def score_error_lines(run_dir: str) -> list[str]:
+def score_error_lines(run_dir: str, sample: bool = False) -> list[str]:
     """summary.md: one line per search with each system's float64 numbers from checks.json
     (searches.<s>.systems): the largest compared gap in float32 ULPs (ulp_gaps max), and with
     the exhaustive check the largest |reported - float64| score (max_score_error) and the
     largest gap over its float32 bound (max_gap_over_bound), the evidence behind "fp32-exact
     outputs"; with the light check (reported scores against each other's) the largest gap as
-    a plain score difference (max_abs_gap)."""
+    a plain score difference (max_abs_gap). ``sample`` (e2e-only runs): each line names the
+    query sample the exhaustive check compared with float64."""
     try:
         doc = json.load(open(os.path.join(run_dir, "checks.json")))
     except (OSError, ValueError):
@@ -273,6 +310,10 @@ def score_error_lines(run_dir: str) -> list[str]:
         by = (d or {}).get("systems") or {}
         parts = []
         for nm, v in sorted(by.items()):
+            if v.get("not_checked"):   # nothing was compared: no gap numbers to show
+                parts.append(f"{nm} not compared (single system)" if len(by) == 1
+                             else f"{nm} not compared ({v['not_checked']})")
+                continue
             p = f"{nm} ulp gaps max {((v.get('ulp_gaps') or {}).get('max') or 0):.1f}"
             if v.get("max_score_error") is not None:
                 p += f", max score error {v['max_score_error']:.2e}"
@@ -282,7 +323,10 @@ def score_error_lines(run_dir: str) -> list[str]:
                 p += f", max gap / bound {v['max_gap_over_bound']:.3g}"
             parts.append(p)
         if parts:
-            out.append(f"- {s} ({d.get('check')} check): " + "; ".join(parts))
+            smp = d.get("sample") or {}
+            on = (f", float64 on {smp['queries']} of {smp['of']} queries"
+                  if sample and smp.get("queries") is not None else "")
+            out.append(f"- {s} ({d.get('check')} check{on}): " + "; ".join(parts))
     return out
 
 
@@ -396,10 +440,61 @@ def check_time_lines(run_dir: str) -> list:
     return out
 
 
+def e2e_lines(L: dict, cold_node: bool) -> list[str]:
+    """summary.md's lines for one e2e leg (timing.e2e_breakdown). A cold-node run leads with
+    the whole leg process, since its point is the imports and CUDA init from a cold disk; any
+    other run with nova-bf's run_compute, compilation included."""
+    from bench import timing
+    mt = L.get("e2e_manifest_timing") or {}
+    b = timing.e2e_breakdown(mt, L.get("timed_seconds"), L.get("process_wall_s"))
+
+    def g(k):   # "~" on a part shown as 0 that came out below 0
+        v = b.get(k)
+        return "-" if v is None else ("~" if k in b["clamped"] else "") + f"{v:.4f}"
+    lc = L.get("timed_seconds")
+    lc = "-" if lc is None else f"{lc:.4f}"
+    head = f"- {L['system']}: {'ok' if L.get('ok') else 'FAILED'}; "
+    parts = [f"  - kernel compile / setup (setup_seconds): {g('setup_s')} s",
+             f"  - scan (scan_seconds): {g('scan_s')} s; LegClock (nova-bf's timed scan, the same "
+             f"clock as every warm leg) {lc} s",
+             f"  - CUDA init, corpus listing, query load, result sort / write (the remainder of "
+             f"run_compute): {g('remainder_s')} s",
+             f"    - of which result sort (result_sort_seconds) {g('result_sort_s')} s; CUDA init, "
+             f"corpus listing, query load and result write together {g('other_s')} s"]
+    if cold_node:
+        return [head + f"COLD TOTAL {g('process_wall_s')} s (the whole leg process, /usr/bin/time, "
+                "with the engine and CUDA libraries read from a cold disk; libpython, the stdlib "
+                "and PyYAML were already read by pip, bench run and bench leg)",
+                f"  - Python start + imports, plus process exit / clock write after run_compute "
+                f"(process wall - run_compute): {g('startup_s')} s",
+                *parts,
+                f"  - nova-bf run_compute (manifest elapsed_seconds): {g('total_s')} s",
+                f"  - nova-bf manifest timing: {mt or '-'}"]
+    return [head + f"COLD TOTAL {g('total_s')} s (nova-bf manifest elapsed: the whole run_compute = "
+            "CUDA init + query load + setup incl. kernel compile + scan + result write)",
+            *parts,
+            f"  - whole leg process wall (/usr/bin/time, also Python startup and imports): "
+            f"{g('process_wall_s')} s",
+            f"  - nova-bf manifest timing: {mt or '-'}"]
+
+
 def write(run_dir: str, rows, problems, excluded, e2e) -> str:
     from bench import paths
     rows, problems, excluded, e2e = paths.mask((rows, problems, excluded, e2e))
     meta = summary_meta(run_dir)
+    try:
+        e2e_only = bool((json.load(open(os.path.join(run_dir, "experiment.json"))).get("protocol")
+                         or {}).get("e2e_only"))
+    except (OSError, ValueError, AttributeError):
+        e2e_only = False
+    try:
+        cold = json.load(open(os.path.join(run_dir, "manifest.json"))).get("cold") or {}
+    except (OSError, ValueError, AttributeError):
+        cold = {}
+    no_prewarm = isinstance(cold, dict) and cold.get("prewarm") is False
+    # a cold-node run (bench launch --no-prewarm --e2e-only): no prewarm, and the environment
+    # check after the legs, so nothing read the engines' libraries before the e2e leg
+    cold_node = no_prewarm and bool(cold.get("env_check_after"))
     with open(os.path.join(run_dir, "summary.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=COLS)
         w.writeheader()
@@ -410,6 +505,12 @@ def write(run_dir: str, rows, problems, excluded, e2e) -> str:
              f"code_sha {meta['code_sha'] or '-'}, stack_sha {meta['stack_sha'] or '-'}",
              f"experiment.json sha256 {meta['experiment_sha256'] or '-'}; checks ok: {meta['checks_ok']}",
              *check_time_lines(run_dir),
+             *(["", "E2E-ONLY RUN (protocol.e2e_only): the cold e2e leg alone, no warm rounds, so "
+                "no medians below and no e2e-vs-round-1 comparison; the numbers are in the e2e "
+                "section."] if e2e_only else []),
+             *(["", "NO DISK PREWARM (bench launch --no-prewarm; manifest.json cold.prewarm): the "
+                "first leg to load a library read it from the lazily restored volume, so the "
+                "first warm leg may include cold reads."] if no_prewarm and not cold_node else []),
              "",
              "| search | system | n | median s (timed pass) | median footer read s | per round | "
              "time source | preset (+proj: query-vocab projection; ours: our code) |",
@@ -427,9 +528,11 @@ def write(run_dir: str, rows, problems, excluded, e2e) -> str:
         for r in att:
             lines.append(f"| {r['search']} | {r['system']} | "
                          + " | ".join(f(r.get(c)) for c in ATTR_COLS) + " |")
-    se = score_error_lines(run_dir)
+    se = score_error_lines(run_dir, sample=e2e_only)
     if se:
-        lines += ["", "Checks per system (round 1, every query; ulp gaps = the compared score gaps in "
+        lines += ["", ("Checks per system (the e2e leg: list defects on every query; the exhaustive "
+                       "check's float64 comparison on the query sample its line names" if e2e_only
+                       else "Checks per system (round 1, every query") + "; ulp gaps = the compared score gaps in "
                   "float32 ULPs of the query's top score: against float64 in the disputed and "
                   "exhaustive checks, between the systems' reported scores in the light check; "
                   "max score error = |reported - float64| and gap / bound = the largest gap over "
@@ -437,15 +540,10 @@ def write(run_dir: str, rows, problems, excluded, e2e) -> str:
                   "searches.<search>.systems):"] + se
     lines += [""] + [f"Note: {n}" for n in COL_NOTES]
     if e2e:
-        lines += ["", "e2e (cold: one fresh process, no warmup, Triton + CUDA JIT caches cleared):"]
-        for L in e2e:   # which number is which
-            mt = L.get("e2e_manifest_timing") or {}
-            el = mt.get("elapsed_seconds") if isinstance(mt, dict) else None
-            lines.append(f"- {L['system']}: {'ok' if L.get('ok') else 'FAILED'}; "
-                         f"LegClock (nova-bf's timed scan, the same clock as every leg) "
-                         f"{f(L.get('timed_seconds'))} s; process wall (/usr/bin/time: the whole "
-                         f"leg process, imports + JIT + result write) {f(L.get('process_wall_s'))} s; "
-                         f"nova-bf manifest elapsed {f(el)} s (manifest timing {mt or '-'})")
+        lines += ["", "e2e (cold: one fresh process, no warmup, Triton + CUDA JIT caches cleared"
+                  + ("; e2e-only run, no warm rounds" if e2e_only else "") + "):"]
+        for L in e2e:
+            lines += e2e_lines(L, cold_node)
     if excluded:
         lines += ["", "Excluded legs (in no median):"]
         lines += [f"- {s} {sy} r{r}: {why}" for (s, sy), r, why in excluded]

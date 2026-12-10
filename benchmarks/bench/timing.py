@@ -51,15 +51,62 @@ def rotated(order: list, r: int) -> list:
     return list(order[s:]) + list(order[:s])
 
 
+def e2e_only(exp: dict) -> bool:
+    """True when the run is the cold e2e leg alone (protocol.e2e_only): no warm rounds."""
+    return bool((exp.get("protocol") or {}).get("e2e_only"))
+
+
 def schedule(exp: dict, n_rounds: int | None = None) -> list[tuple[int, str, str]]:
     """Every (round, search, system) in run order: rounds outer, searches in file order,
-    each search's systems in that round's rotated order."""
+    each search's systems in that round's rotated order. Empty for an e2e-only run."""
+    if n_rounds is None and e2e_only(exp):
+        return []
     R = rounds(exp) if n_rounds is None else n_rounds
     out = []
     for r in range(1, R + 1):
         for s in exp["searches"]:
             for sy in rotated(s["systems"], r):
                 out.append((r, s["name"], sy))
+    return out
+
+
+def e2e_breakdown(manifest_timing, legclock_s, process_wall_s) -> dict:
+    """Cold e2e timing breakdown, rounded to 4 decimals to match summary.md.
+    Derived times are calculated from the rounded values.
+
+    process_wall_s  full process time (/usr/bin/time), including startup and exit
+    startup_s       process_wall_s - total_s: Python startup, imports, and exit
+    total_s         nova-bf's run_compute time, including CUDA initialization
+    setup_s         kernel precompilation time
+    scan_s          corpus scan time
+    remainder_s     total_s - setup_s - scan_s: CUDA initialization, corpus
+                    listing, query loading, and result sorting/writing
+    result_sort_s   result sorting time
+    other_s         remainder_s - result_sort_s: remaining untimed operations
+
+    Negative differences are clamped to zero and recorded in `clamped`.
+    Times that cannot be calculated from the reported values are None.
+    """
+    mt = manifest_timing if isinstance(manifest_timing, dict) else {}
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    r2 = lambda v: round(float(v), 4) if num(v) else None  # noqa: E731
+    total, setup, scan, rsort = (r2(mt.get(k)) for k in ("elapsed_seconds", "setup_seconds",
+                                                         "scan_seconds", "result_sort_seconds"))
+    wall = r2(process_wall_s)
+    out = {"process_wall_s": wall, "total_s": total, "setup_s": setup, "scan_s": scan,
+           "result_sort_s": rsort, "other_s": None,
+           "legclock_s": legclock_s, "startup_s": None, "remainder_s": None, "clamped": []}
+    for k, parts in (("startup_s", lambda: (wall, total)),
+                     ("remainder_s", lambda: (total, setup, scan)),
+                     # from the remainder as shown, so the two lines add up to it
+                     ("other_s", lambda: (out["remainder_s"], rsort))):
+        parts = parts()
+        if all(v is not None for v in parts):
+            v = round(parts[0] - sum(parts[1:]), 4)
+            if v < 0:
+                out["clamped"].append(k)
+                v = 0.0
+            out[k] = v
     return out
 
 

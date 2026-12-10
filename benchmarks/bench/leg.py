@@ -874,7 +874,8 @@ def e2e_manifest_times(results: dict) -> dict | None:
         for i in fs.get_file_info(pafs.FileSelector(p)):
             if "_bf_manifest" in i.path and i.path.endswith(".json"):
                 t = json.loads(fs.open_input_stream(i.path).read())["timing"]
-                return {k: t.get(k) for k in ("elapsed_seconds", "scan_seconds", "search_seconds",
+                return {k: t.get(k) for k in ("elapsed_seconds", "setup_seconds", "scan_seconds",
+                                              "result_sort_seconds", "search_seconds",
                                               "io_wait_seconds", "gpu_seconds")}
     except Exception as exc:  # noqa: BLE001
         return {"error": f"{type(exc).__name__}: {exc}"}
@@ -1092,6 +1093,10 @@ def _write_record(exp, spec, run_dir, failures, res, run, rss, wall, dev, e2e, c
               "import_origins"):
         if k in res:
             rec[k if k != "e2e" else "e2e_manifest_timing"] = res[k]
+    if e2e:
+        # the cold total and its parts, compilation included (timing.e2e_breakdown)
+        rec["e2e_cold"] = timing.e2e_breakdown(rec.get("e2e_manifest_timing"),
+                                               rec["timed_seconds"], rec["process_wall_s"])
     path = os.path.join(run_dir, "legs", f"{spec['tag']}.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"

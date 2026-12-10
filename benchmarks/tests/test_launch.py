@@ -146,6 +146,113 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
         assert not os.path.exists(os.path.join(rec["stage"], "data", "corpus"))
 
 
+@pytest.mark.parametrize("extra,prewarm,e2e_only", [((), True, False),
+                                                     (("--no-prewarm",), False, False),
+                                                     (("--e2e-only",), True, True),
+                                                     (("--no-prewarm", "--e2e-only",
+                                                       "--cluster", "bench-coldnode"), False, True)])
+def test_no_prewarm_and_e2e_only_in_the_task_and_the_launch_record(extra, prewarm, e2e_only,
+                                                                   tmp_path, fake_cloud):
+    """--no-prewarm drops the prewarm step (logged as skipped, recorded); --e2e-only passes
+    protocol.e2e_only to the node's bench run; together they move the environment check to after
+    the job, in paper_run.sh and bench run."""
+    env, log = fake_cloud
+    d = dry("dense_coyo", tmp_path / "res", env=env, extra=extra)
+    assert calls(log) == []
+    run = yaml.safe_load(open(os.path.join(d, "task.yaml")))["run"]
+    line = L.extract_run_line(open(os.path.join(d, "task.yaml")).read())
+    rec = json.load(open(os.path.join(d, "launch.json")))
+    check_after = not prewarm and e2e_only
+    assert rec["prewarm"] is prewarm and rec["e2e_only"] is e2e_only
+    assert rec["check_after"] is check_after and rec["run_line"] == line
+    assert ("xargs -0 -n 32 -P 32 cat" in run) is prewarm
+    assert ("STEP prewarm SKIPPED on purpose (--no-prewarm)" in run) is not prewarm
+    assert run.index("pip install") < run.index("STEP prewarm") < run.index(L.RUN_BEGIN)
+    assert ("--set protocol.e2e_only=true" in line) is e2e_only
+    assert ("paper_run_$(date -u +%Y%m%dT%H%M%SZ) --check-after python -m bench run " in line) \
+        is check_after
+    assert ("--results ~/res --env-check after --set" in line) is check_after
+    assert rec["sets"] == (["protocol.e2e_only=true"] if e2e_only else [])
+    # only the cold-node mode tells bench run the disk was not prewarmed; otherwise the line
+    # is the one any launch gets
+    assert line.endswith(f"{' --prewarm no' if not prewarm else ''} 2>&1 | tee "
+                         f"~/stages/{rec['launch_id']}/run.log")
+    assert "--prewarm yes" not in line
+    assert (rec["fresh_cluster"] is not None) is check_after
+    # cold-node mode: the queries step ran at launch (dry run: would), the node only links it
+    assert ("prep_queries_coyo.py" in run) is not check_after
+    assert ("STEP queries: prepared at launch" in run) is check_after
+    assert ('ln -sfn "$W/data/prepared/queries_25k.parquet" "$HOME/data/queries_25k.parquet"'
+            in run) is check_after
+    lq = rec["local_queries"]
+    assert (lq is not None) is check_after
+    if lq:
+        assert lq["script"] == "bench/prep/prep_queries_coyo.py" and lq["dry_run"]
+        assert lq["ships"] == "data/prepared/queries_25k.parquet"
+    assert any(x.startswith("prewarm: skipped" if not prewarm else "prewarm: read")
+               for x in rec["before_the_job"])
+    # both nvidia-smi calls before the engine are listed in the cold-node mode
+    assert any("bench leg" in x and "nvidia-smi" in x for x in rec["before_the_job"]) is check_after
+
+
+def test_the_cold_node_mode_needs_a_new_explicit_cluster(tmp_path):
+    p = bench("launch", E.path_of("dense_coyo"), "--no-prewarm", "--e2e-only", "--dry-run",
+              "--allow-dirty", "--results", str(tmp_path))
+    assert p.returncode == 2 and "needs --cluster" in p.stderr
+    assert not os.listdir(tmp_path)
+
+    def sky(out, rc=0):
+        return lambda cmd, **k: subprocess.CompletedProcess(cmd, rc, out, "boom")
+    listed = ("Clusters\nNAME            INFRA  RESOURCES  STATUS\n"
+              "bench-coldnode  AWS    1x(...)    STOPPED\n")
+    with pytest.raises(L.LaunchError, match="already exists"):
+        L.fresh_cluster_check("bench-coldnode", False, runner=sky(listed))
+    with pytest.raises(L.LaunchError, match="could not check"):
+        L.fresh_cluster_check("bench-coldnode", False, runner=sky("", 1))
+    assert "listed no such cluster" in L.fresh_cluster_check(
+        "bench-coldnode", False, runner=sky("Cluster(s) not found: bench-coldnode.\n"))
+    # another cluster whose name only starts the same does not count
+    assert "listed no such cluster" in L.fresh_cluster_check(
+        "bench-cold", False, runner=sky(listed))
+    assert "dry run" in L.fresh_cluster_check("bench-coldnode", True)
+
+
+def test_sync_fails_a_check_after_run_on_paper_runs_record(tmp_path):
+    pr = tmp_path / "node_res" / "paper_run_X"
+    pr.mkdir(parents=True)
+    run = tmp_path / "run"
+    run.mkdir()
+    json.dump({"paper": {"PAPER_RUN_DIR": "/home/u/res/paper_run_X"}},
+              open(run / "manifest.json", "w"))
+    f = pr / "check_order.txt"
+    f.write_text("check=after\ncheck_exit=0\nhashed=after the command\n")
+    assert L.paper_run_problems(str(run), str(tmp_path / "node_res"), True) == []
+    f.write_text("check=after\ncheck_exit=1\nresults=NOT TRUSTWORTHY (x)\nhashed=FAILED\n")
+    got = L.paper_run_problems(str(run), str(tmp_path / "node_res"), True)
+    assert len(got) == 2 and "check_exit=1" in got[0] and "hashes after the job FAILED" in got[1]
+    # a failed check_exit alone fails; so does a record that never got to the hashing
+    f.write_text("check=after\ncheck_exit=2\n")
+    got = L.paper_run_problems(str(run), str(tmp_path / "node_res"), True)
+    assert len(got) == 2 and "check_exit=2" in got[0] and "never ran" in got[1]
+    f.unlink()
+    assert L.paper_run_problems(str(run), str(tmp_path / "node_res"), False) == []
+    assert "never ran" in L.paper_run_problems(str(run), str(tmp_path / "node_res"), True)[0]
+
+
+def test_e2e_only_is_refused_without_an_e2e_block_or_outside_job_run(tmp_path):
+    p = bench("launch", E.path_of("sparse_fineweb"), "--e2e-only", "--dry-run", "--allow-dirty",
+              *[z for s in DUMMIES["sparse_fineweb"] for z in ("--set", s)],
+              "--results", str(tmp_path))
+    assert p.returncode == 2 and "protocol.e2e_only" in p.stderr and "no `e2e:` block" in p.stderr
+    p = bench("launch", E.path_of("dense_coyo"), "--e2e-only", "--job", "tune", "--dry-run",
+              "--allow-dirty", "--results", str(tmp_path))
+    assert p.returncode == 2 and "--e2e-only goes with --job run" in p.stderr
+    p = bench("launch", E.path_of("dense_coyo"), "--set", "protocol.e2e_only=true", "--job", "tune",
+              "--dry-run", "--allow-dirty", "--results", str(tmp_path))
+    assert p.returncode == 2 and "an e2e-only run is a `--job run` launch" in p.stderr
+    assert not os.listdir(tmp_path)
+
+
 def test_dirty_tree_is_refused_and_nothing_is_written(tmp_path):
     if not L.dirty_paths(L.shipped_paths({"name": "dense_coyo"})):
         pytest.skip("the checkout is clean")
@@ -687,3 +794,59 @@ def test_the_prewarm_step_runs_after_the_build_and_before_any_leg():
     built = next(i for i, x in enumerate(run) if x.startswith('log "build $('))
     assert built < pw < run.index(L.RUN_BEGIN)
     assert run[pw:pw + len(L.prewarm_lines())] == L.prewarm_lines()
+
+
+def test_local_queries_runs_the_queries_step_here_and_ships_the_queries_file(tmp_path):
+    """prep.local_queries runs the experiment's queries script locally with the node's
+    arguments mapped into the stage (its output dir, a staged input), keeps only the file the
+    run reads and records every output's sha256; the node lines only link it into place."""
+    from bench.prep import steps as P
+    stage = tmp_path / "stage"
+    (stage / "bench" / "prep").mkdir(parents=True)
+    (stage / "data").mkdir()
+    (stage / "data" / "in.txt").write_text("abc")
+    (stage / "bench" / "prep" / "mk.py").write_text(
+        "import os, sys\nsrc, out, n = sys.argv[1:]\nos.makedirs(out, exist_ok=True)\n"
+        "open(os.path.join(out, 'q.parquet'), 'w').write(open(src).read() * int(n))\n"
+        "open(os.path.join(out, 'gt.parquet'), 'w').write('gt')\n")
+    exp = {"modality": "dense", "queries": {"path": "~/data/q.parquet"},
+           "prep": {"stage": [{"key": "K", "path": "data/in.txt", "source": "x", "how": "copy"}],
+                    "queries": {"script": "bench/prep/mk.py", "args": ["data/in.txt", "~/data", "2"]}}}
+    assert P.local_queries(exp, str(stage), True)["dry_run"]
+    assert not (stage / P.PREPARED).exists()
+    rec = P.local_queries(exp, str(stage), False)
+    import hashlib
+    assert (stage / P.PREPARED / "q.parquet").read_text() == "abcabc"
+    assert not (stage / P.PREPARED / "gt.parquet").exists()          # not read by the run
+    assert rec["sha256"] == hashlib.sha256(b"abcabc").hexdigest()
+    assert set(rec["outputs"]) == {"q.parquet", "gt.parquet"}
+    lines = P.local_queries_node_lines(exp)
+    assert 'ln -sfn "$W/data/prepared/q.parquet" "$HOME/data/q.parquet"' in lines[1]
+    assert "python" not in " ".join(lines)
+    exp["prep"]["queries"]["script"] = "bench/prep/missing.py"
+    with pytest.raises(P.PrepError, match="local queries step"):
+        P.local_queries(exp, str(tmp_path / "other"), False)
+    # a step that hangs is killed and named, not left as a raw TimeoutExpired
+    exp["prep"]["queries"]["script"] = "bench/prep/mk.py"
+    (stage / "bench" / "prep" / "mk.py").write_text("import time\ntime.sleep(60)\n")
+    import unittest.mock
+    with unittest.mock.patch.object(P, "LOCAL_QUERIES_TIMEOUT_S", 1):
+        with pytest.raises(P.PrepError, match="did not finish within 1 s"):
+            P.local_queries(exp, str(stage), False)
+
+
+def test_a_failed_local_queries_step_removes_the_partial_launch(tmp_path, monkeypatch, capsys):
+    """bench launch in the cold-node mode: a queries step that fails at launch leaves no partial
+    launch dir (its stage inside it) behind, and says so."""
+    from bench.prep import steps as P
+
+    def boom(*a, **k):
+        raise P.PrepError("local queries step x exit 1: no creds")
+    monkeypatch.setattr(P, "local_queries", boom)
+    monkeypatch.setattr(L, "fresh_cluster_check", lambda c, d: "checked (test)")
+    sets = [z for s in DUMMIES.get("dense_coyo", []) for z in ("--set", s)]
+    assert L.main([E.path_of("dense_coyo"), "--no-prewarm", "--e2e-only", "--cluster",
+                   "bench-coldnode", "--allow-dirty", "--results", str(tmp_path / "res"),
+                   *sets]) == 2
+    assert "removed the partial launch dir" in capsys.readouterr().err
+    assert glob.glob(os.path.join(str(tmp_path / "res"), "*", "launch", "*")) == []

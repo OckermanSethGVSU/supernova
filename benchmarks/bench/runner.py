@@ -32,7 +32,6 @@ from bench import paths
 from bench import timing
 from bench.report import summary as summary_mod
 from bench.systems import base as systems_base
-from bench.verify import check as checks_mod
 
 CB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(CB)
@@ -345,7 +344,10 @@ def manifest(exp: dict, run_dir: str, argv: list, overrides: list, dev: bool, en
         "node": node_info(),   # boot time, memory, transparent huge pages
         "gpu": _gpu(), "gpus": gpus(_gpu()),
         "files": files,
-        "protocol": {"rounds": timing.rounds(exp), "warmup_files": timing.WARMUP_FILES,
+        # an e2e-only run has no warm rounds: rounds 0, the schedule empty
+        "protocol": {"rounds": 0 if timing.e2e_only(exp) else timing.rounds(exp),
+                     **({"e2e_only": True} if timing.e2e_only(exp) else {}),
+                     "warmup_files": timing.WARMUP_FILES,
                      "repeats": timing.REPEATS, "rotation": "by one per round (timing_rotate)"},
         "schedule": [list(x) for x in timing.schedule(exp)],
         "data": data_identity(exp),   # before the legs (execute writes this first)
@@ -416,6 +418,15 @@ def leg_field(run_dir: str, key: str) -> dict:
     return out
 
 
+def __getattr__(name):
+    """`runner.checks_mod`, imported on first use: bench/verify/check.py imports numpy, which
+    the cold path of `bench run` must not read before its leg."""
+    if name == "checks_mod":
+        from bench.verify import check
+        return check
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def finish_manifest(run_dir: str) -> None:
     """After the legs, add what only the legs know (CUDA libraries, native textscan, end time)."""
     p = os.path.join(run_dir, "manifest.json")
@@ -471,14 +482,42 @@ def run_legs(exp: dict, run_dir: str, dev: bool, call=subprocess.call) -> list[s
             problems.append(f"bench leg {what}: exit {rc}")
     return problems
 
+# Steps before nova-bf starts on the cold path (env_mode="after"), recorded
+# under `cold` in manifest.json. Only lightweight Python imports are loaded.
+COLD_BEFORE_LEG = [
+    "bench run: parse YAML, write experiment.json and initial manifest.json, "
+    "record node uptime and contents of ~/res and ~/stages; "
+    "no engine, numpy, pyarrow or boto3 imports",
+    "bench leg: plan the leg, list GPU processes (nvidia-smi), "
+    "clear kernel caches, and start nova-bf",
+]
+
+# Maximum uptime for a node to be considered fresh. Boot, build, and query
+# linking should take minutes, not hours.
+FRESH_UPTIME_MAX_S = 2 * 3600
+# what the task's run block itself writes under ~/res before the job (bench/launch.py)
+RES_RUN_BLOCK_FILES = {"progress.log", "install.log", "textscan.log"}
+
 
 def execute(exp: dict, run_dir: str, argv: list, overrides: list, dev: bool, env_mode: str,
-            launch_id: str | None = None) -> int:
-    """Steps 2-6 of `bench run` in an existing run dir; returns the exit code."""
+            launch_id: str | None = None, prewarm: bool | None = None) -> int:
+    """Run steps 2-6 of `bench run` in an existing run directory and return the exit code.
+
+    In cold mode (env_mode="after", e2e-only), defer environment checks and
+    provenance collection until after the legs to avoid warming libraries,
+    data, and code caches. An initial manifest.json records the run's identity.
+    Missing or failed environment checks fail the run.
+
+    prewarm: whether the node's disk was prewarmed (None if unknown).
+    """
+    if env_mode == "after":
+        return _execute_cold(exp, run_dir, argv, overrides, dev, launch_id, prewarm)
     envc = env_check(env_mode, run_dir)
+    m = manifest(exp, run_dir, argv, overrides, dev, envc, launch_id)
+    if timing.e2e_only(exp) or prewarm is False:   # recorded only when it is not the default
+        m.update(_cold_fields(prewarm, None))
     with open(os.path.join(run_dir, "manifest.json"), "w") as f:
-        json.dump(paths.mask(manifest(exp, run_dir, argv, overrides, dev, envc, launch_id)), f,
-                  indent=1, sort_keys=True)
+        json.dump(paths.mask(m), f, indent=1, sort_keys=True)
     with open(os.path.join(run_dir, "experiment.json"), "w") as f:
         f.write(experiment_mod.dumps(exp))
     if env_mode == "strict" and envc["exit"] != 0:
@@ -487,6 +526,156 @@ def execute(exp: dict, run_dir: str, argv: list, overrides: list, dev: bool, env
         return 3
     leg_problems = run_legs(exp, run_dir, dev)
     finish_manifest(run_dir)
+    return _check_and_summarize(exp, run_dir, leg_problems)
+
+
+def _cold_fields(prewarm, before, node=None) -> dict:
+    """manifest.json `cold` of an e2e-only or --prewarm no run: whether the node's disk was
+    prewarmed, where the environment checks ran and (cold path) what ran before the leg and 
+    the node's state then (node_state)."""
+    pr_after = os.environ.get("PAPER_CHECK_AFTER") == "1"
+    return {"cold": {"prewarm": prewarm, "env_check_after": before is not None,
+                     "paper_run_check_after": pr_after,
+                     **({"before_the_leg": before} if before is not None else {}),
+                     **({"node": node} if node is not None else {})}}
+
+
+def node_state(run_dir: str) -> dict:
+    """The node as the cold leg finds it: its uptime (/proc/uptime) and what other launches
+    left in ~/stages (sibling stage dirs, when this tree is a stage) and in the results root
+    (anything but this run, the paper_run.sh dir of this job and the run block's logs). Read
+    with plain file calls: nothing heavy is loaded."""
+    out = {"uptime_s": None, "other_stages": [], "other_results": []}
+    try:
+        out["uptime_s"] = float(open("/proc/uptime").read().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    if staged() is not None:   # a stage: ~/stages/<launch id>
+        here = os.path.basename(CB.rstrip(os.sep))
+        out["other_stages"] = sorted(x for x in os.listdir(os.path.dirname(CB.rstrip(os.sep)))
+                                     if x != here)
+    exp_dir = os.path.dirname(os.path.abspath(run_dir))
+    root = os.path.dirname(exp_dir)
+    mine = {os.path.basename(exp_dir),
+            os.path.basename((os.environ.get("PAPER_RUN_DIR") or "").rstrip(os.sep))}
+    others = [x for x in sorted(os.listdir(root)) if x not in mine | RES_RUN_BLOCK_FILES]
+    others += [f"{os.path.basename(exp_dir)}/{x}" for x in sorted(os.listdir(exp_dir))
+               if x != os.path.basename(run_dir)]
+    out["other_results"] = others
+    return out
+
+
+def fresh_node_problems(cold: dict) -> list[str]:
+    """Why the node of a cold-node run (prewarm false) was not fresh: other launches' stages or
+    results on it, or an uptime above FRESH_UPTIME_MAX_S."""
+    node = (cold or {}).get("node")
+    if not node or cold.get("prewarm") is not False:
+        return []
+    why = []
+    if node.get("other_stages"):
+        why.append(f"other launches' stages in ~/stages: {', '.join(node['other_stages'][:5])}")
+    if node.get("other_results"):
+        why.append(f"other results in the results root: {', '.join(node['other_results'][:5])}")
+    up = node.get("uptime_s")
+    if isinstance(up, (int, float)) and up > FRESH_UPTIME_MAX_S:
+        why.append(f"up {up:.0f} s when the leg started (a fresh node: under {FRESH_UPTIME_MAX_S} s)")
+    return [f"NOT a fresh node (manifest.json cold.node): {'; '.join(why)}: the cold numbers "
+            "are not a first boot"] if why else []
+
+
+# Build lock files the node rewrites when it builds the staged Rust crates (the rust_fetch and
+# nova_textscan cargo builds may update a Cargo.lock): left out of the after-the-legs code
+# comparison, since a build changing them is expected and is not a code change.
+BUILD_REWRITTEN = {"Cargo.lock"}
+
+
+def stage_code_check(run_dir: str) -> dict:
+    """The staged tree's code, hashed after the legs as bench launch hashed it (env/code_sha.py
+    over the stage and its data-named code dirs), against what was staged: file by file against
+    the stage's STAGED_code.json (its own hash must be STAGED's), leaving out the BUILD_REWRITTEN
+    files. ok false when a file was added, removed or changed, or the hashing failed; None
+    outside a stage (nothing staged to compare with)."""
+    st = staged()
+    if st is None:
+        return {"ok": None, "why": "not a stage: no STAGED code hash to compare with"}
+    from bench.launch import DATA_CODE_DIRS
+    roots = [CB] + [os.path.join(CB, d) for d in DATA_CODE_DIRS if os.path.isdir(os.path.join(CB, d))]
+    out = {"computed": None, "staged": st.get("code_sha"), "error": None, "ok": False,
+           "ignored": sorted(BUILD_REWRITTEN)}
+    js = os.path.join(run_dir, "code.json")
+    try:
+        p = subprocess.run([sys.executable, os.path.join(CB, "env", "code_sha.py"), "--base", CB,
+                            "--json", js, *roots], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        return out
+    if p.returncode != 0:
+        out["error"] = f"code_sha.py exit {p.returncode}: {p.stderr[-300:]}"
+        return out
+    out["computed"] = p.stdout.strip()
+    try:
+        then = json.load(open(os.path.join(CB, "STAGED_code.json")))
+        now = json.load(open(js))
+    except (OSError, ValueError) as exc:
+        out["error"] = f"no readable STAGED_code.json / code.json ({type(exc).__name__})"
+        return out
+    if then.get("code_sha") != st.get("code_sha"):
+        out["error"] = "STAGED_code.json does not record STAGED's code hash"
+        return out
+
+    def files(rec):
+        return {f["path"]: f["sha256"] for f in rec.get("files") or []
+                if os.path.basename(f["path"]) not in BUILD_REWRITTEN}
+    a, b = files(then), files(now)
+    diff = sorted(set(a) ^ set(b) | {k for k in set(a) & set(b) if a[k] != b[k]})
+    out["differing_files"] = diff[:20]
+    out["ok"] = not diff
+    if diff:
+        out["error"] = f"{len(diff)} code file(s) differ from the staged ones: {', '.join(diff[:5])}"
+    return out
+
+
+def _execute_cold(exp, run_dir, argv, overrides, dev, launch_id, prewarm) -> int:
+    """execute's cold path (env_mode "after"): the legs first, everything that reads the
+    node's libraries or its code tree after them."""
+    started = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    before = list(COLD_BEFORE_LEG)
+    if os.environ.get("PAPER_CHECK_AFTER") == "1":
+        before.insert(0, "env/paper_run.sh --check-after: activate.sh and the GPU state "
+                         "(nvidia-smi); env/check.py and the code / stack hashes after the job")
+    node = node_state(run_dir)
+    first = {"schema": 1, "experiment": exp["name"], "run_id": os.path.basename(run_dir),
+             "launch_id": launch_id, "started_utc": started, "argv": argv, "overrides": overrides,
+             "dev": dev, "env_check": {"mode": "after", "exit": None,
+                                       "when": "after the legs (not yet run)"},
+             "incomplete": "the cold leg runs first; the rest is written after it",
+             **_cold_fields(prewarm, before, node)}
+    with open(os.path.join(run_dir, "manifest.json"), "w") as f:
+        json.dump(paths.mask(first), f, indent=1, sort_keys=True)
+    with open(os.path.join(run_dir, "experiment.json"), "w") as f:
+        f.write(experiment_mod.dumps(exp))
+    leg_problems = run_legs(exp, run_dir, dev)
+    envc = {**env_check("strict", run_dir), "mode": "after", "when": "after the legs"}
+    m = manifest(exp, run_dir, argv, overrides, dev, envc, launch_id)
+    m.update(started_utc=started, **_cold_fields(prewarm, before, node))
+    m["data_identity_when"] = "after the legs (cold path)"
+    if not m.get("stack_sha"):   # paper_run.sh --check-after exports no hash before the job
+        from bench.record import provenance
+        m["stack_sha"] = provenance.versions_sha(os.path.join(CB, "env", "versions.env"))
+        m["stack_sha_source"] = "versions.env, hashed by bench run after the legs"
+    # the code the job ran, hashed after the legs (the summary fails a mismatch with STAGED)
+    m["code_sha_check"] = stage_code_check(run_dir)
+    if m["code_sha_check"].get("computed"):
+        m["code_sha"] = m["code_sha_check"]["computed"]
+    with open(os.path.join(run_dir, "manifest.json"), "w") as f:
+        json.dump(paths.mask(m), f, indent=1, sort_keys=True)
+    finish_manifest(run_dir)
+    return _check_and_summarize(exp, run_dir, leg_problems)
+
+
+def _check_and_summarize(exp, run_dir, leg_problems) -> int:
+    """The checks, then the summary; the exit code (1 when anything failed)."""
+    from bench.verify import check as checks_mod
     checks, _ = checks_mod.run_or_fail(run_dir, exp)   # never ends without a verdict
     checks_mod.write(run_dir, checks)
     rows, problems, excluded, e2e = summary_mod.summarize(run_dir, exp)
@@ -528,8 +717,10 @@ def _paths_known(exp: dict) -> dict:
 
 def _common_args(ap):
     ap.add_argument("--dev", action="store_true", help="CPU dev box")
-    ap.add_argument("--env-check", choices=["strict", "report", "skip"], default=None,
-                    help="default strict (--dev: report)")
+    ap.add_argument("--env-check", choices=["strict", "report", "skip", "after"], default=None,
+                    help="default strict (--dev: report); after = strict, but run after the legs "
+                         "(e2e-only runs only: a check before would read the libraries the cold "
+                         "leg measures)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--rounds", type=positive_int, default=None, help="override protocol.rounds")
     ap.add_argument("--results", default=RESULTS, help="results root (default benchmarks/results)")
@@ -581,6 +772,10 @@ def io_hint(exp: dict, ph: list[str]) -> str:
 
 
 def _checks_before_run(exp, a) -> int:
+    if a.env_check == "after" and not timing.e2e_only(exp):
+        print("bench: --env-check after is for e2e-only runs (protocol.e2e_only: true); every "
+              "other run checks the environment before it starts", file=sys.stderr)
+        return 2
     ph = experiment_mod.placeholders(exp)
     if ph and not a.allow_placeholders:
         print("bench: placeholder value(s) (TODO), set them in the file or with --set: "
@@ -599,13 +794,25 @@ def cmd_run(argv) -> int:
     ap = argparse.ArgumentParser(prog="bench run", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("experiment")
+    ap.add_argument("--e2e-only", action="store_true",
+                    help="= --set protocol.e2e_only=true: run only the cold e2e leg (the "
+                         "experiment needs an `e2e:` block), no warm rounds")
+    ap.add_argument("--prewarm", choices=["yes", "no"], default=None,
+                    help="set by `bench launch`: whether the node's disk was prewarmed before "
+                         "the job (recorded in manifest.json `cold`)")
     _common_args(ap)
     add_launch_id(ap)
     a = ap.parse_args(argv)
+    if a.e2e_only:
+        a.set.append("protocol.e2e_only=true")
     try:
         exp, _, _ = _prepare(a.experiment, a)
     except experiment_mod.ExperimentError as exc:
         print(f"bench run: {exc}", file=sys.stderr)
+        return 2
+    if a.rounds is not None and timing.e2e_only(exp):
+        print("bench run: --rounds with an e2e-only run (protocol.e2e_only): it has no warm "
+              "rounds", file=sys.stderr)
         return 2
     if a.rounds is not None:
         exp["protocol"]["rounds"] = a.rounds
@@ -614,7 +821,8 @@ def cmd_run(argv) -> int:
         return rc
     run_dir = new_run_dir(os.path.join(a.results, exp["name"]))
     return execute(exp, run_dir, ["bench", "run", *argv], a.set, a.dev,
-                   a.env_check or ("report" if a.dev else "strict"), a.launch_id)
+                   a.env_check or ("report" if a.dev else "strict"), a.launch_id,
+                   **({} if a.prewarm is None else {"prewarm": a.prewarm == "yes"}))
 
 
 # ---- sweeps ---------------------------------------------------------------------------------

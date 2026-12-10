@@ -125,14 +125,60 @@ def test_summary_md_shows_the_label(tmp_path):
 
 
 def test_the_summary_labels_the_e2e_numbers(tmp_path):
+    """The cold total (nova-bf's whole run_compute, compilation included) leads; its parts
+    follow, the remainder being query load + result write."""
     os.makedirs(tmp_path / "legs")
     md = SUM.write(str(tmp_path), [], [], [], [{
         "system": "novabf", "ok": True, "timed_seconds": 12.5, "process_wall_s": 20.25,
+        "e2e_manifest_timing": {"elapsed_seconds": 15.0, "setup_seconds": 1.5,
+                                "scan_seconds": 12.0}}])
+    lines = md.splitlines()
+    i = next(n for n, x in enumerate(lines) if x.startswith("- novabf"))
+    assert "COLD TOTAL 15.0000 s (nova-bf manifest elapsed" in lines[i]
+    assert "kernel compile / setup (setup_seconds): 1.5000 s" in lines[i + 1]
+    assert "scan (scan_seconds): 12.0000 s" in lines[i + 2]
+    assert "LegClock (nova-bf's timed scan, the same clock as every warm leg) 12.5000 s" in lines[i + 2]
+    assert ("CUDA init, corpus listing, query load, result sort / write (the remainder of "
+            "run_compute): 1.5000 s") in lines[i + 3]
+    assert "of which result sort (result_sort_seconds) - s" in lines[i + 4]
+    assert "also Python startup and imports): 20.2500 s" in lines[i + 5]
+
+
+
+def test_a_cold_node_run_leads_with_the_whole_leg_process(tmp_path):
+    """manifest cold.prewarm false (bench launch --no-prewarm --e2e-only): the process wall
+    leads, then Python start + imports + CUDA init, the run_compute parts, run_compute itself."""
+    os.makedirs(tmp_path / "legs")
+    json.dump({"cold": {"prewarm": False, "env_check_after": True}},
+              open(tmp_path / "manifest.json", "w"))
+    md = SUM.write(str(tmp_path), [], [], [], [{
+        "system": "novabf", "ok": True, "timed_seconds": 12.5, "process_wall_s": 20.25,
+        "e2e_manifest_timing": {"elapsed_seconds": 15.0, "setup_seconds": 1.5,
+                                "scan_seconds": 12.0, "result_sort_seconds": 0.25}}])
+    lines = md.splitlines()
+    i = next(n for n, x in enumerate(lines) if x.startswith("- novabf"))
+    assert "COLD TOTAL 20.2500 s (the whole leg process, /usr/bin/time" in lines[i]
+    assert "PyYAML were already read" in lines[i]
+    assert ("Python start + imports, plus process exit / clock write after run_compute "
+            "(process wall - run_compute): 5.2500 s") in lines[i + 1]
+    assert "kernel compile / setup (setup_seconds): 1.5000 s" in lines[i + 2]
+    assert "scan (scan_seconds): 12.0000 s" in lines[i + 3]
+    assert "CUDA init, corpus listing" in lines[i + 4] and "1.5000 s" in lines[i + 4]
+    assert ("of which result sort (result_sort_seconds) 0.2500 s; CUDA init, corpus listing, "
+            "query load and result write together 1.2500 s") in lines[i + 5]
+    assert "nova-bf run_compute (manifest elapsed_seconds): 15.0000 s" in lines[i + 6]
+    assert "NO DISK PREWARM" not in md   # an e2e-only cold run says so in its own headline
+
+
+def test_a_no_prewarm_run_is_noted_and_keeps_the_normal_headline(tmp_path):
+    os.makedirs(tmp_path / "legs")
+    json.dump({"cold": {"prewarm": False, "env_check_after": False}},
+              open(tmp_path / "manifest.json", "w"))
+    md = SUM.write(str(tmp_path), [], [], [], [{
+        "system": "novabf", "ok": True, "timed_seconds": 12.5, "process_wall_s": 20.25,
         "e2e_manifest_timing": {"elapsed_seconds": 15.0}}])
-    line = next(x for x in md.splitlines() if x.startswith("- novabf"))
-    assert "LegClock (nova-bf's timed scan, the same clock as every leg) 12.5000 s" in line
-    assert "process wall (/usr/bin/time: the whole leg process" in line and "20.2500 s" in line
-    assert "nova-bf manifest elapsed 15.0000 s" in line
+    assert "NO DISK PREWARM" in md and "first warm leg may include cold reads" in md
+    assert "COLD TOTAL 15.0000 s (nova-bf manifest elapsed" in md
 
 
 def _leg(d, search, system, rnd, secs, ok=True, kind="harness", n_files=4, fname=None):

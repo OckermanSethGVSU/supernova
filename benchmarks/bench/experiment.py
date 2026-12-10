@@ -52,7 +52,10 @@ Top-level fields:
                 Cold end-to-end nova-bf run.
                 tiebreak: {mode: ordinal | id, field}
                 ID-based ties use the specified corpus field.
-  protocol      {rounds: 3}
+  protocol      {rounds: 3, e2e_only: false}
+                e2e_only: true runs only the cold e2e leg (needs an `e2e:`
+                block): no warm rounds, so no medians and no e2e-vs-round-1
+                comparison (`bench run --e2e-only`, `bench launch --e2e-only`).
   checks        {mode: light, exact_scan: false, queries: 1000,
                  light_ulps: 128, expect_inexact: [system, ...]}
                 Verification modes (bench/verify/check.py):
@@ -110,7 +113,7 @@ SECTIONS = {
             "read_ahead", "rust_fetch_multivector", "chosen_from"}),
     "copies": (set(), {"h2d", "h2d_overlap", "d2h", "d2h_overlap"}),
     "filter": ({"config"}, {"config"}),
-    "protocol": (set(), {"rounds"}),
+    "protocol": (set(), {"rounds", "e2e_only"}),
     "checks": (set(), {"mode", "exact_scan", "queries", "light_ulps", "expect_inexact"}),
     "e2e": ({"system"}, {"system", "keep_cache", "tiebreak"}),
     "subset": ({"files"}, {"files"}),
@@ -237,6 +240,13 @@ def validate(doc: dict, where: str = "") -> dict:
     e.setdefault("protocol", {})
     e["protocol"].setdefault("rounds", 3)
     _int(e["protocol"]["rounds"], f"{where}protocol.rounds")
+    if not isinstance(e["protocol"].get("e2e_only", False), bool):
+        raise ExperimentError(f"{where}protocol.e2e_only: true / false, not "
+                              f"{e['protocol']['e2e_only']!r}")
+    if e["protocol"].get("e2e_only") is False:
+        # false is the default and is not written out, so an experiment that does not set it
+        # resolves to an experiment.json (and hash) without the key
+        del e["protocol"]["e2e_only"]
     e.setdefault("checks", {})
     if not isinstance(e["checks"].get("exact_scan", False), bool):
         raise ExperimentError(f"{where}checks.exact_scan: true / false")
@@ -327,6 +337,9 @@ def validate(doc: dict, where: str = "") -> dict:
                                   "{mode: id, field: <corpus column>}")
     else:
         e["e2e"] = None
+    if e["protocol"].get("e2e_only") and not e["e2e"]:
+        raise ExperimentError(f"{where}protocol.e2e_only: true runs only the e2e leg, and this "
+                              "experiment has no `e2e:` block")
     if "subset" in e:
         _int(e["subset"]["files"], f"{where}subset.files")
     else:
@@ -710,6 +723,9 @@ def sweep_variants(raw: dict, path: str, keep_rounds: bool = False) -> tuple[dic
         raise ExperimentError(f"{path}: sweep `searches:` needs a multi-search base")
     elif raw.get("search_name"):
         exp["search_name"] = raw["search_name"]
+    if isinstance(exp.get("protocol"), dict) and exp["protocol"].get("e2e_only"):
+        raise ExperimentError(f"{path}: protocol.e2e_only: a sweep runs warm rounds only (it has "
+                              "no e2e leg)")
     exp.pop("e2e", None)
     exp["_sweep"] = True   # finish() allows sweep-only settings (gpu_memory_guard: off)
     own = _read_yaml(os.path.abspath(path)) if os.path.isfile(path) else {}

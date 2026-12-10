@@ -19,6 +19,11 @@ via `checks.queries`).
 All modes check result IDs across all queries and support dense, sparse,
 multivector, and filtered search.
 
+An e2e-only run (protocol.e2e_only) has no round 1: each search checks the
+cold e2e leg's result on its own, by default with the exhaustive check (unless
+checks.mode or checks.exact_scan is set), and the e2e-vs-round-1 comparison is
+recorded as not made.
+
 Results are written to checks.json and can be regenerated with
 `bench verify RUN_DIR`.
 """
@@ -119,6 +124,10 @@ def check_mode(exp, exact_scan=None, mode=None) -> str:
         if m not in (None, "exhaustive"):
             raise CheckError(f"checks.exact_scan: true means checks.mode: exhaustive, not {m!r}")
         return "exhaustive"
+    if m is None and "exact_scan" not in c and (exp.get("protocol") or {}).get("e2e_only"):
+        # an e2e-only run has one system per search, which the light check cannot compare
+        # with anything: check it against float64 on the query sample (checks.queries) instead
+        return "exhaustive"
     return m or MODE_DEFAULT
 
 
@@ -167,16 +176,25 @@ def run_filter_config(exp, run_dir):
 
 def usable_legs(run_dir, search, recs, skipped):
     """The search's usable round-1 legs [(name, record, kind)], kind novabf | harness (a leg
-    that is not usable is appended to ``skipped``)."""
+    that is not usable is appended to ``skipped``); for a search made by e2e_search, the e2e
+    leg instead."""
     from bench import timing
+    e2e = search.get("_e2e_leg", False)
     legs = []
     for sy in search["systems"]:
-        rec = L.usable(run_dir, recs, timing.tag(search["name"], sy, 1), search, skipped)
+        tg = timing.e2e_tag(sy) if e2e else timing.tag(search["name"], sy, 1)
+        rec = L.usable(run_dir, recs, tg, search, skipped)
         if rec is not None:
             legs.append((sy, rec, "novabf" if rec.get("kind") == "novabf" else "harness"))
     if not legs:
-        raise CheckError("no usable round-1 leg")
+        raise CheckError("no usable e2e leg" if e2e else "no usable round-1 leg")
     return legs
+
+
+def e2e_search(exp, search):
+    """The search as an e2e-only run checks it: its one system is the e2e system, read from the
+    e2e leg (usable_legs), since there is no round 1."""
+    return {**search, "systems": [exp["e2e"]["system"]], "_e2e_leg": True}
 
 
 def load_search(exp, run_dir, search, recs, skipped, cache_dir=None):
@@ -623,6 +641,8 @@ def e2e_check(exp, recs, run_dir):
     e2e, first = recs.get(f"e2e__{sy}"), recs.get(timing.tag(s0["name"], sy, 1))
     if not (e2e and e2e.get("ok")):   # configured, so it ran: missing or failed is a failure
         return "ERROR", [f"e2e leg e2e__{sy} " + ("missing" if not e2e else "failed")]
+    if timing.e2e_only(exp):   # no round 1 to compare with: said so, never a pass
+        return "NOT COMPARED", []
     if not (first and first.get("ok")):
         return None, []   # round 1 itself is missing / failed: reported as a skipped leg
     by_id = (exp["e2e"].get("tiebreak") or {}).get("mode") == "id"
@@ -679,11 +699,13 @@ def input_problems(run_dir, doc) -> list[str]:
 def run(run_dir, exp, exact_scan=None, cache_dir=None, mode=None) -> dict:
     """-> the checks.json document; `ok` false = a failed check. The check is check_mode's."""
     from bench import runner
+    from bench import timing
     t_all = time.time()
+    e2e_only = timing.e2e_only(exp)
     mode = check_mode(exp, exact_scan, mode)
     cache_dir = cache_dir or os.path.join(runner.RESULTS, "oracle_cache")
     rule = {"bound": BOUNDS.get(exp["modality"], "?") + "; gamma(m) = m u / (1 - m u), u = 2^-24",
-            "round": 1, "check": mode}
+            "round": "e2e" if e2e_only else 1, "check": mode}
     if mode == "light":
         from bench.verify import light
         rule["light"] = ("reported scores only, exact systems compared with each other: each "
@@ -704,7 +726,8 @@ def run(run_dir, exp, exact_scan=None, cache_dir=None, mode=None) -> dict:
     L.CACHE.clear()
     try:
         with L.threads(L.check_threads(exp)):
-            for s in exp["searches"]:
+            for s in ([e2e_search(exp, x) for x in exp["searches"]] if e2e_only
+                      else exp["searches"]):
                 try:
                     d = check_search(exp, run_dir, s, recs, doc["skipped"], mode, cache_dir)
                 except Exception as exc:  # noqa: BLE001  a check that cannot run is a failed check
@@ -730,6 +753,10 @@ def run(run_dir, exp, exact_scan=None, cache_dir=None, mode=None) -> dict:
     doc["problems"] += [f"leg {x['leg']} not checked: {x['why']}" for x in doc["skipped"]]
     doc["e2e"], p = e2e_check(exp, recs, run_dir)
     doc["problems"] += p
+    if doc["e2e"] == "NOT COMPARED":
+        doc["warnings"].append("e2e-only run (protocol.e2e_only): no warm rounds, so the e2e leg "
+                               "was not compared with round 1; each search checked the e2e "
+                               "leg's result on its own")
     doc["ok"] = not doc["problems"]
     doc["seconds"] = time.time() - t_all
     return doc
