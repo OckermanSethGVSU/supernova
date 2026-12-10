@@ -89,7 +89,7 @@ def _real_rows_zero(want, n, qs) -> bool:
         return True
     from nova_bf import pq_mask
 
-    bits = want.bits.cpu()[torch.from_numpy(np.asarray(qs, dtype=np.int64))]
+    bits = want.bits.cpu()[torch.from_numpy(np.array(qs, dtype=np.int64))]
     return not bool(pq_mask.unpack(bits, n).any())
 
 
@@ -348,9 +348,11 @@ def check_e2e(monkeypatch, tmp_path, window, with_unfiltered, cpu_topk=True):
     monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
     cdir, qpath = _dataset(tmp_path)
     searches = T._searches(with_unfiltered)
-    # launches per kernel: the gather runs only for row-index lists
+    # launches per kernel: the gather runs only for row-index lists. Spy on the scan's
+    # launch wrappers, not the argument builders: precompile calls the builders for
+    # every kernel version before the scan.
     index_flags = []
-    real_c, real_g = tb.text_bits_call, tb.gather_bits_call
+    real_c, real_g = tb.launch_combine, tb.launch_gather
 
     def spy_c(*a, **kw):
         index_flags.append(False)
@@ -359,8 +361,8 @@ def check_e2e(monkeypatch, tmp_path, window, with_unfiltered, cpu_topk=True):
     def spy_g(*a, **kw):
         index_flags.append(True)
         return real_g(*a, **kw)
-    monkeypatch.setattr(tb, "text_bits_call", spy_c)
-    monkeypatch.setattr(tb, "gather_bits_call", spy_g)
+    monkeypatch.setattr(tb, "launch_combine", spy_c)
+    monkeypatch.setattr(tb, "launch_gather", spy_g)
 
     def run(name):
         out = tmp_path / name
@@ -451,7 +453,7 @@ def check_wide(monkeypatch, seed, W, dev):
     compare_many(monkeypatch, cm[qsel], trs[:10] + trs[-6:], W, dev, "narrow")
 
 
-# --- empty parts skipped per slice --------------------------------------------
+# --- parts empty in most slices (launched anyway, zero bits) -----------------
 
 def regional_part(rng, n_rows, n_q, n_parts) -> TextPart:
     """Parts set only inside one random row range each, so most parts are
@@ -503,24 +505,27 @@ def check_regional(monkeypatch, seed, W, dev):
 
 
 def explicit_parts(n_rows=64):
-    """Rows: A 0-31, B 32-63, C 40-41, D 20-23, E 30-31 (dense)."""
+    """Rows: A 0-31, B 32-63, C 40-41, D 20-23, E 30-31 (dense), Z none."""
     nb = (n_rows + 7) // 8
 
     def rows(lo, hi):
         b = np.zeros(8 * nb, dtype=bool)
         b[lo:hi] = True
         return np.packbits(b)
-    parts = np.zeros((7, nb), dtype=np.uint8)
+    parts = np.zeros((8, nb), dtype=np.uint8)
     parts[ONES] = rows(0, n_rows)
     for i, (lo, hi) in enumerate(((0, 32), (32, 64), (40, 42), (20, 24), (30, 32))):
         parts[2 + i] = rows(lo, hi)
     return parts
 
 
-A, B, Cp, D, E = 2, 3, 4, 5, 6
+A, B, Cp, D, E, Z = 2, 3, 4, 5, 6, 7
+# Byte stride of the row edges the edge cases place bits and slices around:
+# the kernels' output block (BW) and the old host summary block.
+_EDGE_BYTES = 64
 
 
-# --- randomized: every mode at once, exact and approximate liveness ----------
+# --- randomized: every mode at once ------------------------------------------
 
 def edge_part(rng, n_rows, n_q, n_parts) -> TextPart:
     """A mix of part shapes: set only in one row range (so they die per
@@ -530,8 +535,8 @@ def edge_part(rng, n_rows, n_q, n_parts) -> TextPart:
     nb = (n_rows + 7) // 8
     nrng = np.random.default_rng(rng.randrange(1 << 30))
     parts = np.zeros((n_parts, nb), dtype=np.uint8)
-    edges = [r for k in range(nb // tb.BLOCK_BYTES + 1)
-             for r in (8 * tb.BLOCK_BYTES * k + d for d in (-9, -8, -1, 0, 1, 7, 8))
+    edges = [r for k in range(nb // _EDGE_BYTES + 1)
+             for r in (8 * _EDGE_BYTES * k + d for d in (-9, -8, -1, 0, 1, 7, 8))
              if 0 <= r < n_rows] + [0, n_rows - 1]
     for p in range(2, n_parts):
         kind = rng.choice(["range", "range", "edge", "dense"])
@@ -571,7 +576,7 @@ def edge_part(rng, n_rows, n_q, n_parts) -> TextPart:
 
 
 def _edge_slices_and_rows(rng, n) -> list:
-    blk = 8 * tb.BLOCK_BYTES
+    blk = 8 * _EDGE_BYTES
     starts = {0, 1, 7, 8, 9, n - 1, n - 8, rng.randrange(n)}
     starts |= {blk * k + d for k in range(1, n // blk + 1) for d in (-9, -1, 0, 3, 8)}
     trs = []
@@ -591,36 +596,54 @@ def _edge_slices_and_rows(rng, n) -> list:
     return trs
 
 
-def check_randomized(monkeypatch, seed, dev, budget=None):
-    """Random file size, rule shapes, window width, gather chunk and
-    exact-liveness budget (`budget`: None random, else that value; 0 makes
-    every row list take the block-level, approximate answer). Returns how
-    many row-list liveness answers were strict supersets of the exact one,
-    so a caller can check the approximate path was exercised."""
+def check_randomized(monkeypatch, seed, dev, dead_parts: float = 0.0):
+    """Random file size, rule shapes, window width and gather chunk.
+    `dead_parts`: the share of real parts emptied for the whole file, so
+    combinations die through their AND list or OR group and their queries
+    are left out of the launches. Returns how many queries were reported
+    dead (per mask, summed)."""
     rng = random.Random(7300 + seed)
     n = rng.choice([9, 77, 511, 513, 1031, rng.randint(1, 1400)])
     cm = edge_part(rng, n, rng.randint(1, 24), rng.randint(3, 20))
-    if budget is None:
-        budget = rng.choice([0, 1, 40, tb.EXACT_ROWS_BUDGET])
-    monkeypatch.setattr(tb, "EXACT_ROWS_BUDGET", budget)
-    loose = [0]
-    real = tb.rows_part_live
-
-    def spy(parts, blk, rows):
-        got = real(parts, blk, rows)
-        bits = np.unpackbits(parts, axis=1).astype(bool)
-        exact = bits[:, rows].any(axis=1) if len(rows) else np.zeros(len(parts), bool)
-        assert not (exact & ~got).any(), "rows_part_live dropped a live part"
-        loose[0] += int((got & ~exact).any())
-        return got
-    monkeypatch.setattr(tb, "rows_part_live", spy)
+    if dead_parts:
+        for p in range(2, cm.parts.shape[0]):
+            if rng.random() < dead_parts:
+                cm.parts[p] = 0
     W = rng.choice([None, None, 1, 2, 7, 64, 65])
     chunk = rng.choice([None, 1, 3, 64])
     trs = _edge_slices_and_rows(rng, n)
-    compare_many(monkeypatch, cm, trs, W, dev, f"randomized seed={seed} budget={budget}",
-                 chunk=chunk)
+    got = compare_many(monkeypatch, cm, trs, W, dev, f"randomized seed={seed}", chunk=chunk)
+    n_dead = sum(len(g.dead) for g, _ in got if g is not None)
     qsel = np.array(sorted(rng.sample(range(cm.n_queries), rng.randint(1, cm.n_queries))),
                     dtype=np.int64)
     compare_many(monkeypatch, cm[qsel], trs[:8], W, dev, f"randomized seed={seed} narrowed",
                  chunk=chunk)
-    return loose[0]
+    return n_dead
+
+
+def check_random_row_lists(monkeypatch, seed, dev):
+    """Row lists only (what compaction hands the scorer), random over a
+    file with many parts empty file-wide (so many queries are left out of
+    the launches) and many more empty in a given slice (launched anyway,
+    giving zero bits): sorted, unsorted, duplicated, clustered and spread,
+    with parts whole or windowed and the gather table chunked. Returns how
+    many queries were reported dead."""
+    rng = random.Random(8800 + seed)
+    nrng = np.random.default_rng(8800 + seed)
+    n = rng.choice([64, 517, 2048, rng.randint(1, 3000)])
+    cm = regional_part(rng, n, rng.randint(1, 40), rng.randint(4, 40))
+    for p in range(2, cm.parts.shape[0]):
+        if rng.random() < 0.4:
+            cm.parts[p] = 0
+    trs = []
+    for _ in range(8):
+        k = rng.randint(0, min(n, 600))
+        trs.append(np.sort(nrng.choice(n, k, replace=False)).astype(np.int64))
+    for _ in range(3):
+        trs.append(nrng.integers(0, n, rng.randint(1, 400)).astype(np.int64))
+    r0 = rng.randrange(n)
+    trs.append(np.arange(r0, min(n, r0 + 90), 3, dtype=np.int64))
+    W = rng.choice([None, None, 1, 3, 64, 65])
+    got = compare_many(monkeypatch, cm, trs, W, dev, f"row lists seed={seed}",
+                       chunk=rng.choice([None, 1, 5, 64]))
+    return max((len(g.dead) for g, _ in got if g is not None), default=0)

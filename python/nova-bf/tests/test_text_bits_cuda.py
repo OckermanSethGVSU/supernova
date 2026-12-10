@@ -64,6 +64,17 @@ def test_regional_parts_skip_exactly(monkeypatch, seed, W):
     K.check_regional(monkeypatch, seed, W, DEV)
 
 
+@pytest.mark.parametrize("seed", range(40))
+def test_randomized_bits_identical(monkeypatch, seed):
+    K.check_randomized(monkeypatch, seed, DEV)
+    K.check_randomized(monkeypatch, seed, DEV, dead_parts=0.6)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_random_row_lists_with_many_dead_parts(monkeypatch, seed):
+    K.check_random_row_lists(monkeypatch, seed, DEV)
+
+
 @pytest.mark.parametrize("W", [None, 37, 4096])
 def test_large_slices_identical(monkeypatch, W):
     """Production-like sizes: many queries and parts, slices of thousands of

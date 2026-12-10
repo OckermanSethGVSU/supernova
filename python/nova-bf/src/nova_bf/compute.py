@@ -3224,16 +3224,76 @@ def _text_bits_launch(fn, *a, **kw):
         return None
 
 
+class _TextBitsHost:
+    """A text mask's launch lists for the text bits kernels, fixed for the
+    whole file (`_text_bits_host`).
+
+    `host` packs, as int32, the part liveness flags (`n_parts`), the
+    queries to launch (`n_live`), and the parts a row-list gather copies
+    (`n_used`), so they reach the device in one upload. `dead` lists the
+    queries left out (sorted int64, read-only)."""
+
+    __slots__ = ("host", "n_parts", "n_live", "n_used", "dead")
+
+    def __init__(self, host, n_parts, n_live, n_used, dead):
+        self.host = host
+        self.n_parts = n_parts
+        self.n_live = n_live
+        self.n_used = n_used
+        self.dead = dead
+
+
+def _text_bits_host(cm: "TextPart") -> _TextBitsHost:
+    """The kernels' launch lists for `cm`, built once per mask from host data.
+
+    A part with no set bit anywhere in the file is dead in every slice, and
+    so is a combination that needs one (in its AND list, or as its OR
+    group's only parts): its queries' bytes are zero everywhere and they are
+    not launched. Everything else is launched for every slice, whether or
+    not it has a bit there; the kernels then just produce zero bits, which
+    costs device time but no per-slice host work. The scan's build thread
+    calls this ahead of time, so the consumer thread finds it cached."""
+    got = cm._kernel_host
+    if got is None:
+        tb = text_bits_triton
+        live = cm.part_any()
+        c_live = tb.combo_liveness(live, cm.or_idx, cm.combo_group, cm.and_idx)
+        q_live = c_live[cm.combo_of_query]
+        qlist = np.flatnonzero(q_live)
+        used = (tb.used_parts(live, cm.or_idx, cm.combo_group, cm.and_idx, c_live)
+                if len(qlist) else np.zeros(0, dtype=np.int64))
+        dead = np.flatnonzero(~q_live)
+        dead.flags.writeable = False
+        host = np.concatenate([live.astype(np.int32), qlist.astype(np.int32),
+                               used.astype(np.int32)])
+        got = cm._kernel_host = _TextBitsHost(host, len(live), len(qlist), len(used), dead)
+    return got
+
+
+def _text_bits_device(cm: "TextPart", hs: _TextBitsHost, dev):
+    """`(plive, qlist, used)` int32 tensors on `dev`: `hs` uploaded once per
+    device and kept with the mask's other device index tensors (dropped by
+    `TextPart.release_device`). The copy is queued without waiting for the
+    device; `hs.host` stays alive in the mask's cache meanwhile."""
+    import torch
+
+    key = (str(dev), "text_bits")
+    up = cm._dev.get(key)
+    if up is None:
+        up = cm._dev[key] = torch.from_numpy(hs.host).to(dev, non_blocking=True)
+    o1 = hs.n_parts
+    o2 = o1 + hs.n_live
+    return up[:o1], up[o1:o2], up[o2:o2 + hs.n_used]
+
+
 def _combo_bits_kernel(cm: "TextPart", true_rows, device):
     """Build per-query text masks using Triton, matching PyTorch output
     including padding bits.
 
-    Host-side checks skip empty parts and all-zero combinations without
-    device synchronization. `dead` identifies queries known to match no
-    rows in the slice.
-
-    Contiguous slices require one combine launch per resident window.
-    Indexed slices gather and pack selected bits before combining them.
+    Contiguous slices need one combine launch per resident window. Indexed
+    slices gather and pack selected bits before combining them. Which parts and queries are launched is decided once per
+    file (`_text_bits_host`), so per slice the host only uploads the row list.
+    `dead` lists the queries known from file-level data to match no rows.
 
     Returns `CellBits`, None if no rows match, or `_KERNEL_DECLINED`
     when the slice requires fallback to PyTorch.
@@ -3241,11 +3301,11 @@ def _combo_bits_kernel(cm: "TextPart", true_rows, device):
     import torch
 
     tb = text_bits_triton
+    is_slice = isinstance(true_rows, slice)
     n = _combo_rows_live(cm, true_rows)
     if n is None:
         return None
-    parts = cm.parts
-    n_p, nb = parts.shape
+    n_p, nb = cm.parts.shape
     w_out = (n + 7) >> 3
     if not tb.grid_fits(w_out):
         tb.decline("grid")
@@ -3253,46 +3313,20 @@ def _combo_bits_kernel(cm: "TextPart", true_rows, device):
     if 8 * nb > tb.MAX_RUNTIME_INT or cm.n_queries > tb.MAX_RUNTIME_INT:
         tb.decline("size")
         return _KERNEL_DECLINED
-    blk = cm.block_any()
-    is_slice = isinstance(true_rows, slice)
-    if is_slice:
-        r0, r1 = true_rows.start, true_rows.stop
-        b0, b1 = r0 >> 3, (r1 + 7) >> 3
-        # The output's bits are rows r0 .. cover - 1: the slice, then (padding
-        # bits) the rows after it up to the end of its last source byte.
-        cover = min(r0 + 8 * w_out, 8 * b1)
-        live_real = tb.slice_part_live(parts, blk, r0, r1)
-        live = live_real | tb.slice_part_live(parts, blk, r1, cover)
-    else:
-        rows_np = np.ascontiguousarray(true_rows, dtype=np.int64)
-        live = live_real = tb.rows_part_live(parts, blk, rows_np)
-    c_live = tb.combo_liveness(live, cm.or_idx, cm.combo_group, cm.and_idx)
-    c_real = c_live if live_real is live else tb.combo_liveness(
-        live_real, cm.or_idx, cm.combo_group, cm.and_idx)
-    cq_np = cm.combo_of_query
-    qlist = np.flatnonzero(c_live[cq_np])
-    dead = np.flatnonzero(~c_real[cq_np])
-    n_q, n_live = cm.n_queries, len(qlist)
-    used = (tb.used_parts(live, cm.or_idx, cm.combo_group, cm.and_idx, c_live)
-            if not is_slice and n_live else np.zeros(0, dtype=np.int64))
+    hs = _text_bits_host(cm)
+    n_q, n_live, dead = cm.n_queries, hs.n_live, hs.dead
 
     ent = _resident_entry(cm, device)
     W = ent.width
     dev = ent.buf.device
     or_t, group_t, and_t, cq_t = cm.device_index(dev)
-    # One upload per slice: part liveness, the live queries, and for a row
-    # list the parts to gather and the rows.
-    pieces = [live.astype(np.int32), qlist.astype(np.int32), used.astype(np.int32)]
-    if not is_slice:
-        pieces.append(rows_np.astype(np.int32))
-    host = np.concatenate(pieces)
-    up = torch.from_numpy(host).to(dev, non_blocking=True)
-    o1, o2, o3 = n_p, n_p + n_live, n_p + n_live + len(used)
-    plive_t, qlist_t, used_t = up[:o1], up[o1:o2], up[o2:o3]
+    plive_t, qlist_t, used_t = _text_bits_device(cm, hs, dev)
     zero_fill = n_live < n_q
     launches = 0
 
     if is_slice:
+        r0, r1 = true_rows.start, true_rows.stop
+        b0, b1 = r0 >> 3, (r1 + 7) >> 3
         # Window k holds source byte columns [k W, (k + 1) W); output byte j
         # reads source bytes b0 + j and b0 + j + 1.
         plan = [(k, max(0, k * W - b0 - 1), min(w_out, (k + 1) * W - b0))
@@ -3311,7 +3345,9 @@ def _combo_bits_kernel(cm: "TextPart", true_rows, device):
                     return _KERNEL_DECLINED
                 launches += got
     else:
-        rows_t = up[o3:]
+        rows_np = np.asarray(true_rows)
+        rows_t = (torch.from_numpy(rows_np.astype(np.int32)).to(dev, non_blocking=True)
+                  if n_live else None)
         out = (torch.zeros if zero_fill else torch.empty)(
             (n_q, w_out), dtype=torch.uint8, device=dev)
         # The packed gather table holds a row per part (only the referenced
@@ -3337,7 +3373,7 @@ def _combo_bits_kernel(cm: "TextPart", true_rows, device):
                 win = _resident_window(cm, device, k)
                 got = _text_bits_launch(
                     tb.launch_gather, win, k * W, k * W + int(win.shape[1]), used_t,
-                    len(used), rows_t, n, P, j0, j_lo, j_hi, accum=accum)
+                    hs.n_used, rows_t, n, P, j0, j_lo, j_hi, accum=accum)
                 if got is None:
                     return _KERNEL_DECLINED
                 launches += got
@@ -10143,9 +10179,9 @@ def run_compute(
             return release
 
         # Whether packed text masks will be built by the text bits kernels
-        # (CUDA, kernels on, packed per-query masks): only then is the per-file
-        # part summary they read worth computing ahead.
-        warm_text_blocks = (text_bits_triton.kernel_ok(device)
+        # (CUDA, kernels on, packed per-query masks): only then are their
+        # per-file launch lists worth building ahead.
+        warm_text_bits = (text_bits_triton.kernel_ok(device)
                             and pq_mask.mode(device) == "packed")
 
         def _build_file(state: list, release_uncompacted=None) -> None:
@@ -10203,10 +10239,10 @@ def run_compute(
                 if isinstance(mask, FilterPlan):
                     for part in mask.masks():
                         part.union_packed()
-                        # and the per-block summary the text bits kernels
-                        # use to skip empty parts per slice, when they will run
-                        if warm_text_blocks:
-                            part.block_any()
+                        # and the text bits kernels' per-file launch lists,
+                        # when they will run
+                        if warm_text_bits:
+                            _text_bits_host(part)
                 keeps[f] = mask
 
             # GPU-eligible filters share/deduplicate corpus leaf arrays.

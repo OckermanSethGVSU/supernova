@@ -16,6 +16,11 @@ can match"):
   a multiple of 8) and row-index lists (sorted, unsorted, duplicated,
   empty), with `parts` held whole or in column windows of 1+ bytes;
 - a launch failure and an over-wide grid both fall back to the torch chain;
+- contiguous slices and row lists both take the kernel by default, with
+  no declines;
+- the per-file launch lists (`compute._text_bits_host`) belong to one mask:
+  narrowings and other files' masks get their own, device copies are
+  dropped with the mask's;
 - the precompile step covers every version a launch uses;
 - `run_compute` end to end with packed per-query masks: identical outputs
   with the kernel on and off, with compaction (row-index lists) and without
@@ -59,10 +64,11 @@ def test_the_interpreted_suite_passes():
 
 def test_precompile_covers_every_launch_shape():
     """The setup phase plans 4 versions (combine and gather, each single or
-    windowed launch), and launches of any sizes, offsets, rule widths and
-    tensor alignments map onto them: the kernels specialize on no runtime
-    value below 2^31. Runs outside the interpreter, where kernels carry
-    their specialization lists."""
+    windowed launch: contiguous slices spanning several resident windows
+    accumulate in the combine, row lists in the gather), and launches of any
+    sizes, offsets, rule widths and tensor alignments map onto them: the
+    kernels specialize on no runtime value below 2^31. Runs outside the
+    interpreter, where kernels carry their specialization lists."""
     if _CHILD:
         pytest.skip("needs the compiled (not interpreted) kernel object")
     torch = pytest.importorskip("torch")
@@ -167,26 +173,35 @@ if _CHILD:
     @pytest.mark.parametrize("W", [None, 1, 4])
     @pytest.mark.parametrize("seed", range(20))
     def test_regional_parts_skip_exactly(monkeypatch, seed, W):
-        """Parts set only in one row range each: most are empty per slice, so
-        queries are zero-filled; bytes stay identical."""
+        """Parts set only in one row range each: most are empty per slice
+        (launched anyway, giving zero bits); bytes stay identical."""
         K.check_regional(monkeypatch, seed, W, DEV)
 
     @pytest.mark.parametrize("seed", range(40))
     def test_randomized_bits_identical(monkeypatch, seed):
         """Everything random at once: contiguous slices and row lists around
         byte and block edges, padding garbage, windowed (OR-accumulated)
-        launches, chunked gathers, dead combinations, and the exact-liveness
-        budget, from exact down to always approximate."""
+        launches, chunked gathers, dead combinations."""
         K.check_randomized(monkeypatch, seed, DEV)
 
-    def test_approximate_liveness_is_exercised(monkeypatch):
-        """With no exact-check budget, row lists use the block-level part
-        liveness, which keeps parts with no bit at the listed rows: they are
-        gathered and read, and the bytes, None and `dead` stay correct."""
-        assert sum(K.check_randomized(monkeypatch, s, DEV, budget=0) for s in range(6)) > 0
+    @pytest.mark.parametrize("seed", range(12))
+    def test_randomized_with_parts_empty_file_wide(monkeypatch, seed):
+        """As above with most parts emptied for the whole file: their
+        combinations' queries are left out of the launches and zero-filled."""
+        K.check_randomized(monkeypatch, seed, DEV, dead_parts=0.6)
 
-    def test_regional_parts_do_skip(monkeypatch):
-        assert sum(K.check_regional(monkeypatch, s, None, DEV) for s in range(5)) > 0
+    def test_parts_empty_file_wide_leave_queries_out(monkeypatch):
+        assert sum(K.check_randomized(monkeypatch, s, DEV, dead_parts=0.6)
+                   for s in range(4)) > 0
+
+    @pytest.mark.parametrize("seed", range(20))
+    def test_random_row_lists_with_many_dead_parts(monkeypatch, seed):
+        """Random row lists over a file where many parts are empty file-wide
+        and most of the rest are empty in a given list."""
+        K.check_random_row_lists(monkeypatch, seed, DEV)
+
+    def test_random_row_lists_do_leave_queries_out(monkeypatch):
+        assert sum(K.check_random_row_lists(monkeypatch, s, DEV) for s in range(6)) > 0
 
     def _explicit(and_lists, or_lists, n_rows=64):
         n_c = len(and_lists)
@@ -198,44 +213,155 @@ if _CHILD:
         return F.TextPart(K.explicit_parts(n_rows), n_rows, and_idx, or_idx,
                           np.arange(n_c), np.arange(n_c))
 
-    # Queries: 0 must A; 1 must B; 2 should B or C; 3 should B or D; 4 must E.
-    # A = rows 0-31, B 32-63, C 40-41, D 20-23, E 30-31.
-    EXPLICIT = ([[K.A], [K.B], [K.ONES], [K.ONES], [K.E]],
-                [[K.ONES], [K.ONES], [K.B, K.Cp], [K.B, K.D], [K.ONES]])
+    # Queries: 0 must A; 1 must B; 2 should B or C; 3 should B or D; 4 must E;
+    # 5 must Z; 6 should Z; 7 should Z or A; 8 must A and Z.
+    # A = rows 0-31, B 32-63, C 40-41, D 20-23, E 30-31, Z none (empty in
+    # the whole file).
+    EXPLICIT = ([[K.A], [K.B], [K.ONES], [K.ONES], [K.E], [K.Z], [K.ONES], [K.ONES],
+                 [K.A, K.Z]],
+                [[K.ONES], [K.ONES], [K.B, K.Cp], [K.B, K.D], [K.ONES], [K.ONES], [K.Z],
+                 [K.Z, K.A], [K.ONES]])
 
     @pytest.mark.parametrize("W", [None, 1, 2])
-    @pytest.mark.parametrize("rows, dead, zero_filled", [
-        # must empty (1), every OR part empty (2), some OR parts empty (3 is
-        # live through D); 4's only part is set in rows 30-31, which the
-        # slice's output bytes still carry as padding bits: dead, but built
-        pytest.param(slice(0, 30), [1, 2, 4], 2, id="slice-head"),
-        # as a row list there are no padding bits: 4 is zero-filled too
-        pytest.param(np.arange(30, dtype=np.int64), [1, 2, 4], 3, id="rows-head"),
-        pytest.param(slice(32, 64), [0, 4], 2, id="slice-tail"),
-        pytest.param(np.arange(33, 64, 2, dtype=np.int64), [0, 4], 2, id="rows-tail"),
-        pytest.param(slice(0, 64), [], 0, id="slice-none-dead"),
-        pytest.param(np.array([3, 35, 31, 21], dtype=np.int64), [], 0, id="rows-none-dead"),
+    @pytest.mark.parametrize("rows", [
+        pytest.param(slice(0, 30), id="slice-head"),
+        pytest.param(np.arange(30, dtype=np.int64), id="rows-head"),
+        pytest.param(slice(32, 64), id="slice-tail"),
+        pytest.param(np.arange(33, 64, 2, dtype=np.int64), id="rows-tail"),
+        pytest.param(slice(0, 64), id="slice-all"),
+        pytest.param(np.array([3, 35, 31, 21], dtype=np.int64), id="rows-mixed"),
     ])
-    def test_explicit_skips(monkeypatch, W, rows, dead, zero_filled):
+    def test_explicit_skips(monkeypatch, W, rows):
+        """Liveness is per file: the queries needing Z (5, 6, 8) are dead in
+        every slice and left out of the launch; the queries with nothing in
+        this slice only (e.g. 1 in the head rows) are built, as zero bits."""
         cm = _explicit(*EXPLICIT)
-        before = tb.usage()["zero_filled_query_slices"]
+        before = tb.usage()
         (got, want), = K.compare_many(monkeypatch, cm, [rows], W, DEV, "explicit")
-        assert got.dead.tolist() == dead
-        assert tb.usage()["zero_filled_query_slices"] - before == zero_filled
+        after = tb.usage()
+        assert got.dead.tolist() == [5, 6, 8]
+        assert after["zero_filled_query_slices"] - before["zero_filled_query_slices"] == 3
+        assert after["query_slices"] - before["query_slices"] == 9
 
     @pytest.mark.parametrize("rows", [slice(0, 30), slice(3, 17),
                                       np.arange(2, 30, 3, dtype=np.int64)])
     def test_all_queries_dead_launches_nothing(monkeypatch, rows):
-        """Every combination needs two parts that never share a row (A and B,
-        D and B, A and C): the host union (a superset for this shape) still
-        says "maybe", the kernel path zero-fills every query without a
-        launch, same bytes."""
-        cm = _explicit([[K.A, K.B], [K.D, K.B], [K.A, K.Cp]], [[K.ONES]] * 3)
+        """Every combination needs Z, empty in the whole file: the host union
+        already says no row can match, so both paths return None and nothing
+        is launched."""
+        cm = _explicit([[K.A, K.Z], [K.Z], [K.ONES]], [[K.ONES], [K.ONES], [K.Z, K.ZERO]])
         before = tb.usage()
         (got, want), = K.compare_many(monkeypatch, cm, [rows], None, DEV, "all dead")
-        assert got is not None and not bool(got.bits.any())
-        assert got.dead.tolist() == [0, 1, 2]
+        assert got is None
         assert tb.usage()["launches"] == before["launches"]
+
+    def test_no_live_query_zero_fills_without_a_launch(monkeypatch):
+        """If the union still says "maybe" but every query is dead file-wide
+        (the union is a superset for some shapes), the kernel path returns
+        all-zero bits for every query without a launch."""
+        cm = _explicit([[K.A, K.Z], [K.Z]], [[K.ONES], [K.ONES]])
+        monkeypatch.setattr(C, "_combo_rows_live", lambda cm, tr: 30)
+        before = tb.usage()
+        got = C._combo_bits_device(cm, np.arange(30, dtype=np.int64), DEV)
+        assert got is not None and tuple(got.bits.shape) == (2, 4)
+        assert not bool(got.bits.any()) and got.dead.tolist() == [0, 1]
+        assert tb.usage()["launches"] == before["launches"]
+        assert tb.usage()["slices"] == before["slices"] + 1
+
+    @pytest.mark.parametrize("rows", [slice(0, 30), np.arange(2, 30, 3, dtype=np.int64)])
+    def test_dead_only_in_the_slice_is_built(monkeypatch, rows):
+        """Combinations needing two parts that never share a row (A and B, D
+        and B, A and C) allow nothing anywhere, but every part has bits
+        somewhere in the file: they are launched, give zero bits, and are not
+        reported dead."""
+        cm = _explicit([[K.A, K.B], [K.D, K.B], [K.A, K.Cp]], [[K.ONES]] * 3)
+        before = tb.usage()
+        (got, want), = K.compare_many(monkeypatch, cm, [rows], None, DEV, "slice dead")
+        assert got is not None and not bool(got.bits.any())
+        assert got.dead.tolist() == []
+        assert tb.usage()["launches"] > before["launches"]
+
+    # --- default routing -------------------------------------------------
+
+    def test_contiguous_slices_take_the_kernel_by_default(monkeypatch):
+        """With no switch set, contiguous slices and row lists alike are built
+        by the kernel (same bytes as the torch chain), with no declines."""
+        cm = K.synthetic_part(random.Random(11), n_rows=90, n_q=7, n_parts=9, all_live=True)
+        trs = [slice(3, 80), slice(0, 90), slice(17, 18)]
+        rows = np.arange(1, 90, 4, dtype=np.int64)
+        want = [K.reference(monkeypatch, cm, tr, DEV) for tr in trs + [rows]]
+        tb.reset_usage()
+        launched = []
+        real = tb.launch_combine
+
+        def spy(*a, **kw):
+            launched.append(1)
+            return real(*a, **kw)
+        monkeypatch.setattr(tb, "launch_combine", spy)
+        for tr, w in zip(trs, want):
+            K.assert_same(C._combo_bits_device(cm, tr, DEV), w, str(tr))
+        u = tb.usage()
+        assert u["declines"] == {} and u["slices"] == len(trs)
+        assert len(launched) >= len(trs)
+        K.assert_same(C._combo_bits_device(cm, rows, DEV), want[-1], "rows")
+        u = tb.usage()
+        assert u["declines"] == {} and u["slices"] == 1 + len(trs)
+
+    # --- per-file launch lists ---------------------------------------------
+
+    def test_launch_lists_belong_to_one_mask(monkeypatch):
+        """`_text_bits_host` is cached per mask: a narrowing (other queries,
+        maybe fewer combinations) builds its own, sharing only the per-part
+        summary; another file's mask has its own; releasing the device
+        copies keeps the host lists and re-uploads on the next slice. Slices
+        of the three masks interleaved all stay identical to the torch
+        chain."""
+        rng = random.Random(21)
+        a = K.edge_part(rng, 300, 12, 14)
+        a.parts[5] = 0                                    # empty file-wide in a only
+        b = K.edge_part(random.Random(22), 300, 12, 14)
+        sub = a[np.array([0, 3, 4, 9, 11])]
+        ha = C._text_bits_host(a)
+        assert C._text_bits_host(a) is ha
+        hs = C._text_bits_host(sub)
+        assert hs is not ha and sub._host is a._host
+        assert a._host["part_any"] is sub.part_any()
+        assert not a.part_any()[5]
+        assert hs.n_live <= 5 and set(hs.dead) <= set(range(5))
+        hb = C._text_bits_host(b)
+        assert hb is not ha and b._kernel_host is hb
+        assert b.part_any() is not a.part_any()
+        # the lists are what liveness says, per mask
+        for m in (a, sub, b):
+            h = C._text_bits_host(m)
+            live = m.parts.any(axis=1)
+            c_live = np.array([live[m.or_idx[m.combo_group[c]]].any()
+                               and live[m.and_idx[c]].all() for c in range(m.n_combos)])
+            q_live = c_live[m.combo_of_query]
+            assert h.dead.tolist() == np.flatnonzero(~q_live).tolist()
+            assert h.n_live == int(q_live.sum())
+            assert h.host[:h.n_parts].tolist() == live.astype(int).tolist()
+        nrng = np.random.default_rng(5)
+        trs = [np.sort(nrng.choice(300, 40, replace=False)).astype(np.int64)
+               for _ in range(3)] + [slice(7, 200)]
+        for m in (a, sub, b):
+            C._resident_release(m)
+        want = {id(m): [K.reference(monkeypatch, m, tr, DEV) for tr in trs]
+                for m in (a, sub, b)}
+        for i, tr in enumerate(trs):
+            for m in (a, b, sub):
+                got = C._combo_bits_device(m, tr, DEV)
+                K.assert_same(got, want[id(m)][i], f"{i}")
+                if got is not None:
+                    assert got.dead is C._text_bits_host(m).dead
+        key = (str(torch.device(DEV)), "text_bits")
+        assert key in a._dev and key in sub._dev and key in b._dev
+        C._resident_release(a)
+        assert key not in a._dev and a._kernel_host is ha
+        assert key in b._dev and key in sub._dev           # their own copies stay
+        for i, tr in enumerate(trs):
+            K.assert_same(C._combo_bits_device(a, tr, DEV), want[id(a)][i], f"again {i}")
+        assert key in a._dev
 
     @pytest.mark.parametrize("W", [None, 1])
     def test_edge_slices_and_rows(monkeypatch, W):

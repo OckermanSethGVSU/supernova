@@ -161,8 +161,10 @@ def main(argv=None) -> int:
     t0 = time.perf_counter()
     n_q = args.queries
     cm = build_mask(args.rows, n_q, args.parts, args.must, args.should, args.seed)
+    from nova_bf import compute as C
+
     cm.union_packed()
-    cm.block_any()
+    C._text_bits_host(cm)
     print(f"mask: {cm.parts.shape[0]} parts x {cm.parts.shape[1]} bytes, {n_q} queries, "
           f"built in {time.perf_counter() - t0:.1f} s")
     if not tb.kernel_ok(args.device):

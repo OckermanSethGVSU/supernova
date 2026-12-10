@@ -1,29 +1,24 @@
-"""Build packed per-query text filter masks using Triton kernels.
+"""Build packed per-query text filter masks using Triton.
 
-Each distinct phrase or domain match has a packed bitmap. Query masks
-are formed by combining these bitmaps according to their OR/AND conditions.
+Each distinct phrase or domain match has a bitmap. Query masks combine
+these bitmaps according to their AND/OR conditions.
 
-- Contiguous slices use one kernel launch to combine and align bitmaps.
-- Indexed slices first gather the selected row bits, then combine them.
-  Shared phrase bitmaps are gathered only once.
-- Query masks are written directly without intermediate combination tables.
-- Host-side liveness checks skip empty bitmaps and combinations without
-  device synchronization. Queries matching no rows are recorded in CellBits.
-- Windowed bitmaps are processed sequentially, OR-ing each window's
-  contribution into the output.
+- Indexed slices gather selected row bits before combining, reusing
+  gathered bitmaps across queries.
+- Contiguous slices combine and align bitmaps in one launch per window.
+- Masks are written directly without intermediate combination tables.
+- Empty filter parts and queries that cannot match are identified once
+  per file and skipped. Dead queries are recorded in `CellBits`.
+  No per-slice liveness checks are performed to minimize host overhead.
+- Windows are processed sequentially, OR-ing their results into the output.
 
-Output is byte-identical to the PyTorch implementation, including padding
-bits (past the slice's last row), although no consumer reads those: the
-top-K mask load and `pq_mask.unpack` stop at the slice's column count.
+Output matches the PyTorch implementation byte-for-byte, including unused
+padding bits.
 
-NOVA_BF_NO_TEXT_BITS_KERNEL disables the Triton path. An exception raised
-while launching (compilation, argument binding, or an error the launch call
-itself reports), other than out of memory, disables it for the remaining
-process and that slice falls back to PyTorch. A fault while the kernel runs
-on the GPU (e.g. an illegal address) is asynchronous: it surfaces at a
-later synchronizing call outside the launch, is not caught here, and leaves
-the CUDA context unusable, so there is no fallback for it. No sync is added
-to catch such faults.
+NOVA_BF_NO_TEXT_BITS_KERNEL disables the Triton path. Synchronous launch
+errors (except OOM) disable it for the rest of the process and fall back
+to PyTorch. Asynchronous GPU faults propagate without fallback; no extra
+synchronization is introduced to catch them.
 """
 
 from __future__ import annotations
@@ -41,21 +36,13 @@ BP = 16          # parts per program (gather)
 BW = 64          # output bytes per program
 NUM_WARPS = 4
 MAX_GRID_Y = 65535
-# Bytes of `parts` summarised by one entry of `filters.TextPart.block_any`.
-BLOCK_BYTES = 64
-# Most (candidate parts x listed rows) bit checks `rows_part_live` makes to
-# turn its block-level answer exact; above it the block-level answer (a
-# superset of the live parts) is used as is. The check runs on the scan's
-# consumer thread and only tightens the zero fill and the `dead` report, so
-# it is kept small.
-EXACT_ROWS_BUDGET = 1 << 16
 
 _UNAVAILABLE: str | None = None
 _LAUNCHES = 0
 _SLICES = 0
 _DECLINES: dict = {}
 _QUERY_SLICES = 0        # (query, slice) pairs built by the kernels
-_DEAD_QUERY_SLICES = 0   # of those, known to allow no real row of the slice
+_DEAD_QUERY_SLICES = 0   # of those, known from file-level data to allow no row
 _ZERO_FILLED = 0         # of those, left out of the launch (all-zero bytes)
 
 # Leave runtime values and alignment unspecialized so precompilation needs
@@ -201,71 +188,6 @@ def disable(exc: BaseException) -> None:
 
 # -- host-side liveness ---------------------------------------------------------
 
-def block_any(parts: np.ndarray) -> np.ndarray:
-    """`(ceil(n_bytes / BLOCK_BYTES), n_parts)` bool, C-contiguous: whether
-    each part has a set bit in each block of BLOCK_BYTES bytes (the last
-    block may be short). Blocks are the leading axis so that selecting a
-    slice's blocks reads whole contiguous rows."""
-    n_p, nb = parts.shape
-    n_full = nb // BLOCK_BYTES
-    out = np.zeros((n_p, -(-nb // BLOCK_BYTES)), dtype=bool)
-    if n_full:
-        np.any(parts[:, :n_full * BLOCK_BYTES].reshape(n_p, n_full, BLOCK_BYTES),
-               axis=2, out=out[:, :n_full])
-    if nb > n_full * BLOCK_BYTES:
-        np.any(parts[:, n_full * BLOCK_BYTES:], axis=1, out=out[:, n_full])
-    return np.ascontiguousarray(out.T)
-
-
-def _bytes_any(parts: np.ndarray, lo: int, hi: int) -> np.ndarray:
-    if hi <= lo:
-        return np.zeros(parts.shape[0], dtype=bool)
-    return parts[:, lo:hi].any(axis=1)
-
-
-def slice_part_live(parts: np.ndarray, blk: np.ndarray, a: int, b: int) -> np.ndarray:
-    """`(n_parts,)` bool: whether each part has a set bit among bits (rows)
-    `a .. b - 1`. Exact."""
-    n_p = parts.shape[0]
-    if b <= a:
-        return np.zeros(n_p, dtype=bool)
-    ba, bl = a >> 3, (b - 1) >> 3
-    head = 0xFF >> (a & 7)
-    tail = (0xFF << (7 - ((b - 1) & 7))) & 0xFF
-    if ba == bl:
-        return (parts[:, ba] & np.uint8(head & tail)) != 0
-    live = ((parts[:, ba] & np.uint8(head)) | (parts[:, bl] & np.uint8(tail))) != 0
-    # Whole bytes ba + 1 .. bl - 1: whole blocks from the summary, the rest
-    # byte by byte.
-    m0, m1 = ba + 1, bl
-    k0, k1 = -(-m0 // BLOCK_BYTES), m1 // BLOCK_BYTES
-    if k0 < k1:
-        live |= blk[k0:k1].any(axis=0)
-        live |= _bytes_any(parts, m0, k0 * BLOCK_BYTES)
-        live |= _bytes_any(parts, k1 * BLOCK_BYTES, m1)
-    else:
-        live |= _bytes_any(parts, m0, m1)
-    return live
-
-
-def rows_part_live(parts: np.ndarray, blk: np.ndarray, rows: np.ndarray) -> np.ndarray:
-    """`(n_parts,)` bool: whether each part may have a set bit at one of
-    `rows`. Never False for a part that has one. Exact when the parts live
-    at block level are few enough to check bit by bit (`EXACT_ROWS_BUDGET`),
-    else the block-level answer."""
-    n_p = parts.shape[0]
-    if len(rows) == 0:
-        return np.zeros(n_p, dtype=bool)
-    byt = rows >> 3
-    ks = np.unique(byt // BLOCK_BYTES)
-    live = blk[ks].any(axis=0)
-    cand = np.flatnonzero(live)
-    if 0 < len(cand) and len(cand) * len(rows) <= EXACT_ROWS_BUDGET:
-        sel = (np.uint8(1) << (7 - (rows & 7)).astype(np.uint8))
-        live[cand] = (parts[np.ix_(cand, byt)] & sel).any(axis=1)
-    return live
-
-
 def combo_liveness(part_live: np.ndarray, or_idx: np.ndarray, combo_group: np.ndarray,
                    and_idx: np.ndarray) -> np.ndarray:
     """`(n_combos,)` bool: False for a combination that is all zero given
@@ -365,8 +287,9 @@ def usage() -> dict:
     """For the run manifest: whether the kernels were permitted, slices they
     built and their launches, slices that took the torch chain while they
     were permitted (by reason), why they are unavailable, if they are, and
-    (query, slice) pairs: built, known to allow no real row (`dead`, what a
-    scoring-side skip could save), and left out of the launch as all zero."""
+    (query, slice) pairs: built, known from file-level data to allow no row
+    (`dead`; queries with nothing in only some slices are not counted), and
+    left out of the launch as all zero (the same pairs)."""
     return {
         "permitted": permitted(),
         "slices": _SLICES,

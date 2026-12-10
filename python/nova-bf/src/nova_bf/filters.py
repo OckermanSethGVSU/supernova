@@ -287,7 +287,8 @@ class TextPart:
     """
 
     __slots__ = ("parts", "n_rows", "and_idx", "or_idx", "combo_group",
-                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev", "_host")
+                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev", "_host",
+                 "_kernel_host")
 
     ONES = 0
     ZERO = 1
@@ -342,9 +343,13 @@ class TextPart:
         # shared with every narrowing of this mask (they share `parts`), so the
         # table is uploaded only once.
         self._parts_dev = {} if _parts_dev is None else _parts_dev
-        # Host-side summaries of `parts` (`block_any`), shared with every
+        # Host-side summaries of `parts` (`part_any`), shared with every
         # narrowing like `_parts_dev`, and kept when device copies are released.
         self._host = {} if _host is None else _host
+        # The text bits kernels' per-file launch lists (`compute._text_bits_host`).
+        # They depend on this mask's combinations and queries, so they are
+        # not shared with narrowings.
+        self._kernel_host = None
 
     # -- PackedRowMask-compatible surface -----------------------------------
 
@@ -490,16 +495,14 @@ class TextPart:
         self._union = out
         return out
 
-    def block_any(self) -> np.ndarray:
-        """Per block of `parts` bytes and part, whether the part has a set bit
-        there (`text_bits_triton.block_any`), computed once and shared with every
-        narrowing. The text bits kernels use it to find, without a device
-        sync, the parts with no set bit in a slice."""
-        got = self._host.get("block_any")
+    def part_any(self) -> np.ndarray:
+        """`(n_parts,)` bool: whether each part has a set bit anywhere in
+        `parts` (bits past the last row included), computed once and shared
+        with every narrowing. The text bits kernels skip the parts without
+        one."""
+        got = self._host.get("part_any")
         if got is None:
-            from nova_bf import text_bits_triton
-
-            got = self._host["block_any"] = text_bits_triton.block_any(self.parts)
+            got = self._host["part_any"] = self.parts.any(axis=1)
         return got
 
     def union_rows(self) -> np.ndarray:

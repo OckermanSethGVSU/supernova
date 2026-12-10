@@ -1,12 +1,11 @@
 """Host-side liveness for the text bits kernels (`nova_bf.text_bits_triton`),
 against brute force on unpacked bits. No kernels run here.
 
-- `slice_part_live` is exact for any bit range, including ranges covering
-  whole summary blocks, ranges inside one byte, and block-edge starts/ends;
-- `rows_part_live` never drops a live part, and is exact when the bit-level
-  check fits its budget;
+- `TextPart.part_any` is exact (bits past the last row count) and shared
+  with narrowings;
 - `combo_liveness` marks dead exactly the combinations brute force finds
-  all-zero from part liveness alone.
+  all-zero from part liveness alone, and `used_parts` lists the live parts
+  the live combinations read.
 """
 
 from __future__ import annotations
@@ -15,8 +14,6 @@ import numpy as np
 import pytest
 
 from nova_bf import text_bits_triton as tb
-
-B = tb.BLOCK_BYTES
 
 
 def _parts(seed, n_p, nb):
@@ -30,49 +27,20 @@ def _parts(seed, n_p, nb):
     return parts
 
 
-def _unpacked(parts):
-    return np.unpackbits(parts, axis=1).astype(bool)
+@pytest.mark.parametrize("seed", range(8))
+def test_part_any_exact_and_shared(seed):
+    from nova_bf.filters import TextPart
 
-
-@pytest.mark.parametrize("seed", range(12))
-def test_block_any_and_slice_part_live_exact(seed):
     rng = np.random.default_rng(100 + seed)
-    nb = int(rng.choice([1, 7, B - 1, B, B + 1, 3 * B + 5, 9 * B]))
-    parts = _parts(seed, 40, nb)
-    blk = tb.block_any(parts)
-    bits = _unpacked(parts)
-    want_blk = np.stack([parts[:, k * B:(k + 1) * B].any(axis=1)
-                         for k in range(-(-nb // B))], axis=0)     # blocks x parts
-    assert np.array_equal(blk, want_blk) and blk.flags.c_contiguous
-    edges = sorted({0, 1, 7, 8, 9, 8 * B - 1, 8 * B, 8 * B + 1, 16 * B, 16 * B + 3,
-                    8 * nb - 1, 8 * nb} | set(rng.integers(0, 8 * nb + 1, 25).tolist()))
-    edges = [e for e in edges if 0 <= e <= 8 * nb]
-    for a in edges:
-        for b in edges:
-            got = tb.slice_part_live(parts, blk, a, b)
-            want = bits[:, a:b].any(axis=1) if b > a else np.zeros(len(parts), bool)
-            assert np.array_equal(got, want), (nb, a, b)
-
-
-@pytest.mark.parametrize("seed", range(10))
-@pytest.mark.parametrize("budget", [None, 0])
-def test_rows_part_live_superset_and_exact(monkeypatch, seed, budget):
-    if budget is not None:
-        monkeypatch.setattr(tb, "EXACT_ROWS_BUDGET", budget)
-    rng = np.random.default_rng(seed)
-    nb = int(rng.choice([3, 2 * B + 1, 6 * B]))
-    parts = _parts(50 + seed, 60, nb)
-    # dense parts too, so whole blocks are live
-    parts[:5] = rng.integers(0, 256, (5, nb), dtype=np.uint8)
-    blk = tb.block_any(parts)
-    bits = _unpacked(parts)
-    for _ in range(20):
-        rows = rng.integers(0, 8 * nb, int(rng.integers(0, 40))).astype(np.int64)
-        got = tb.rows_part_live(parts, blk, rows)
-        want = bits[:, rows].any(axis=1) if len(rows) else np.zeros(len(parts), bool)
-        assert not (want & ~got).any(), "a live part was marked dead"
-        if budget is None:
-            assert np.array_equal(got, want)
+    nb = int(rng.choice([1, 7, 63, 64, 65, 200]))
+    parts = _parts(seed, 9, nb)
+    parts[0] = 0xFF
+    n_rows = 8 * nb - int(rng.integers(0, 8))
+    cm = TextPart(parts, n_rows, np.zeros((2, 1), np.int64), np.zeros((1, 1), np.int64),
+                  np.zeros(2, np.int64), np.array([0, 1, 1]))
+    want = np.unpackbits(parts, axis=1).any(axis=1)
+    assert cm.part_any().tolist() == want.tolist()
+    assert cm[1:].part_any() is cm.part_any()
 
 
 @pytest.mark.parametrize("seed", range(10))
