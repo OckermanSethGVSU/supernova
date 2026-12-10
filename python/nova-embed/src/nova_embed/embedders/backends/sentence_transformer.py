@@ -57,13 +57,17 @@ def _sparse_rows_to_embeddings(rows) -> list[SparseEmbedding]:
 
 # The saved prompt names SentenceTransformer.encode_query (True) and
 # encode_document (False) look for, in its order (sentence-transformers 5.x).
+# ST 5.x seeds every model's prompts with "query" and "document" (empty when
+# the model saved none), so in practice the document side always resolves to
+# "document"; "passage" / "corpus" are kept to mirror the library.
 _SIDE_PROMPTS = {True: ("query",), False: ("document", "passage", "corpus")}
 
 
 def _side_prompt(model, query: bool | None) -> str | None:
     """The prompt text the entry's encode call prepends, as
-    sentence-transformers resolves it: the side's first saved prompt, else the
-    model's default prompt, else none."""
+    sentence-transformers resolves it: the side's first prompt name present
+    (even if empty: a named prompt suppresses the default), else the model's
+    default prompt, else none."""
     prompts = getattr(model, "prompts", None) or {}
     names = _SIDE_PROMPTS[query] if query is not None else ()
     for name in names:
@@ -93,9 +97,8 @@ class SentenceTransformerDenseEmbedder(Embedder):
         revision: str | None = None,
         # Which side of an asymmetric (prompted) model to encode: true = the
         # query side (encode_query: the model's "query" prompt), false = the
-        # document side (encode_document: its "document" / "passage" /
-        # "corpus" prompt), unset = plain encode() (only the model's default
-        # prompt, if any). Models trained with prefixes (Nemotron, E5, ...)
+        # document side (encode_document: its "document" prompt), unset =
+        # plain encode() (only the model's default prompt, if any). Models trained with prefixes (Nemotron, E5, ...)
         # need it set on both entries, or they embed without the prefix.
         query: bool | None = None,
     ):
@@ -127,19 +130,22 @@ class SentenceTransformerDenseEmbedder(Embedder):
             self._model.max_seq_length = min(self._model.max_seq_length, max_tokens)
         self._max_tokens = self._model.max_seq_length
         self._encode_lock = threading.Lock()
+        if query is not None and not isinstance(query, bool):  # e.g. a quoted "false"
+            raise ValueError(f"query: true, false or unset, not {query!r}")
         self._query = query
         if query is None:
             self._encode_fn = self._model.encode
             side = _SIDE_PROMPTS[True] + _SIDE_PROMPTS[False]
             prompts = getattr(self._model, "prompts", None) or {}
-            found = [n for n in side if n in prompts]
+            # non-empty only: ST 5.x gives every model empty "query" /
+            # "document" prompts, so mere presence means nothing
+            found = [n for n in side if prompts.get(n)]
             if found:
                 logger.warning(
                     "%s has %s prompt(s) but this entry sets no `query`: it "
-                    "embeds without them (only the default prompt %r applies). "
-                    "Set `query: false` on document entries and `query: true` "
-                    "on query entries.",
-                    model, found, getattr(self._model, "default_prompt_name", None),
+                    "embeds without them. Set `query: false` on document "
+                    "entries and `query: true` on query entries.",
+                    model, found,
                 )
         else:
             name = "encode_query" if query else "encode_document"
@@ -165,8 +171,13 @@ class SentenceTransformerDenseEmbedder(Embedder):
 
     @property
     def instruction(self) -> str | None:
-        """The prompt prepended to every input on this entry's side (None if
-        none): a query embedder must use the same side's prompt."""
+        """The prompt this entry's side prepends to text inputs (None if none).
+
+        For an asymmetric model the two sides differ ("passage: " here,
+        "query: " on the query entry): search time must reproduce the QUERY
+        side's prompt, i.e. embed queries with `query: true`, not reuse this
+        one. Images never get a text prompt, so for image inputs this
+        overstates what was applied."""
         return self._instruction
 
     def _encode(self, batch: list[Any]) -> list[list[float]]:
