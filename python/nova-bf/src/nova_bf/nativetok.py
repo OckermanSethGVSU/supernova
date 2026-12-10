@@ -41,12 +41,12 @@ from nova_bf.tokenize import TOKEN_SPLIT_PATTERN, lower_tokens
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["available", "prepare", "scan_into", "unavailable_reason"]
+__all__ = ["available", "prepare", "scan_into", "scan_packed", "unavailable_reason"]
 
 N_CODEPOINTS = 0x110000
 
-# Lowercasing rules the extension must implement (`nova_textscan.features()`).
-REQUIRED_FEATURES = ("dotted_capital_i_expands", "final_sigma_in_token")
+# Rules and entry points the extension must implement (`nova_textscan.features()`).
+REQUIRED_FEATURES = ("dotted_capital_i_expands", "final_sigma_in_token", "packed_scan")
 # `case` table bits, as in crates/nova-textscan/src/tokenizer.rs.
 CASE_IGNORABLE, CASED = 1, 2
 
@@ -354,8 +354,13 @@ def _as_array(chunk):
 
     return chunk
 
-def scan_into(chunk, vocab, grid) -> None:
-    """Fill the preallocated `(n_tokens, n_rows)` match grid in place."""
+def scan_packed(chunk, vocab, grid) -> None:
+    """Set match bits in a zeroed, row-packed `(n_tokens, ceil(n_rows / 8))`
+    grid in place, laid out like `np.packbits(bool_grid, axis=1)`.
+
+    `grid` may be a column-range view of a larger `uint8` grid. The scanner
+    writes it without NumPy borrow tracking, so concurrent callers must pass
+    views that share no bytes."""
     arr = _as_array(chunk)
     n = len(arr)
     if n == 0:
@@ -367,7 +372,19 @@ def scan_into(chunk, vocab, grid) -> None:
         return
 
     vals, offs, valid = got
-    _ns.scan_into(vals, offs, valid, _tables(), vocab, grid)
+    _ns.scan_packed(vals, offs, valid, _tables(), vocab, grid)
+
+
+def scan_into(chunk, vocab, grid) -> None:
+    """OR matches into a `(n_tokens, n_rows)` bool grid (self-check and tests;
+    the corpus scan uses `scan_packed`)."""
+    n = grid.shape[1] if grid.ndim == 2 else -1
+    if grid.dtype != np.bool_ or grid.ndim != 2 or n != len(_as_array(chunk)):
+        raise ValueError(f"grid is {grid.dtype} {grid.shape}, expected a bool "
+                         f"(n_tokens, {len(_as_array(chunk))}) grid")
+    packed = np.zeros((grid.shape[0], (n + 7) // 8), dtype=np.uint8)
+    scan_packed(chunk, vocab, packed)
+    grid |= np.unpackbits(packed, axis=1, count=n).view(bool)
 
 
 def tokens_of(text: str):

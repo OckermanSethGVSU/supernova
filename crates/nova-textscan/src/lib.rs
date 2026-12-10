@@ -1,24 +1,20 @@
 //! Native `match_text` corpus scanning.
 //!
-//! `scan_into` reproduces nova-bf's tokenization/lowercasing pipeline (Qdrant's
-//! `word` tokenizer: split, then Rust `str::to_lowercase` per token) in one
-//! compiled pass over the string value buffer, writing matches directly into
-//! the caller's `(n_tokens, n_rows)` grid while the GIL is released.
+//! `scan_packed` reproduces nova-bf's Qdrant word tokenization and Rust
+//! lowercasing in a single pass over the string buffer, writing directly
+//! into a bit-packed match grid while the GIL is released.
 //!
-//! Token boundaries, the one-codepoint lowercase map and the Case_Ignorable /
-//! Cased flags come from tables built by Python; the two context/expansion
-//! rules of `to_lowercase` (U+0130 and Final_Sigma) are in `tokenizer`.
+//! Python supplies token boundary, lowercase, and Unicode case tables.
+//! The tokenizer handles special lowercase rules (U+0130 and Final_Sigma).
 //!
-//! Vocabulary hashes are used only to locate candidates. Every candidate is
-//! compared against the full lowered token by `tokenizer::token_eq`, so hash
-//! collisions cannot change the result.
+//! Hashes identify candidate tokens, but full token comparisons ensure
+//! hash collisions cannot affect results.
 //!
-//! If the required behavior cannot be represented or verified, Python
-//! refuses the native path and falls back to the Arrow implementation.
-//! Python also refuses an extension whose `features()` lacks a rule it needs,
-//! so an older build is never used with newer semantics.
+//! Python falls back to Arrow if the native implementation cannot
+//! reproduce or verify the required semantics, including when an older
+//! extension lacks required features.
 
-use numpy::{PyReadonlyArray1, PyReadwriteArray2, PyUntypedArrayMethods};
+use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -205,21 +201,28 @@ impl ScanVocab {
         }
     }
 }
-/// Scan one string batch into a zeroed `(n_tokens, n_rows)` match grid.
+/// Scan a string batch into a zeroed, bit-packed match grid.
 ///
-/// `offsets` are relative to `values`, `valid` optionally marks null rows, and
-/// `grid` is updated in place without being cleared. The GIL is released during
-/// the scan.
+/// `grid` is a potentially strided uint8 array of shape
+/// `(n_tokens, ceil(n_rows / 8))`, matching `np.packbits(..., axis=1)`.
+/// Row `r` maps to bit `7 - (r & 7)` of byte `r >> 3`.
+/// Bits are only set, so unused padding bits remain zero.
+///
+/// `offsets` are relative to `values`; `valid` optionally marks null rows.
+///
+/// Releases the GIL and bypasses NumPy borrow tracking to allow threads
+/// to fill disjoint column ranges of a shared grid. The caller must ensure
+/// exclusive access to the bytes written by this call.
 #[pyfunction]
 #[pyo3(signature = (values, offsets, valid, tables, vocab, grid))]
-fn scan_into(
+fn scan_packed(
     py: Python<'_>,
     values: PyReadonlyArray1<u8>,
     offsets: PyReadonlyArray1<i64>,
     valid: Option<PyReadonlyArray1<bool>>,
     tables: &ScanTables,
     vocab: &ScanVocab,
-    mut grid: PyReadwriteArray2<bool>,
+    grid: &Bound<'_, PyArray2<u8>>,
 ) -> PyResult<()> {
     let vals = values.as_slice()?;
     let offs = offsets.as_slice()?;
@@ -230,11 +233,16 @@ fn scan_into(
 
     let n_rows = offs.len() - 1;
     let dims = grid.shape().to_vec();
-    if dims.len() != 2 || dims[0] != vocab.tokens.len() || dims[1] != n_rows {
+    if dims.len() != 2 || dims[0] != vocab.tokens.len() || dims[1] != n_rows.div_ceil(8) {
         return Err(PyValueError::new_err(format!(
-            "grid is {dims:?}, expected [{}, {n_rows}]",
-            vocab.tokens.len()
+            "grid is {dims:?}, expected [{}, {}]",
+            vocab.tokens.len(),
+            n_rows.div_ceil(8)
         )));
+    }
+    // SAFETY: only the flags field of a live array object is read.
+    if unsafe { (*grid.as_array_ptr()).flags } & numpy::npyffi::NPY_ARRAY_WRITEABLE == 0 {
+        return Err(PyValueError::new_err("grid is read-only"));
     }
 
     let valid_slice: Option<&[bool]> = match &valid {
@@ -262,7 +270,10 @@ fn scan_into(
         }
     }
 
-    let g = grid.as_slice_mut()?;
+    // SAFETY: the view covers exactly `grid`'s own elements (shape and
+    // strides as NumPy reports them), and the caller guarantees exclusive
+    // access to those bytes for the duration of the call (see above).
+    let mut g = unsafe { grid.as_array_mut() };
     let t = tables.view();
 
     py.allow_threads(|| {
@@ -280,9 +291,10 @@ fn scan_into(
             }
 
             let bytes = &vals[s..e];
+            let (byte, bit) = (row >> 3, 0x80u8 >> (row & 7));
             walk_row(bytes, &t, |ts, te, h, low_len| {
                 if let Some(code) = vocab.lookup(&bytes[ts..te], h, low_len, &t) {
-                    g[code as usize * n_rows + row] = true;
+                    g[[code as usize, byte]] |= bit;
                 }
             });
         }
@@ -318,7 +330,7 @@ fn version() -> &'static str {
 /// `nativetok` refuses a build that lacks one it needs.
 #[pyfunction]
 fn features() -> Vec<&'static str> {
-    vec!["dotted_capital_i_expands", "final_sigma_in_token"]
+    vec!["dotted_capital_i_expands", "final_sigma_in_token", "packed_scan"]
 }
 
 /// Expose the scanner hash for testing.
@@ -331,7 +343,7 @@ fn hash_of(b: &[u8]) -> u64 {
 fn nova_textscan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ScanTables>()?;
     m.add_class::<ScanVocab>()?;
-    m.add_function(wrap_pyfunction!(scan_into, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_packed, m)?)?;
     m.add_function(wrap_pyfunction!(tokens_of, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(features, m)?)?;

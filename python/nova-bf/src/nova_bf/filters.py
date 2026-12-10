@@ -1366,8 +1366,9 @@ def _token_row_masks(
     Null corpus rows produce no tokens and therefore match nothing.
 
     Batches write directly into disjoint byte ranges of the shared packed
-    grid. Batch sizing balances estimated text size, temporary bool-grid
-    memory, and scan parallelism.
+    grid (the native scanner sets bits in place; the Arrow fallback packs a
+    temporary bool grid). Batch sizing balances estimated text size,
+    temporary bool-grid memory, and scan parallelism.
 
     String input is widened to `large_string` before chunk combination to
     avoid 32-bit string-offset overflow on large inputs.
@@ -1406,21 +1407,23 @@ def _token_row_masks(
         chunk = col.slice(off, batch_rows).combine_chunks()
         n_here = len(chunk)
         
-        # Build this batch's bool grid, then pack it directly into its
-        # byte-aligned region of the shared output.
-        sub_grid = np.zeros((n_tok, n_here), dtype=bool)
+        # This batch owns the byte-aligned column range below of the shared
+        # zeroed output; the native scanner sets bits there directly, the
+        # Arrow path builds a bool grid and packs it in.
+        region = grid[:, off >> 3 : (off + n_here + 7) >> 3]
         if native is not None:
-            nativetok.scan_into(chunk, native, sub_grid)
-        else:
-            toks = pc.split_pattern_regex(chunk, pattern=TOKEN_SPLIT_PATTERN)
-            lowered = lower_tokens(pc.list_flatten(toks))
-            parent = pc.list_parent_indices(toks)
-            codes = pc.index_in(lowered, value_set=value_set)
-            valid = pc.is_valid(codes)
-            c = pc.filter(codes, valid).to_numpy(zero_copy_only=False)
-            r = pc.filter(parent, valid).to_numpy(zero_copy_only=False)
-            sub_grid[c, r] = True
-        grid[:, off >> 3 : (off + n_here + 7) >> 3] = np.packbits(sub_grid, axis=1)
+            nativetok.scan_packed(chunk, native, region)
+            return
+        sub_grid = np.zeros((n_tok, n_here), dtype=bool)
+        toks = pc.split_pattern_regex(chunk, pattern=TOKEN_SPLIT_PATTERN)
+        lowered = lower_tokens(pc.list_flatten(toks))
+        parent = pc.list_parent_indices(toks)
+        codes = pc.index_in(lowered, value_set=value_set)
+        valid = pc.is_valid(codes)
+        c = pc.filter(codes, valid).to_numpy(zero_copy_only=False)
+        r = pc.filter(parent, valid).to_numpy(zero_copy_only=False)
+        sub_grid[c, r] = True
+        region[...] = np.packbits(sub_grid, axis=1)
 
     offsets = range(0, n_rows, batch_rows)
     if pool is not None and len(offsets) > 1:

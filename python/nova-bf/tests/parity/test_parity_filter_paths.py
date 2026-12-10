@@ -244,7 +244,7 @@ def arrow_tok_run(ds, device):
         mp.setenv("NOVA_BF_NO_NATIVE_TOKENIZER", "1")
         with probe(lines={
                 "arrow": (F, "toks = pc.split_pattern_regex(chunk, pattern=TOKEN_SPLIT_PATTERN)"),
-                "native": (F, "nativetok.scan_into(chunk, native, sub_grid)")}) as p:
+                "native": (F, "nativetok.scan_packed(chunk, native, region)")}) as p:
             got = run(ds, _grid("tok", TOKEN_FILTERS), out_tag="arrowtok", device=device,
                       params=PARAMS)
     finally:
