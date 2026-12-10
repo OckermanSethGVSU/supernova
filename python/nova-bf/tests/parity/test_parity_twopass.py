@@ -67,6 +67,8 @@ changes which rows get pruned. The mechanism is guarded; the margin is not.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -155,6 +157,9 @@ def _force(monkeypatch, mode, pipeline):
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
     monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    # `decos_pqtext` is a lone per-query filtered search, which scores one-pass
+    # by default: allow the two-pass so its masked bound stays covered.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     # The guard the byte-identity claims rest on.
     monkeypatch.delenv("NOVA_BF_TWOPASS_NO_VERIFY", raising=False)
@@ -689,7 +694,7 @@ def test_euclidean_never_takes_the_two_pass(ds_wide, oracle_wide, device, forced
         np.random.default_rng(0).standard_normal((32, 8), dtype=np.float32))
     _groups = _compute._twopass_groups(
         batch=_batch, score_groups={("euclidean", False): [0]},
-        spec_Q=[_q], spec_q_norms=[_q.norm(dim=1)], spec_qsel=[None],
+        specs=[SimpleNamespace(filter=None)], spec_Q=[_q], spec_q_norms=[_q.norm(dim=1)], spec_qsel=[None],
         device="cpu", prune=True)
     assert _groups == {}, (
         f"`_twopass_groups` admitted a euclidean score group {list(_groups)}; "

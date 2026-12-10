@@ -1451,6 +1451,46 @@ def _fraction_env(name: str, default: float) -> float:
     return got
 
 
+# Per-query-filter rule: logged once per run when it first keeps a group out.
+_PER_QUERY_LOGGED = False
+
+
+def per_query_allowed() -> bool:
+    """May a score group whose members ALL carry a per-query filter use the
+    two-pass?
+
+    Off by default: such a group scores one-pass. For these groups the extra
+    kernel launches of the two-pass cost more than the rows it skips, and the
+    file skip's smaller compacted groups make that worse.
+    `NOVA_BF_TWOPASS_PER_QUERY=1` allows it again. Groups with at least one
+    unfiltered or fixed-filter member keep the two-pass, except when the batch
+    shares one Gram across metrics: there the two-pass runs for every group or
+    none, so a one-pass group turns it off for the others too (they read their
+    scores from the full Gram that group needs anyway).
+    """
+    raw = os.environ.get("NOVA_BF_TWOPASS_PER_QUERY")
+    if raw is None:
+        return False
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("", "0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"NOVA_BF_TWOPASS_PER_QUERY must be a boolean (1/0, true/false), got {raw!r}")
+
+
+def note_per_query_skip() -> None:
+    """Log, once per run, that a per-query-only group scores one-pass."""
+    global _PER_QUERY_LOGGED
+    if not _PER_QUERY_LOGGED:
+        _PER_QUERY_LOGGED = True
+        logger.info(
+            "two-pass dense scoring is off for score groups whose searches all "
+            "have per-query filters; they score one-pass "
+            "(NOVA_BF_TWOPASS_PER_QUERY=1 allows it)")
+
+
 def force_engage() -> bool:
     """Engage the two-pass on a slice whose live-fraction hint is not seeded yet.
 
@@ -2065,6 +2105,10 @@ def stats() -> dict:
     # effect if `pipeline_launched > 0`.
     out["pipeline_pass_one"] = pipeline_pass_one()
 
+    # Whether score groups made only of per-query-filtered searches were
+    # allowed to use the two-pass (`per_query_allowed`).
+    out["per_query"] = per_query_allowed()
+
     return out
 
 def reset_stats() -> None:
@@ -2134,6 +2178,8 @@ def reset() -> None:
     # Per-RUN, like every other warn-once flag here: soak_twopass.run() calls
     # reset() between configurations, and a malformed value should warn on each.
     _FORCE_ENGAGE_WARNED = False
+    global _PER_QUERY_LOGGED
+    _PER_QUERY_LOGGED = False
 
     # Retry fused execution on the next run; keep device autotuning results.
     _FUSE_OFF = None

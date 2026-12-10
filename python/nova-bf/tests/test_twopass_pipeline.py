@@ -17,6 +17,7 @@ fixture-sized run reaches the padded path at all; nothing else is changed.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1437,6 +1438,8 @@ def _groups_args(**over):
         batch=compute_mod.DenseCorpusBatch(
             np.random.default_rng(0).standard_normal((rows, dim), dtype=np.float32)),
         score_groups={("cosine", True): [0]},
+        # Unfiltered searches; only `.filter` is read.
+        specs=[SimpleNamespace(filter=None) for _ in range(4)],
         spec_Q=[Q],
         spec_q_norms=[Q.norm(dim=1)],
         spec_qsel=[None],
@@ -2510,7 +2513,8 @@ def test_a_threshold_that_is_not_a_flat_vector_is_refused(
     batch = compute_mod.DenseCorpusBatch(
         np.random.default_rng(0).standard_normal((rows, dim), dtype=np.float32))
     groups = compute_mod._twopass_groups(
-        batch=batch, score_groups={("cosine", True): [0]}, spec_Q=[Q],
+        batch=batch, score_groups={("cosine", True): [0]},
+        specs=[SimpleNamespace(filter=None)], spec_Q=[Q],
         spec_q_norms=[Q.norm(dim=1)], spec_qsel=[None], device="cpu",
         prune=True)
     assert groups, "control: the group must be eligible or this proves nothing"

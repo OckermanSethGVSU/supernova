@@ -3740,7 +3740,7 @@ def _score_groups(member_idxs, specs, spec_cos_scale) -> dict:
     return score_groups
 
 
-def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
+def _twopass_groups(batch, score_groups, specs, spec_Q, spec_q_norms,
                     spec_qsel, device, prune, two_pass=True):
     """Which score matrices this batch group may score in two passes.
 
@@ -3751,15 +3751,20 @@ def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
     """
     if not isinstance(batch, DenseCorpusBatch):
         return {}
-    return _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel,
+    return _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel,
                                device, prune, two_pass=two_pass)
 
 
-def _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
-                        two_pass=True):
+def _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel, device,
+                        prune, two_pass=True):
     """`_twopass_groups` for a dense batch group: needs only run-wide state,
     so the setup phase (`_precompile_plan`) asks the same question before the
-    scan."""
+    scan.
+
+    A score group whose members ALL have a per-query filter scores one-pass
+    unless `twopass.per_query_allowed()` (see there for why). A group with any
+    unfiltered or fixed-filter member is not excluded by that rule, though a
+    shared Gram can still turn its two-pass off (`_share_gram_refusal`)."""
     import torch
 
     if not (two_pass and twopass.enabled() and prune):
@@ -3786,6 +3791,10 @@ def _twopass_group_plan(score_groups, spec_Q, spec_q_norms, spec_qsel, device, p
     for score_key, members in score_groups.items():
         metric, scale_in_packer = score_key
         if metric not in ("cosine", "dot"):
+            continue
+        if (all(_is_per_query(specs[m].filter) for m in members)
+                and not twopass.per_query_allowed()):
+            twopass.note_per_query_skip()
             continue
         Q = spec_Q[members[0]]
         if not (hasattr(Q, "shape") and Q.ndim == 2 and Q.dtype is torch.float32):
@@ -5524,7 +5533,7 @@ def _process_batch_group(
 
     # Determine which shared dense score matrices can use two-pass scoring.
     tp_groups = _twopass_groups(
-        batch, score_groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
+        batch, score_groups, specs, spec_Q, spec_q_norms, spec_qsel, device, prune,
         two_pass=two_pass,
     )
     # Use two-pass with a shared Gram only if every score group qualifies.
@@ -7231,8 +7240,8 @@ def _full_group_config(member_idxs, specs, spec_Q, spec_q_norms, spec_qsel,
     flag and the two-pass score groups left after the shared-Gram refusal."""
     groups = _score_groups(member_idxs, specs, spec_cos_scale)
     prune = not os.environ.get("NOVA_BF_NO_PRUNE")
-    tp = _twopass_group_plan(groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
-                             two_pass=two_pass)
+    tp = _twopass_group_plan(groups, specs, spec_Q, spec_q_norms, spec_qsel, device,
+                             prune, two_pass=two_pass)
     share_gram = len({specs[m].metric for m in member_idxs}) > 1
     refusal = _share_gram_refusal(share_gram, tp, groups)
     return _GroupConfig(share_gram, frozenset(() if refusal is not None else tp),
@@ -7322,8 +7331,8 @@ def _compact_group(member_idxs, specs, file_live: dict, qsel_np: list, qrows_np:
     if cp.config.tp_keys:
         groups = _score_groups(cp.members, specs, spec_cos_scale)
         prune = not os.environ.get("NOVA_BF_NO_PRUNE")
-        tp = _twopass_group_plan(groups, cp.spec_Q, cp.spec_q_norms, cp.qsel, device,
-                                 prune, two_pass=two_pass)
+        tp = _twopass_group_plan(groups, specs, cp.spec_Q, cp.spec_q_norms, cp.qsel,
+                                 device, prune, two_pass=two_pass)
         if not (cp.config.tp_keys & set(groups)) <= set(tp):
             for qn in cp.q_norms:
                 _ROW_SCALE.pop(id(qn), None)
@@ -8602,8 +8611,9 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
         Q = spec_Q[members[0]]
         if vt == "dense" and hasattr(Q, "shape"):
             plan.dim["dense"] = int(Q.shape[1])
-            tp = _twopass_group_plan(groups, spec_Q, spec_q_norms, spec_qsel, device,
-                                     prune, two_pass=cfg.params.two_pass == "auto")
+            tp = _twopass_group_plan(groups, specs, spec_Q, spec_q_norms, spec_qsel,
+                                     device, prune,
+                                     two_pass=cfg.params.two_pass == "auto")
             share_gram = len({specs[m].metric for m in members}) > 1
             if _share_gram_refusal(share_gram, tp, groups) is not None:
                 tp = {}
@@ -8854,6 +8864,9 @@ def run_compute(
     # After the reset, which returns the mode to "unconfigured".
     twopass.set_rescore_mode(cfg.params.two_pass_rescore)
     twopass.set_pipeline_pass_one(cfg.params.pipeline_pass_one)
+    # Read now so a malformed value fails before the scan, not when the
+    # manifest is written at the end.
+    twopass.per_query_allowed()
     _configure_rust_fetch(cfg, io_workers)
     # Local imports: both modules are imported function-locally throughout this
     # file (triton is optional), and `topk_triton` is otherwise reached only via

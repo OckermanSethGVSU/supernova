@@ -1357,6 +1357,8 @@ def test_two_pass_members_with_mid_file_rows_read_gathered_bits(tmp_path, monkey
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    # every member has the same per-query filter: allow the two-pass for it
+    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
     monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
     n_q = 100
     cdir, qpath = _pq_dataset(tmp_path, n_q, d=64)
@@ -1460,6 +1462,12 @@ def test_file_skip_heights_are_planned(monkeypatch):
                                 cfg=_cfg(), device=CPU, mv_docs_per_slice=None,
                                 spec_q_norms=[None], spec_qsel=[None],
                                 spec_cos_scale=[None], spec_thr=None)
+
+    # The lone search has a per-query filter: by default its group scores
+    # one-pass, at the full height and at every compacted one.
+    monkeypatch.delenv("NOVA_BF_TWOPASS_PER_QUERY", raising=False)
+    assert not plan(False).tp_groups and not plan(True).tp_groups
+    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
 
     off, on = plan(False), plan(True)
     assert [s.n_q for s in off.searches] == [40]
