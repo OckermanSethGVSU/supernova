@@ -992,6 +992,34 @@ def test_params_record_the_resolved_cpu_thread_count(ds, tmp_path):
     assert got > 0
 
 
+def test_torch_threads_knob_sizes_torch_pool_and_is_recorded(ds, tmp_path, monkeypatch):
+    """NOVA_BF_TORCH_THREADS sizes Torch's CPU pool apart from the decode
+    pool; unset, Torch follows the resolved cpu_thread_count. Either way the
+    manifest records what ran."""
+    torch = pytest.importorskip("torch")
+    from nova_bf.compute import _usable_cpu_count
+
+    before = torch.get_num_threads()
+    try:
+        out = tmp_path / "unset"
+        out.mkdir()
+        monkeypatch.delenv("NOVA_BF_TORCH_THREADS", raising=False)
+        run_compute(_cfg(ds, out))
+        doc = _read(out / "_bf_manifest_queries_compute.json")
+        assert doc["params"]["torch_thread_count"] == _usable_cpu_count()
+
+        out = tmp_path / "set"
+        out.mkdir()
+        monkeypatch.setenv("NOVA_BF_TORCH_THREADS", "2")
+        run_compute(_cfg(ds, out))
+        doc = _read(out / "_bf_manifest_queries_compute.json")
+        assert doc["params"]["torch_thread_count"] == 2
+        assert doc["params"]["cpu_thread_count"] == _usable_cpu_count()
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(before)
+
+
 def test_sparse_branches_reach_the_manifest(tmp_path):
     pytest.importorskip("torch")
     import json

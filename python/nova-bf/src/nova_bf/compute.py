@@ -8964,11 +8964,16 @@ def run_compute(
 
     # Torch inherits OMP_NUM_THREADS like PyArrow. This mainly affects the
     # host->pinned staging copy performed once per dense slice.
+    # NOVA_BF_TORCH_THREADS sizes Torch's pool on its own: that copy is bound
+    # by memory bandwidth, and a pool as wide as the machine can stall it
+    # behind busy reader threads.
+    from nova_bf.io import _env_int
+    torch_n = _env_int("NOVA_BF_TORCH_THREADS", cpu_n)
     try:
         # Set exactly, since `_usable_cpu_count()` may be cgroup-limited.
         # Leaving Torch above it can oversubscribe and trigger CFS throttling.
-        if torch.get_num_threads() != cpu_n:
-            torch.set_num_threads(cpu_n)
+        if torch.get_num_threads() != torch_n:
+            torch.set_num_threads(torch_n)
     except Exception as exc:                # noqa: BLE001 - never fail a run
         logger.warning("could not set torch's thread count: %s", exc)
     job_rank = _resolve_rank(num_jobs, job_rank)
@@ -11373,6 +11378,8 @@ def run_compute(
         "io_thread_count": itc,
         # RESOLVED, not configured
         "cpu_thread_count": cpu_n,
+        # RESOLVED: Torch's CPU pool (NOVA_BF_TORCH_THREADS, else cpu_thread_count)
+        "torch_thread_count": torch.get_num_threads(),
         "batch_size_by_vector_type": vt_batch_size,
         # Per vector type, record whether query rows kept file order, were
         # reordered to make each search contiguous, or fell back with a reason.
