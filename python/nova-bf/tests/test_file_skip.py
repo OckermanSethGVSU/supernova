@@ -460,8 +460,8 @@ def test_two_pass_engaged(tmp_path, monkeypatch, metric, mode):
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    # the lone search has a per-query filter: allow the two-pass for it
-    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
+    # the lone search has a filter: allow the two-pass for it
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
     dim = 64
     cdir = _corpus(tmp_path, rows=64, dim=dim)
@@ -745,9 +745,9 @@ def _tp_cpu(monkeypatch):
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     # The file skip only applies to per-query filters, and groups made only of
-    # per-query-filtered searches score one-pass by default; allow the
-    # two-pass so these tests cover how compaction and the two-pass interact.
-    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
+    # filtered searches score one-pass by default; allow the two-pass so these
+    # tests cover how compaction and the two-pass interact.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
 
 

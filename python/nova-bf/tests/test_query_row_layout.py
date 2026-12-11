@@ -195,6 +195,10 @@ def _cpu_twopass(monkeypatch):
     monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    # "filters" has a score group made only of filtered searches, which scores
+    # one-pass by default and (through the shared Gram) would turn the
+    # two-pass off for the whole batch: allow it so the reorder stays covered.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.delenv("NOVA_BF_NO_ROW_REORDER", raising=False)
     monkeypatch.delenv("NOVA_BF_NO_TWOPASS", raising=False)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)

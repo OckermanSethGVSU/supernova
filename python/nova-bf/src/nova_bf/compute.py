@@ -2085,6 +2085,10 @@ def _concat_dense_batches(batches: list[DenseCorpusBatch]) -> DenseCorpusBatch:
     """
     global _MIXED_DENSE_DTYPE_LOGGED
 
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's array instead of copying it on
+        # the host. One dtype means no widening either.
+        return DenseCorpusBatch(np.ascontiguousarray(batches[0].arr))
     dtypes = [b.arr.dtype for b in batches]
     common = np.result_type(*dtypes) if dtypes else np.dtype(np.float32)
     if len(set(dtypes)) > 1:
@@ -2117,6 +2121,15 @@ def _concat_sparse_batches(batches: list[SparseCorpusBatch]) -> SparseCorpusBatc
     offset). `vocab`/`need_row_norms` are fixed run-wide (see
     `SparseCorpusBatch`'s own docstring), so the first batch's copy is
     authoritative for all of them."""
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's arrays instead of copying them.
+        b = batches[0]
+        return SparseCorpusBatch(
+            b.row_offsets.astype(np.int64, copy=False), np.ascontiguousarray(b.indices),
+            np.ascontiguousarray(b.values),
+            None if b.norms is None else np.ascontiguousarray(b.norms),
+            b.vocab, b.need_row_norms, bool(b.zero_gate_ok), b.q_cache,
+        )
     indices = np.concatenate([b.indices for b in batches])
     values = np.concatenate([b.values for b in batches])
     norms = np.concatenate([b.norms for b in batches]) if batches[0].norms is not None else None
@@ -2448,6 +2461,11 @@ def _concat_multivector_batches(batches: list["MultiVectorCorpusBatch"]) -> "Mul
     # This mirrors `load_queries_multivector`'s own `nonempty` guard on the query
     # side. If EVERY part is empty the group has no tokens at all, so the width is
     # irrelevant (`MultiVectorBatchSlice.score` short-circuits on 0 tokens).
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's arrays instead of copying them.
+        b = batches[0]
+        return MultiVectorCorpusBatch(b.doc_offsets.astype(np.int64, copy=False),
+                                      np.ascontiguousarray(b.flat_tokens))
     flat_parts = [b.flat_tokens for b in batches if b.flat_tokens.shape[0] > 0]
     flat = np.concatenate(flat_parts, axis=0) if flat_parts else batches[0].flat_tokens
     offsets_parts = [batches[0].doc_offsets]
@@ -3797,10 +3815,10 @@ def _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel, de
     so the setup phase (`_precompile_plan`) asks the same question before the
     scan.
 
-    A score group whose members ALL have a per-query filter scores one-pass
-    unless `twopass.per_query_allowed()` (see there for why). A group with any
-    unfiltered or fixed-filter member is not excluded by that rule, though a
-    shared Gram can still turn its two-pass off (`_share_gram_refusal`)."""
+    A score group whose members ALL have a filter (fixed or per-query) scores
+    one-pass unless `twopass.filtered_allowed()` (see there for why). A group
+    with any unfiltered member is not excluded by that rule, though a shared
+    Gram can still turn its two-pass off (`_share_gram_refusal`)."""
     import torch
 
     if not (two_pass and twopass.enabled() and prune):
@@ -3828,9 +3846,9 @@ def _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel, de
         metric, scale_in_packer = score_key
         if metric not in ("cosine", "dot"):
             continue
-        if (all(_is_per_query(specs[m].filter) for m in members)
-                and not twopass.per_query_allowed()):
-            twopass.note_per_query_skip()
+        if (all(not _is_unfiltered(specs[m].filter) for m in members)
+                and not twopass.filtered_allowed()):
+            twopass.note_filtered_skip()
             continue
         Q = spec_Q[members[0]]
         if not (hasattr(Q, "shape") and Q.ndim == 2 and Q.dtype is torch.float32):
@@ -6932,7 +6950,7 @@ class _SliceFilters:
         self.n_cols = int(n_cols)
         self._device = device
         self._build_mask = build_mask      # (f, rows, true_rows) -> tensor | None
-        self._uniform_idx = uniform_idx    # (f, true_rows) -> int64 tensor
+        self._uniform_idx = uniform_idx    # (f, true_rows) -> int64 tensor, None = all
         self._per_query = per_query        # f -> bool
         self._masks: dict = {}
         self._local_idx: dict = {}
@@ -6957,8 +6975,8 @@ class _SliceFilters:
         return got
 
     def _uniform_local(self, f):
-        idx = self._local_idx.get(f)
-        if idx is None:
+        idx = self._local_idx.get(f, _UNCACHED)
+        if idx is _UNCACHED:
             idx = self._uniform_idx(f, self._true_rows)
             self._local_idx[f] = idx
         return idx
@@ -6979,8 +6997,13 @@ class _SliceFilters:
                 return None, None, None
             return self._rows, None, cm
         local_idx = self._uniform_local(f)
-        if local_idx.numel() == 0:
+        # Every column passes (`None`, or an index of every column): select
+        # nothing, so the member reads the slice's scores as they are, exactly
+        # like an unfiltered member, rather than gathering a full copy.
+        if local_idx is not None and local_idx.numel() == 0:
             return None, None, None
+        if local_idx is None or local_idx.numel() == self.n_cols:
+            return self._rows, None, None
         return self._rows[local_idx], local_idx, None
 
     def _done(self, f) -> None:
@@ -7134,7 +7157,12 @@ def _process_shared_batch(
         return bits if bits.any() else None
 
     def uniform_idx(f, true_rows):
-        local_np = np.nonzero(keeps[f][true_rows])[0]
+        keep = keeps[f][true_rows]
+        if keep.size and keep.all():
+            # Every column passes (always so for a batch already compacted to
+            # this filter): `None` tells `select` there is nothing to gather.
+            return None
+        local_np = np.nonzero(keep)[0]
         return torch.from_numpy(local_np).to(device, non_blocking=True)
 
     def per_query(f) -> bool:
@@ -8902,7 +8930,7 @@ def run_compute(
     twopass.set_pipeline_pass_one(cfg.params.pipeline_pass_one)
     # Read now so a malformed value fails before the scan, not when the
     # manifest is written at the end.
-    twopass.per_query_allowed()
+    twopass.filtered_allowed()
     _configure_rust_fetch(cfg, io_workers)
     # Local imports: both modules are imported function-locally throughout this
     # file (triton is optional), and `topk_triton` is otherwise reached only via
@@ -10500,15 +10528,22 @@ def run_compute(
                 "sparse": _concat_sparse_batches,
                 "multivector": _concat_multivector_batches,
             }[vt]
+            # A group of one file (common when every file alone fills a batch)
+            # has nothing to join: the batch and the per-row arrays below are
+            # used as they are rather than copied by a one-element concatenate.
             combined_batch = concat([entry[1] for entry in buf])
-            encoded_ids = np.concatenate([
+
+            def _join(parts):
+                return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+            encoded_ids = _join([
                 file_gidx * MAX_ROWS_PER_FILE + orig_rows
                 for file_gidx, _, orig_rows, _, _, _ in buf
             ])
 
             # Build tie-break ordinals in the same concatenated row order as the coalesced
             # batch. Each file needs its own ordinal mapping/base.
-            ordinal_ids = np.concatenate([
+            ordinal_ids = _join([
                 (f_ord[orig_rows] if f_ord is not None else f_base + orig_rows)
                 for _, _, orig_rows, _, f_base, f_ord in buf
             ]).astype(np.int64, copy=False)
@@ -10516,7 +10551,7 @@ def run_compute(
             # Rebuild uniform keep masks in the coalesced batch's row order so downstream
             # selection can use identity indexing (`orig_rows=None`).
             combined_keeps = {
-                f: np.concatenate([
+                f: _join([
                     file_keeps[f][orig_rows] for _, _, orig_rows, file_keeps, _, _ in buf
                 ])
                 for f in vt_union_filters[vt]

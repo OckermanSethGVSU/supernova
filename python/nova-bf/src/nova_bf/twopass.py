@@ -1451,24 +1451,25 @@ def _fraction_env(name: str, default: float) -> float:
     return got
 
 
-# Per-query-filter rule: logged once per run when it first keeps a group out.
-_PER_QUERY_LOGGED = False
+# Filtered-group rule: logged once per run when it first keeps a group out.
+_FILTERED_LOGGED = False
 
 
-def per_query_allowed() -> bool:
-    """May a score group whose members ALL carry a per-query filter use the
-    two-pass?
+def filtered_allowed() -> bool:
+    """May a score group whose members ALL carry a filter (fixed or
+    per-query) use the two-pass?
 
-    Off by default: such a group scores one-pass. For these groups the extra
-    kernel launches of the two-pass cost more than the rows it skips, and the
-    file skip's smaller compacted groups make that worse.
-    `NOVA_BF_TWOPASS_PER_QUERY=1` allows it again. Groups with at least one
-    unfiltered or fixed-filter member keep the two-pass, except when the batch
-    shares one Gram across metrics: there the two-pass runs for every group or
-    none, so a one-pass group turns it off for the others too (they read their
-    scores from the full Gram that group needs anyway).
+    Off by default: such a group scores one-pass. Filtered rows are already
+    narrowed before scoring (fixed filters compact the batch to the rows that
+    pass, the file skip shrinks per-query groups), so the screen has fewer
+    rows left to skip and its extra kernel launches cost more than it saves.
+    `NOVA_BF_TWOPASS_FILTERED=1` allows it again. Groups with at least one
+    unfiltered member keep the two-pass, except when the batch shares one
+    Gram across metrics: there the two-pass runs for every group or none, so
+    a one-pass group turns it off for the others too (they read their scores
+    from the full Gram that group needs anyway).
     """
-    raw = os.environ.get("NOVA_BF_TWOPASS_PER_QUERY")
+    raw = os.environ.get("NOVA_BF_TWOPASS_FILTERED")
     if raw is None:
         return False
     v = raw.strip().lower()
@@ -1477,18 +1478,18 @@ def per_query_allowed() -> bool:
     if v in ("", "0", "false", "no", "off"):
         return False
     raise ValueError(
-        f"NOVA_BF_TWOPASS_PER_QUERY must be a boolean (1/0, true/false), got {raw!r}")
+        f"NOVA_BF_TWOPASS_FILTERED must be a boolean (1/0, true/false), got {raw!r}")
 
 
-def note_per_query_skip() -> None:
-    """Log, once per run, that a per-query-only group scores one-pass."""
-    global _PER_QUERY_LOGGED
-    if not _PER_QUERY_LOGGED:
-        _PER_QUERY_LOGGED = True
+def note_filtered_skip() -> None:
+    """Log, once per run, that a filtered-only group scores one-pass."""
+    global _FILTERED_LOGGED
+    if not _FILTERED_LOGGED:
+        _FILTERED_LOGGED = True
         logger.info(
             "two-pass dense scoring is off for score groups whose searches all "
-            "have per-query filters; they score one-pass "
-            "(NOVA_BF_TWOPASS_PER_QUERY=1 allows it)")
+            "have filters; they score one-pass "
+            "(NOVA_BF_TWOPASS_FILTERED=1 allows it)")
 
 
 def force_engage() -> bool:
@@ -2105,9 +2106,9 @@ def stats() -> dict:
     # effect if `pipeline_launched > 0`.
     out["pipeline_pass_one"] = pipeline_pass_one()
 
-    # Whether score groups made only of per-query-filtered searches were
-    # allowed to use the two-pass (`per_query_allowed`).
-    out["per_query"] = per_query_allowed()
+    # Whether score groups made only of filtered searches were allowed to use
+    # the two-pass (`filtered_allowed`).
+    out["filtered"] = filtered_allowed()
 
     return out
 
@@ -2178,8 +2179,8 @@ def reset() -> None:
     # Per-RUN, like every other warn-once flag here: soak_twopass.run() calls
     # reset() between configurations, and a malformed value should warn on each.
     _FORCE_ENGAGE_WARNED = False
-    global _PER_QUERY_LOGGED
-    _PER_QUERY_LOGGED = False
+    global _FILTERED_LOGGED
+    _FILTERED_LOGGED = False
 
     # Retry fused execution on the next run; keep device autotuning results.
     _FUSE_OFF = None

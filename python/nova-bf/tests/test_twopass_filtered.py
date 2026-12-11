@@ -1,18 +1,20 @@
-"""Two-pass scoring and per-query filters (`twopass.per_query_allowed`).
+"""Two-pass scoring and filters (`twopass.filtered_allowed`).
 
-A dense score group whose members ALL carry a per-query filter scores in one
-pass by default; `NOVA_BF_TWOPASS_PER_QUERY=1` allows the two-pass for it
-again. Groups with any unfiltered or fixed-filter member keep the two-pass
+A dense score group whose members ALL carry a filter (fixed or per-query)
+scores in one pass by default; `NOVA_BF_TWOPASS_FILTERED=1` allows the
+two-pass for it again. Groups with any unfiltered member keep the two-pass
 either way.
 
 WHAT THIS FILE PINS
 -------------------
-1. The plan (`_twopass_group_plan`): a per-query-only group gets no two-pass
-   group by default and gets one with the knob; unfiltered, fixed-filter and
-   mixed groups keep it with the knob off.
+1. The plan (`_twopass_group_plan`): a fixed-only, per-query-only or
+   fixed+per-query group gets no two-pass group by default and gets one with
+   the knob; unfiltered groups and groups mixing filtered and unfiltered
+   members keep it with the knob off.
 2. The knob parses strictly and the run manifest records it.
-3. End to end: a per-query filtered run gives the same results with the knob
-   on (two-pass engaged) and off (two-pass never engaged).
+3. End to end: a fixed-filter and a per-query filtered run each give the same
+   results with the knob on (two-pass engaged) and off (two-pass never
+   engaged); a mixed group engages it with the knob off.
 4. The file skip: a compacted call agrees with the full group's plan (no
    two-pass on either side), so compaction is not refused to keep a
    two-pass, and the compacted run matches the uncompacted one.
@@ -35,7 +37,7 @@ from nova_bf.config import Filter, FilterCondition, RangeFromQuery, SearchSpec
 
 import test_file_skip as T
 
-ENV = "NOVA_BF_TWOPASS_PER_QUERY"
+ENV = "NOVA_BF_TWOPASS_FILTERED"
 
 PER_QUERY = Filter(must=[FilterCondition(field="num",
                                          range_from_query=RangeFromQuery(gte="lo"))])
@@ -63,21 +65,27 @@ def _plan(filters, metric="dot"):
                                  [qn] * n, [None] * n, "cpu", True)
 
 
+FILTERED_ONLY = {"fixed": [FIXED], "fixed_x2": [FIXED, FIXED],
+                 "per_query": [PER_QUERY], "per_query_x2": [PER_QUERY, PER_QUERY],
+                 "fixed_and_per_query": [FIXED, PER_QUERY]}
+
+
 @pytest.mark.parametrize("metric", ["dot", "cosine"])
-def test_a_per_query_only_group_scores_one_pass_unless_allowed(cpu_twopass, monkeypatch,
-                                                                metric):
-    assert _plan([PER_QUERY], metric) == {}
-    assert _plan([PER_QUERY, PER_QUERY], metric) == {}
+@pytest.mark.parametrize("filters", list(FILTERED_ONLY.values()), ids=list(FILTERED_ONLY))
+def test_a_filtered_only_group_scores_one_pass_unless_allowed(cpu_twopass, monkeypatch,
+                                                               metric, filters):
+    assert _plan(filters, metric) == {}
     monkeypatch.setenv(ENV, "1")
-    assert _plan([PER_QUERY], metric)
-    assert _plan([PER_QUERY, PER_QUERY], metric)
+    assert _plan(filters, metric)
 
 
-@pytest.mark.parametrize("filters", [[None], [FIXED], [None, PER_QUERY],
-                                     [PER_QUERY, FIXED], [None, FIXED, PER_QUERY]],
-                         ids=["unfiltered", "fixed", "mixed_unfiltered", "mixed_fixed",
-                              "mixed_all"])
-def test_groups_with_a_non_per_query_member_keep_the_two_pass(cpu_twopass, filters):
+@pytest.mark.parametrize("filters", [[None], [None, None], [None, PER_QUERY],
+                                     [None, FIXED], [None, FIXED, PER_QUERY],
+                                     [Filter()], [Filter(), FIXED]],
+                         ids=["unfiltered", "unfiltered_x2", "mixed_per_query",
+                              "mixed_fixed", "mixed_all", "empty_filter",
+                              "empty_filter_and_fixed"])
+def test_groups_with_an_unfiltered_member_keep_the_two_pass(cpu_twopass, filters):
     assert _plan(filters)
 
 
@@ -86,12 +94,12 @@ def test_the_knob_parses_strictly(monkeypatch):
                       ("0", False), ("false", False), ("off", False), ("no", False),
                       ("", False)):
         monkeypatch.setenv(ENV, raw)
-        assert twopass.per_query_allowed() is want, raw
+        assert twopass.filtered_allowed() is want, raw
     monkeypatch.delenv(ENV)
-    assert twopass.per_query_allowed() is False
+    assert twopass.filtered_allowed() is False
     monkeypatch.setenv(ENV, "maybe")
     with pytest.raises(ValueError, match=ENV):
-        twopass.per_query_allowed()
+        twopass.filtered_allowed()
 
 
 def test_the_rule_is_logged_once_per_run(cpu_twopass, caplog):
@@ -100,8 +108,8 @@ def test_the_rule_is_logged_once_per_run(cpu_twopass, caplog):
     def run():
         with caplog.at_level(logging.INFO, logger=twopass.logger.name):
             caplog.clear()
-            for _ in range(3):
-                _plan([PER_QUERY])
+            for f in (PER_QUERY, FIXED, PER_QUERY):
+                _plan([f])
         return [r for r in caplog.records if ENV in r.getMessage()]
 
     assert len(run()) == 1
@@ -131,34 +139,45 @@ def e2e_data(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("metric", ["dot", "cosine"])
-def test_per_query_results_match_with_and_without_the_two_pass(tmp_path, monkeypatch,
-                                                               e2e_data, metric):
+@pytest.mark.parametrize("kind", ["per_query", "fixed"])
+def test_filtered_results_match_with_and_without_the_two_pass(tmp_path, monkeypatch,
+                                                              e2e_data, metric, kind):
     cdir, qpath, dim = e2e_data
+    filt = T.FILTERS["must"] if kind == "per_query" else FIXED
+    assert filt.is_per_query() == (kind == "per_query")
     searches = [SearchSpec(name="s", vector_type="dense", metric=metric, k=5,
-                           filter=T.FILTERS["must"])]
+                           filter=filt)]
     on, _, st_on = _e2e(tmp_path, monkeypatch, e2e_data, "on", searches,
                         allow=True, skip=False)
     off, _, st_off = _e2e(tmp_path, monkeypatch, e2e_data, "off", searches,
                           allow=False, skip=False)
     assert st_on["slices_twopass"] > 0, st_on
     assert st_off["slices_twopass"] == 0, st_off
-    assert st_on["per_query"] is True and st_off["per_query"] is False
-    T._compare(cdir, qpath, off, on, f"per_query/{metric}", metric, dim=dim)
+    assert st_on["filtered"] is True and st_off["filtered"] is False
+    T._compare(cdir, qpath, off, on, f"{kind}/{metric}", metric, dim=dim)
 
 
 def test_the_manifest_records_the_rule(tmp_path, monkeypatch, e2e_data):
     searches = [SearchSpec(name="s", vector_type="dense", metric="dot", k=5,
                            filter=T.FILTERS["range"])]
-    _e2e(tmp_path, monkeypatch, e2e_data, "m", searches, allow=False, skip=False)
-    (p,) = (tmp_path / "m").glob("_bf_manifest_*_compute.json")
-    assert json.loads(p.read_text())["params"]["kernels"]["twopass"]["per_query"] is False
+    for allow in (False, True):
+        tag = f"m{int(allow)}"
+        _, _, st = _e2e(tmp_path, monkeypatch, e2e_data, tag, searches,
+                        allow=allow, skip=False)
+        assert (st["slices_twopass"] > 0) is allow, st
+        (p,) = (tmp_path / tag).glob("_bf_manifest_*_compute.json")
+        tp = json.loads(p.read_text())["params"]["kernels"]["twopass"]
+        assert tp["filtered"] is allow
 
 
-def test_a_mixed_group_keeps_the_two_pass_end_to_end(tmp_path, monkeypatch, e2e_data):
+@pytest.mark.parametrize("kind", ["per_query", "fixed"])
+def test_a_mixed_group_keeps_the_two_pass_end_to_end(tmp_path, monkeypatch, e2e_data,
+                                                     kind):
     """An unfiltered member on the same score group keeps the group on the
     two-pass with the knob off."""
+    filt = T.FILTERS["must"] if kind == "per_query" else FIXED
     searches = [SearchSpec(name="s", vector_type="dense", metric="dot", k=5,
-                           filter=T.FILTERS["must"]),
+                           filter=filt),
                 SearchSpec(name="all", vector_type="dense", metric="dot", k=5)]
     _, _, st = _e2e(tmp_path, monkeypatch, e2e_data, "mixed", searches,
                     allow=False, skip=False)

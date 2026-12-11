@@ -157,9 +157,9 @@ def _force(monkeypatch, mode, pipeline):
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
     monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    # `decos_pqtext` is a lone per-query filtered search, which scores one-pass
-    # by default: allow the two-pass so its masked bound stays covered.
-    monkeypatch.setenv("NOVA_BF_TWOPASS_PER_QUERY", "1")
+    # The filtered cases are lone filtered searches, which score one-pass by
+    # default: allow the two-pass so their masked bounds stay covered.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     # The guard the byte-identity claims rest on.
     monkeypatch.delenv("NOVA_BF_TWOPASS_NO_VERIFY", raising=False)
