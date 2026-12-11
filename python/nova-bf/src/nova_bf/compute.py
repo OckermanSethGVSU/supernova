@@ -50,6 +50,7 @@ from nova_bf import thresholds as _thresholds
 from nova_bf import pq_mask, text_bits_triton, topk_triton
 from nova_bf import twopass
 from nova_bf import file_skip
+from nova_bf import file_stats
 from nova_bf.config import BruteForceConfig, Filter, FilterCondition, SearchSpec
 from nova_bf.filters import (
     TextPart,
@@ -1222,7 +1223,9 @@ class DenseCorpusBatch:
             if previous is not None:
                 previous.synchronize()
             host = self._ring[slot][:rows]
+            t_c = time.perf_counter()
             host.copy_(torch.from_numpy(self.arr[plan.r0:plan.r1]))
+            _FEED_WAITS["stage_copy"] += time.perf_counter() - t_c
 
             with torch.cuda.stream(self._copy_stream):
                 plan.dst.copy_(host, non_blocking=True)
@@ -1486,6 +1489,18 @@ _SPARSE_SWAP_MAX_DENSE_BYTES = int(
 # be permitted and never applied (no search reaches the pre-top-K path), and the
 # switch alone could not tell those apart.
 _PRUNE_APPLIED = {"count": 0}
+# Where the GPU-feeding loop waits, in seconds since the process started: on
+# the GPU (`sync_wait`: backpressure and end-of-batch drains), on the dense
+# staging helper (`stage_wait`), and the staging copy itself (`stage_copy`, on
+# whichever thread runs it). Read per file by the `per-file-extra` line.
+_FEED_WAITS = {"sync_wait": 0.0, "stage_wait": 0.0, "stage_copy": 0.0}
+
+
+def feed_wait_counters() -> dict:
+    """A copy of `_FEED_WAITS`, for per-file logging."""
+    return dict(_FEED_WAITS)
+
+
 _DENSE_TRANSFER_STATS = {
     "mode": 2,
     "pinned_slices": 0,
@@ -4975,7 +4990,9 @@ def _run_dense_prefetch(batch, ranges, device, process_slice) -> None:
                 # it before transferring it or preparing the next staging.
                 with profiling.slice_mark("bf_prefetch"):
                     future, pending = pending, None
+                    t_w = time.perf_counter()
                     future.result()
+                    _FEED_WAITS["stage_wait"] += time.perf_counter() - t_w
             # Enqueue i+1 before compute for i. Its H2D runs on the batch's copy
             # stream while the compute stream consumes the current device tensor.
             if index + 1 < len(ranges):
@@ -4999,11 +5016,15 @@ def _run_dense_prefetch(batch, ranges, device, process_slice) -> None:
             inflight_compute.append(done)
             if len(inflight_compute) > 1:
                 with profiling.slice_mark("bf_backpressure"):
+                    t_w = time.perf_counter()
                     inflight_compute.popleft().synchronize()
+                    _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
         # Do not carry a remaining slice's backlog into each subsequent batch.
         for done in inflight_compute:
             with profiling.slice_mark("bf_backpressure"):
+                t_w = time.perf_counter()
                 done.synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
     finally:
         # Reached with `pending` set only when this thread is already raising.
         # Wait so the staging cannot touch the batch after return. Its own
@@ -5092,7 +5113,9 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
         if pending is not None:
             with profiling.slice_mark("bf_prefetch"):
                 future, pending = pending, None
+                t_w = time.perf_counter()
                 future.result()
+                _FEED_WAITS["stage_wait"] += time.perf_counter() - t_w
         with profiling.slice_mark("bf_ring_publish"):
             sl = batch.transfer(*ranges[index], device)
             sl.wait_on(compute_stream)
@@ -5118,11 +5141,15 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
             inflight_compute.append(done)
             if len(inflight_compute) > 1:
                 with profiling.slice_mark("bf_backpressure"):
+                    t_w = time.perf_counter()
                     inflight_compute.popleft().synchronize()
+                    _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
             cur, nxt = nxt, None
         for done in inflight_compute:
             with profiling.slice_mark("bf_backpressure"):
+                t_w = time.perf_counter()
                 done.synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
     finally:
         # Only on an exception: release launches nothing will consume, then
         # wait for an outstanding staging, exactly as `_run_dense_prefetch`.
@@ -5326,6 +5353,11 @@ def _mv_audit_slice(sl, Q, metric, dead, thr_all, upper, scores) -> None:
 # manifest's `kernels.multivector_prune` block (`_mv_prune_usage`) both read
 # it, as do tests and benchmark harnesses.
 _MV_PRUNE = {"pairs": 0, "pruned": 0, "calls": 0, "declined": 0, "sec": 0.0}
+
+
+def mv_prune_counters() -> dict:
+    """A copy of the multivector prune's run counters, for per-file logging."""
+    return dict(_MV_PRUNE)
 
 
 def _log_mv_prune_summary() -> None:
@@ -6238,7 +6270,9 @@ def _process_batch_group(
         inflight_compute.append(done)
         if len(inflight_compute) > 1:
             with profiling.slice_mark("bf_backpressure"):
+                t_w = time.perf_counter()
                 inflight_compute.popleft().synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
         if index + 1 < len(ranges):
             with profiling.slice_mark("bf_prefetch"):
                 sl, ready = prefetch(index + 1, *ranges[index + 1])
@@ -10170,6 +10204,12 @@ def run_compute(
         # The scan's own `finally` below does this from here on.
         _precompile.finish()
         raise
+    # The `per-file-extra` line's state; closed in the scan's `finally`.
+    from nova_bf import sparse_block_skip as _sbs_stats
+    fstats = file_stats.FileStats(
+        device, specs, rust_fetch_fetch_stats, rust_fetch_decode_stats,
+        {"file_skip": file_skip.counters, "block_skip": _sbs_stats.counters,
+         "mv_prune": mv_prune_counters, "feed": feed_wait_counters})
     try:
         _start_threshold_exchange()
         # The files to read, the `2 * io_workers` window of files in flight (read
@@ -10606,6 +10646,11 @@ def run_compute(
                 (gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows,
                  rsec, fsec, file_live) = sr.take(want_gidx)
                 io_wait += time.perf_counter() - w0
+                # For `per-file-extra`: files already read and waiting behind
+                # this one, and rows per vector type before and after the filter.
+                ready_ahead = len(sr.pending) + sr.fq.qsize()
+                rows_kept = {vt: getattr(b, "n_rows", None) for vt, b in batches.items()}
+                rows_in = {vt: st[0] for vt, st in raw_stats.items()}
                 read_secs += rsec
                 filter_secs += fsec
                 bar.update(1)
@@ -10762,6 +10807,8 @@ def run_compute(
                     (" " + " ".join(parts_log)) if parts_log else "",
                 )
                 prev_t, prev_gpu, prev_io = now, gpu_secs, io_wait
+                logger.info("per-file-extra %s", fstats.line(
+                    gidx, ready_ahead, rows_in, rows_kept, file_live, spec_thr))
                 profiling.stop(bar.n)
                 # NOVA_BF_STRICT_NO_COMPILE: a kernel compiled during this file
                 # ends the run here, outside any kernel wrapper's fallback.
@@ -10854,6 +10901,7 @@ def run_compute(
                 ", ".join(sorted(coalesce_eligible_vts)) or "none",
             )
     finally:
+        fstats.close()
         # Stop counting kernel builds and restore Triton's hooks, on every exit.
         _precompile.finish()
         if thr_exchange is not None:

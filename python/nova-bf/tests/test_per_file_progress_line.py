@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 
 import numpy as np
@@ -306,3 +307,41 @@ def test_the_twopass_line_reports_per_file_deltas(tmp_path, caplog, monkeypatch)
         assert 0.0 <= live <= 1.0, r.group(0)
         # the padding only ever adds rows to the exact GEMM
         assert live <= padded <= 1.0, r.group(0)
+
+
+EXTRA = re.compile(r"^per-file-extra file=(?P<gidx>\d+) (?P<rest>.*)$")
+
+
+@pytest.mark.parametrize("thresholds", [False, True])
+def test_one_extra_line_per_file(tmp_path, caplog, monkeypatch, thresholds):
+    """Every file gets one `per-file-extra` line right after its `per-file`
+    line, with the always-on fields; the running k-th score appears only
+    with NOVA_BF_LOG_THRESHOLDS."""
+    caplog.set_level("INFO", logger="nova_bf.compute")
+    if thresholds:
+        monkeypatch.setenv("NOVA_BF_LOG_THRESHOLDS", "1")
+    else:
+        monkeypatch.delenv("NOVA_BF_LOG_THRESHOLDS", raising=False)
+    n_files = 4
+    run_compute(_cfg(tmp_path, n_files))
+    msgs = [r.getMessage() for r in caplog.records]
+    main = [i for i, m in enumerate(msgs) if LINE.search(m)]
+    extra = [i for i, m in enumerate(msgs) if EXTRA.search(m)]
+    assert len(main) == len(extra) == n_files
+    assert all(e == m + 1 for m, e in zip(main, extra)), "extra line must follow its per-file line"
+    for m_i, e_i in zip(main, extra):
+        assert LINE.search(msgs[m_i])["gidx"] == EXTRA.search(msgs[e_i])["gidx"]
+        fields = dict(f.split("=", 1) for f in EXTRA.search(msgs[e_i])["rest"].split())
+        for key in ("ahead", "rows_in", "rows_kept", "gc2", "gc2_ms"):
+            assert key in fields, (key, msgs[e_i])
+        assert fields["rows_in"] == fields["rows_kept"] == "dense:32"  # no filter: nothing dropped
+        if sys.platform.startswith("linux"):
+            for key in ("cpu", "preempt", "vcsw", "minflt", "majflt", "rss_gb"):
+                assert key in fields, (key, msgs[e_i])
+        assert ("thr" in fields) == thresholds
+        if thresholds:
+            name, triple = fields["thr"].split(":", 1)
+            assert name == "dense_cosine" and int(triple.split("/")[2]) > 0
+    import gc
+    from nova_bf.file_stats import GcPauses
+    assert not any(isinstance(cb, GcPauses) for cb in gc.callbacks), "GC hook left installed"

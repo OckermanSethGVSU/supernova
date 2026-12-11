@@ -305,6 +305,11 @@ def reset(on: bool = False, cut: float | None = None) -> None:
     })
 
 
+def counters() -> dict:
+    """A copy of this run's counters, for per-file logging."""
+    return dict(_STATS)
+
+
 def note_pairs(total: int, live: int) -> None:
     _STATS["pairs_total"] += int(total)
     _STATS["pairs_live"] += int(live)

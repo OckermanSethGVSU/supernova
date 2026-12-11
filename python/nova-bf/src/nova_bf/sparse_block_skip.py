@@ -268,6 +268,12 @@ class SkipCheckMismatch(RuntimeError):
 
 # --- run state ---------------------------------------------------------------
 
+def counters() -> dict:
+    """A copy of this run's counters, for per-file logging. Entries still on
+    the device are copied as references, not read."""
+    return dict(_STATS)
+
+
 def reset() -> None:
     global _MODE, _CONFIGURED, _ENV_OVERRIDE, _SUB, _ELIDE, _OFF
     _MODE = _CONFIGURED = "off"
