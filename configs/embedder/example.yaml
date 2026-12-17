@@ -46,6 +46,30 @@ embedders:
     modality: text
     batch_size: 256
 
+  # Prefix-trained (asymmetric) models, e.g. NVIDIA Nemotron embed or E5: set
+  # `query` so the model's own saved prompt is applied. `query: false` = the
+  # document side ("passage: ..."), `query: true` = the query side ("query:
+  # ..."). Unset, the entry calls plain encode() and the prefixes are skipped
+  # (a warning is logged when the model has them).
+  #
+  # - name: nemotron_docs
+  #   kind: dense
+  #   type: sentence_transformer
+  #   model: nvidia/Nemotron-3-Embed-1B-BF16
+  #   input_column: text
+  #   modality: text
+  #   dtype: bfloat16
+  #   query: false
+  #
+  # - name: nemotron_queries     # a separate run over the queries file
+  #   kind: dense
+  #   type: sentence_transformer
+  #   model: nvidia/Nemotron-3-Embed-1B-BF16
+  #   input_column: query
+  #   modality: text
+  #   dtype: bfloat16
+  #   query: true
+
   # Same column through several models (comparison runs), or different columns
   # through different models (e.g. CLIP on an image column), are both just more
   # entries. Entries pointing at the same multi-head model and input column
