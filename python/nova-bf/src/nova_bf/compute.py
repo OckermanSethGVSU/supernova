@@ -10068,14 +10068,18 @@ def run_compute(
     mv_budget_elements = None
     mv_docs_per_slice = None
     mv_queries_per_tile = None
+    # Time spent reading corpus footers to estimate tokens per document.
+    mv_footer_secs = None
     if "multivector" in vts_needed:
         mv_budget_elements = _multivector_budget_elements(cfg.params.multivector_budget_mib)
         mean_q_tok = float(mv_q_offsets[-1]) / max(1, n_q) if n_q else 1.0
         hooks.corpus_start()  # timing hook: this sample reads corpus files (footers)
+        t_footer = time.perf_counter()
         mean_doc_tok = _sample_mean_doc_tokens(
             cstore, mine, cfg.corpus.multivector_column,
             int(Q_np_by_vt["multivector"].shape[1]),
         )
+        mv_footer_secs = time.perf_counter() - t_footer
         hooks.pause()  # timing hook: query-only setup follows until the scan
         hooks_started = True
         mv_docs_per_slice, mv_queries_per_tile = _resolve_multivector_tiles(
@@ -12719,6 +12723,10 @@ def run_compute(
             # The setup phase before the scan (kernel precompilation, see
             # `params.precompile`); not part of `scan_seconds` or `search_seconds`.
             "setup_seconds": round(setup_secs, 3),
+            # Multivector only: reading corpus footers to estimate tokens per
+            # document, before the scan (None without a multivector search).
+            "multivector_footer_sample_seconds": (
+                None if mv_footer_secs is None else round(mv_footer_secs, 3)),
             "scan_seconds": round(wall, 2),
             # Final top-K sort + device-to-host copy, all searches (after the
             # scan), and the scan plus it: the figure to compare with an engine

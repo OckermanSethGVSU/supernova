@@ -348,6 +348,14 @@ def check_e2e(monkeypatch, tmp_path, window, with_unfiltered, cpu_topk=True):
     monkeypatch.setenv("NOVA_BF_PQ_MASK", "packed")
     cdir, qpath = _dataset(tmp_path)
     searches = T._searches(with_unfiltered)
+    if with_unfiltered:
+        # Unfiltered dense searches score in a batch group of their own, so
+        # the filtered ones would still be compacted beside them. A filtered
+        # search passing every row keeps the filtered group's batch whole:
+        # every row scored, contiguous slices.
+        searches.append(T.SearchSpec(
+            name="every", vector_type="dense", metric="dot", k=7,
+            filter=T.Filter(must_not=[T.FilterCondition(field="cat", match="no such cat")])))
     # launches per kernel: the gather runs only for row-index lists. Spy on the scan's
     # launch wrappers, not the argument builders: precompile calls the builders for
     # every kernel version before the scan.

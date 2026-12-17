@@ -29,6 +29,7 @@ import pytest
 
 from . import cases as cases_mod
 from . import compare, qdrant_ref
+from .corpus import FILE_SIZES
 from .runner import MV_23_DOCS_MIB, probe, run, spec
 
 EDGE = cases_mod.EDGE_FILTERS
@@ -291,7 +292,13 @@ def test_legacy_matrix_matches_naive(legacy_matrix, ds, oracle, device):
 
     regime, cs, got, p = legacy_matrix
     assert p.calls["plan"] == 0 and p.calls["gpu_eval"] > 0
-    assert (p.calls["union"] > 0) == (regime == "compacted")
+    if regime == "compacted":
+        assert p.calls["union"] > len(FILE_SIZES)
+    else:
+        # Only the filtered dense searches, a batch group of their own beside
+        # the unfiltered ones, compact (one union per file); sparse and
+        # multivector stay on their baseline's whole-file grid.
+        assert p.calls["union"] == len(FILE_SIZES)
     for c in cs:
         want = oracle.topk(vector_type=c.vector_type, metric=c.metric, k=c.k,
                            filt=_filter_from_dict(ds, c.filter_dict))

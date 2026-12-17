@@ -250,7 +250,13 @@ def test_regime_paths_were_reached(arm, regimes):
         assert p.notes["union_rows_kept"] < p.notes["union_rows_total"], (
             "the compacted arm's row union kept every row — nothing was compacted")
     else:
-        assert p.calls["union_keep"] == 0, "the baseline arm compacted — it has no baseline"
+        # Filtered dense searches score in a batch group of their own beside
+        # an unfiltered one, compacted to their union: one union per file.
+        # Sparse and multivector keep the whole-file grid of their baseline
+        # search, so any further union means one of them compacted.
+        assert p.calls["union_keep"] == len(FILE_SIZES), (
+            "the baseline arm compacted more than the filtered dense group — "
+            "a vector type lost its baseline")
     if legacy:
         assert p.calls["plan_mask_device"] == 0, "legacy arm built FilterPlans"
         assert p.calls["gpu_evaluate"] > 0, "legacy arm never ran _gpu_evaluate"

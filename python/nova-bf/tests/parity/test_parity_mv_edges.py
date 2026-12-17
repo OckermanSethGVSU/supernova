@@ -2,9 +2,11 @@
 
 `corpus.py`'s multivectors are 2..6 tokens, one row group per file, no
 zero-norm token. This file builds a corpus that has every awkward shape at
-once, written with SMALL row groups so each file is read back as a chunked
-Arrow column and decoded through `io._stitch_ragged_chunks` (the per-chunk
-decode + re-prefix-summed offsets) rather than the single-array path:
+once, written with SMALL row groups so each file is read back by the native
+multivector decoder across row groups, and (the `pyarrow_reader` knob) as a
+chunked Arrow column decoded through `io._stitch_ragged_chunks` (the
+per-chunk decode + re-prefix-summed offsets) rather than the single-array
+path:
 
   * 1-token documents and a 1-token query (the segmented max over one
     element);
@@ -128,30 +130,44 @@ KNOBS = {
     "token_budget": ({"multivector_budget_mib": mv_tiles.mib(64)}, None),
     "double_buffer": ({"multivector_double_buffer": True}, (5, 10**6)),
     "prune_off": ({"multivector_prune": "off"}, (5, 10**6)),
+    # Every other knob reads with the native multivector decoder (the
+    # default); this one reads with pyarrow, whose chunked column goes
+    # through the stitch.
+    "pyarrow_reader": ({"rust_fetch_multivector": False}, None),
 }
+PYARROW_KNOBS = {"pyarrow_reader"}
 
 
 @pytest.fixture(scope="module")
 def mv_runs(mv_ds, device):
     """One run per knob set, each carrying the unfiltered searches and a
-    filtered pair sharing the pass."""
+    filtered pair sharing the pass. Also counts, per run, the stitched
+    chunked columns and the files the native decoder read."""
     out = {}
     mp = pytest.MonkeyPatch()
     try:
-        calls = {"stitch": 0}
+        calls = {"stitch": 0, "native": 0}
         real = io_mod._stitch_ragged_chunks
+        real_native = io_mod.Store.read_multivector_versioned
 
         def spy(chunks):
             calls["stitch"] += 1
             return real(chunks)
 
+        def spy_native(self, *a, **kw):
+            got = real_native(self, *a, **kw)
+            if got is not None:
+                calls["native"] += 1
+            return got
+
         mp.setattr(io_mod, "_stitch_ragged_chunks", spy)
+        mp.setattr(io_mod.Store, "read_multivector_versioned", spy_native)
         for name, (params, tiles) in KNOBS.items():
-            calls["stitch"] = 0
+            calls.update(stitch=0, native=0)
             specs = _specs() + _specs(filter=STATIC, tag="f")
             hits = layouts.run(mv_ds, specs, tag=f"mv_{name}", device=device,
                                params=params, mv_tiles=tiles)
-            out[name] = (hits, calls["stitch"])
+            out[name] = (hits, dict(calls))
     finally:
         mp.undo()
     return out
@@ -182,12 +198,21 @@ def test_the_fixture_has_the_shapes_it_claims(mv_ds):
 
 
 @pytest.mark.parametrize("knob", list(KNOBS))
-def test_multi_row_group_files_go_through_the_stitch(knob, mv_runs):
-    """Every file with more than one row group must be decoded chunk by
-    chunk; if the reader ever combined chunks first this test — not a wrong
-    answer — is what would say the stitch is no longer under test."""
-    _, n_stitch = mv_runs[knob]
-    assert n_stitch >= 3, f"{knob}: _stitch_ragged_chunks ran {n_stitch} times"
+def test_multi_row_group_files_go_through_the_stitch(knob, mv_runs, mv_ds):
+    """With pyarrow, every file with more than one row group must be decoded
+    chunk by chunk; if the reader ever combined chunks first this test — not
+    a wrong answer — is what would say the stitch is no longer under test.
+    With the native decoder, every such file must have been read natively,
+    so the answers above really cover that decoder on multi-row-group files."""
+    _, n = mv_runs[knob]
+    multi = sum(layouts.row_groups(p) > 1 for p in mv_ds.files)
+    assert multi >= 3
+    if knob in PYARROW_KNOBS:
+        assert n["native"] == 0, f"{knob}: the native decoder ran {n['native']} times"
+        assert n["stitch"] >= multi, f"{knob}: _stitch_ragged_chunks ran {n['stitch']} times"
+    else:
+        assert n["stitch"] == 0, f"{knob}: _stitch_ragged_chunks ran {n['stitch']} times"
+        assert n["native"] >= multi, f"{knob}: the native decoder read {n['native']} files"
 
 
 CELLS = [(knob, tag, m, sfx) for knob in KNOBS for tag in ("", "f")

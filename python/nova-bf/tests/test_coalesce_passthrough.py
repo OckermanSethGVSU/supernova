@@ -216,7 +216,8 @@ def _spy(mp, log):
 STATIC = "    filter:\n      must:\n        - {field: lang, match: eng}\n"
 
 
-def _run(ds, tag, vt, metric, *, legacy=False, with_unfiltered=False, log=None):
+def _run(ds, tag, vt, metric, *, legacy=False, with_unfiltered=False,
+         with_complement=False, log=None):
     out = ds["tmp"] / tag
     out.mkdir(exist_ok=True)
     col = f"{vt}_column: {vt}_embedding"
@@ -224,6 +225,10 @@ def _run(ds, tag, vt, metric, *, legacy=False, with_unfiltered=False, log=None):
                 f"    vector_type: {vt}\n{STATIC}")
     if with_unfiltered:
         searches += f"  - name: u\n    k: 5\n    metric: {metric}\n    vector_type: {vt}\n"
+    if with_complement:
+        # A second uniform filter passing exactly the rows `s` excludes.
+        searches += (f"  - name: f\n    k: 5\n    metric: {metric}\n    vector_type: {vt}\n"
+                     + STATIC.replace("match: eng", "match: fra"))
     cfg_text = f"""
 corpus: {{path: {ds["cdir"]}, {col}, id_column: id}}
 queries: {{path: {ds["qpath"]}, {col}, id_column: qid}}
@@ -280,17 +285,50 @@ def test_static_filter_matches_the_copying_forms(ds, vt, metric):
     assert log["uniform_all"] > 0 and log["uniform_gather"] == 0, log
 
 
-@pytest.mark.parametrize("metric", ["dot", "cosine"])
-def test_static_filter_beside_an_unfiltered_search(ds, metric):
+SHARED = [(vt, m) for vt in ("sparse", "multivector") for m in ("dot", "cosine")]
+
+
+@pytest.mark.parametrize("vt,metric", SHARED, ids=[f"{v}-{m}" for v, m in SHARED])
+def test_static_filter_beside_an_unfiltered_search(ds, vt, metric):
     """With an unfiltered search on the same vector type the batch is the whole
     file (no coalescing), so the uniform filter both gathers (mixed files) and
-    keeps every column (all-pass files) within one run."""
+    keeps every column (all-pass files) within one run. Dense is not here:
+    its filtered searches score in their own batch group (next test)."""
     log = _new_log()
-    got = _run(ds, f"newu_{metric}", "dense", metric, with_unfiltered=True, log=log)
-    want = _run(ds, f"oldu_{metric}", "dense", metric, legacy=True, with_unfiltered=True)
+    got = _run(ds, f"newu_{vt}_{metric}", vt, metric, with_unfiltered=True, log=log)
+    want = _run(ds, f"oldu_{vt}_{metric}", vt, metric, legacy=True, with_unfiltered=True)
     _assert_identical(got, want)
     assert log["uniform_all"] > 0 and log["uniform_gather"] > 0, log
     assert not log["groups"], log
+
+
+@pytest.mark.parametrize("metric", ["dot", "cosine"])
+def test_dense_static_filter_beside_an_unfiltered_search(ds, metric):
+    """Filtered and unfiltered dense searches score in separate batch groups,
+    so the filtered search's batch is compacted to its own filter and goes
+    through the coalescing buffer as if it were alone: its groups occur, a
+    one-file group reuses the file's arrays, and the uniform filter never
+    gathers."""
+    log = _new_log()
+    got = _run(ds, f"newud_{metric}", "dense", metric, with_unfiltered=True, log=log)
+    want = _run(ds, f"oldud_{metric}", "dense", metric, legacy=True, with_unfiltered=True)
+    _assert_identical(got, want)
+    assert 1 in log["groups"] and any(n > 1 for n in log["groups"]), log
+    assert log["reused"] and all(log["reused"]), log
+    assert log["uniform_all"] > 0 and log["uniform_gather"] == 0, log
+
+
+@pytest.mark.parametrize("metric", ["dot", "cosine"])
+def test_dense_static_filters_sharing_a_batch_gather_and_pass_through(ds, metric):
+    """Two dense uniform filters with complementary rows share one batch,
+    compacted to their union, so within one run each filter both gathers its
+    columns (files where both filters pass rows) and keeps every column (files
+    where only it passes rows)."""
+    log = _new_log()
+    got = _run(ds, f"newc_{metric}", "dense", metric, with_complement=True, log=log)
+    want = _run(ds, f"oldc_{metric}", "dense", metric, legacy=True, with_complement=True)
+    _assert_identical(got, want)
+    assert log["uniform_all"] > 0 and log["uniform_gather"] > 0, log
 
 
 @pytest.mark.parametrize("metric", ["dot", "cosine"])

@@ -24,13 +24,15 @@ from nova_bf.config import BruteForceConfig, _normalize_static_date_bounds
 
 # `params.multivector_budget_mib` values that, through the production even
 # split, derive a fixed docs-per-slice on the SHARED corpus (`corpus.build`:
-# mean 3.99 tokens/doc in its first file, 3.75 tokens/query, 8 queries).
-# sqrt(92*92) = 92 tokens per axis -> int(92 / 3.99) = 23 docs per slice and
-# one query tile (24 > 8 queries); 68*68 -> 17 docs. The 30-token query tile
-# then allows 282 / 154 doc tokens, so the item cap binds, exactly as the old
-# fixed `23` / `17`. `test_parity_invariance::test_the_matrix_budget_derives_
+# 3.80 tokens/doc as the parquet footers estimate it over all four files,
+# 3.75 tokens/query, 8 queries). sqrt(89*89) = 89 tokens per axis ->
+# int(89 / 3.80) = 23 docs per slice and one query tile (23 > 8 queries);
+# 68*68 -> int(68 / 3.80) = 17 docs. The 30-token query tile then allows
+# 264 / 154 doc tokens, more than any 23 / 17 consecutive documents hold
+# (at most 6 tokens each), so the item cap binds, exactly as the old fixed
+# `23` / `17`. `test_parity_invariance::test_the_matrix_budget_derives_
 # the_slicing_it_claims` pins the derivation.
-MV_23_DOCS_MIB = mv_tiles.mib(92 * 92)
+MV_23_DOCS_MIB = mv_tiles.mib(89 * 89)
 MV_17_DOCS_MIB = mv_tiles.mib(68 * 68)
 
 
