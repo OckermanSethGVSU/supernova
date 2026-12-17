@@ -1007,8 +1007,12 @@ def plan_from_config(cfg, device) -> RunPlan:
     from nova_bf.io import Store
 
     twopass.set_rescore_mode(cfg.params.two_pass_rescore)
+    twopass.set_thresholds(cfg.params.two_pass_threshold,
+                           cfg.params.two_pass_tile_threshold)
     sbs.configure(cfg.params.sparse_block_skip, cfg.params.sparse_block_skip_sub,
-                  cfg.params.sparse_block_skip_elide)
+                  cfg.params.sparse_block_skip_elide,
+                  min_dead=cfg.params.sparse_block_skip_min_dead,
+                  reprobe=cfg.params.sparse_block_skip_reprobe)
     torch.backends.cuda.matmul.allow_tf32 = (bool(cfg.params.allow_tf32)
                                              and str(device).startswith("cuda"))
     specs = list(cfg.searches)

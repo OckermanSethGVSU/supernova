@@ -54,7 +54,9 @@ _QPLAN: dict = {}
 _ROWS: dict = {}          # member -> rows folded so far (S3 warm-up gate)
 _ADAPT: dict = {}
 _ONES: dict = {}          # cached all-live masks (overhead mode)
-# Environment-only knobs, parsed and validated once in `configure`.
+# Gate and debug knobs, parsed and validated once in `configure`: min_dead
+# and reprobe come from the config, the rest are environment-only; a set
+# environment variable overrides either.
 _ENV: dict = {}
 _ENV_DEFAULTS = {"min_dead": 0.15, "reprobe": 16, "budget_mib": 2048.0,
                  "check": False}
@@ -346,10 +348,12 @@ def _parse_bool(v, what: str) -> bool:
     raise ValueError(f"{what} must be one of 1/true/on/yes or 0/false/off/no, got {v!r}")
 
 
-def configure(mode="off", sub: int = 64, elide: bool = True) -> None:
+def configure(mode="off", sub: int = 64, elide: bool = True,
+              min_dead: float | None = None, reprobe: int | None = None) -> None:
     """Apply sparse block-skipping settings, giving environment overrides
-    priority. Configure the mode, sub-block width, and write elision.
-    Read additional environment-only settings via read_env."""
+    priority. Configure the mode, sub-block width, write elision, and the
+    adaptive gate's minimum dead fraction and reprobe interval (`None` =
+    default). Remaining settings are environment-only (see read_env)."""
     global _MODE, _CONFIGURED, _ENV_OVERRIDE, _SUB, _ELIDE
     _CONFIGURED = _parse_mode(mode)
     env = os.environ.get("NOVA_BF_SPARSE_BLOCK_SKIP")
@@ -366,15 +370,28 @@ def configure(mode="off", sub: int = 64, elide: bool = True) -> None:
     env_el = os.environ.get("NOVA_BF_SPARSE_BLOCK_SKIP_ELIDE")
     if env_el is not None:
         elide = _parse_bool(env_el, "NOVA_BF_SPARSE_BLOCK_SKIP_ELIDE")
+    base = dict(_ENV_DEFAULTS)
+    if min_dead is not None:
+        md = float(min_dead)
+        if not (0.0 <= md <= 1.0):
+            raise ValueError(f"params.sparse_block_skip_min_dead must be in [0, 1], "
+                             f"got {min_dead!r}")
+        base["min_dead"] = md
+    if reprobe is not None:
+        if isinstance(reprobe, bool) or int(reprobe) != reprobe or reprobe < 1:
+            raise ValueError(f"params.sparse_block_skip_reprobe must be an int >= 1, "
+                             f"got {reprobe!r}")
+        base["reprobe"] = int(reprobe)
     _ENV.clear()
-    _ENV.update(read_env())
+    _ENV.update(read_env(base))
     _MODE, _SUB, _ELIDE = eff, sub, bool(elide)
 
 
-def read_env() -> dict:
+def read_env(base: dict | None = None) -> dict:
     """Read and validate environment settings for the minimum skipped fraction,
-    reprobe interval, memory budget, and debug checks. Raise on invalid values."""
-    env = dict(_ENV_DEFAULTS)
+    reprobe interval, memory budget, and debug checks, each overriding `base`
+    (the configured values; defaults when omitted). Raise on invalid values."""
+    env = dict(_ENV_DEFAULTS if base is None else base)
 
     def num(name, cast, lo, hi=None):
         raw = os.environ.get(f"NOVA_BF_SPARSE_BLOCK_SKIP_{name}")

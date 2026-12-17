@@ -1537,7 +1537,8 @@ if _CHILD:
         _write(tmp_path / "q.parquet", qs)
         return cdir, tmp_path / "q.parquet"
 
-    def _cfg(cdir, qpath, out, skip, searches, batch=256, tiebreak="ordinal", elide=True):
+    def _cfg(cdir, qpath, out, skip, searches, batch=256, tiebreak="ordinal", elide=True,
+             extra=None):
         from nova_bf.config import (BruteForceConfig, CorpusConfig, OutputConfig,
                                     ParamsConfig, QueriesConfig)
 
@@ -1550,7 +1551,7 @@ if _CHILD:
             params=ParamsConfig(io_workers=1, sparse_batch_size=batch,
                                 sparse_kernel="posting", sparse_block_skip=skip,
                                 sparse_block_skip_sub=16, sparse_block_skip_elide=elide,
-                                tiebreak=tiebreak),
+                                tiebreak=tiebreak, **(extra or {})),
             searches=searches,
         )
 
@@ -1570,7 +1571,7 @@ if _CHILD:
         monkeypatch.setattr(tt, "_available", avail)
 
     def _run(tmp_path, monkeypatch, searches, tag, skip, tiebreak="ordinal",
-             elide=True, batch=256):
+             elide=True, batch=256, extra=None):
         import json
 
         import pyarrow.parquet as pq
@@ -1580,7 +1581,8 @@ if _CHILD:
         monkeypatch.setattr(sp, "DOC_BLOCK", 64)
         cdir, qpath = _dataset(tmp_path)
         out = tmp_path / f"{tag}_{skip}_{elide}"
-        paths = run_compute(_cfg(cdir, qpath, out, skip, searches, batch, tiebreak, elide))
+        paths = run_compute(_cfg(cdir, qpath, out, skip, searches, batch, tiebreak, elide,
+                                 extra))
         tables = {n: pq.read_table(p) for n, p in paths.items()}
         man = json.loads(next(out.rglob("*manifest*.json")).read_text())
         bs_u = man["params"]["kernels"]["sparse_posting_kernel"]["block_skip"]
@@ -1665,6 +1667,22 @@ if _CHILD:
         a = b["adaptive"]
         assert a["min_dead"] == 0.999 and a["declines"] > 0 and a["probes"] > 0, b
         assert b["slices"] > 0 and b["disabled"] is None and b["check_failures"] == 0, b
+
+    def test_e2e_adaptive_gate_from_params(tmp_path, monkeypatch):
+        """The same gate set from `params:` instead of the environment:
+        declines and probes happen, outputs identical, manifest records it.
+        The fixture's MIN_DEAD=0 env var would override the YAML value."""
+        _cpu_topk(monkeypatch)
+        monkeypatch.delenv("NOVA_BF_SPARSE_BLOCK_SKIP_MIN_DEAD")
+        searches = [_dot(k=5)]
+        off, _ = _run(tmp_path, monkeypatch, searches, "p", "off")
+        on, b = _run(tmp_path, monkeypatch, searches, "p", "on",
+                     extra={"sparse_block_skip_min_dead": 0.999,
+                            "sparse_block_skip_reprobe": 2})
+        _same(off, on)
+        a = b["adaptive"]
+        assert a["min_dead"] == 0.999 and a["reprobe"] == 2, b
+        assert a["declines"] > 0 and a["probes"] > 0, b
 
     def test_e2e_skip_config_fails_before_any_read(tmp_path, monkeypatch):
         """K4: bad skip settings raise from `run_compute` before the queries

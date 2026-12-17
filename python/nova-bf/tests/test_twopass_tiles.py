@@ -968,6 +968,29 @@ def test_the_tiles_hint_is_a_tile_fraction_and_gates_on_its_own_cutoff(
     assert st0["engage_threshold"] == 0.0
 
 
+def test_the_tile_cutoff_from_params_gates_and_is_recorded(
+    ds, tmp_path, small, monkeypatch
+):
+    """`params.two_pass_tile_threshold` gates tiles mode like the env var
+    does, and the manifest records the effective cutoffs."""
+    _, st = _run(ds, tmp_path / "t", "cosine", "tiles")
+    monkeypatch.delenv("NOVA_BF_TWOPASS_TILE_THRESHOLD")
+    out = tmp_path / "t0"
+    out.mkdir()
+    cfg = _cfg(ds, out, "cosine", "tiles")
+    cfg.params = cfg.params.model_copy(update={"two_pass_tile_threshold": 0.0})
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    st0 = twopass.stats()
+    assert st0["slices_tiles"] < st["slices_tiles"]
+    assert st0["engage_threshold"] == 0.0
+    doc = json.loads(next(out.rglob("*manifest*/*.json")).read_text())
+    assert doc["params"]["two_pass_tile_threshold"] == 0.0
+    tp = doc["params"]["kernels"]["twopass"]
+    # `small` sets NOVA_BF_TWOPASS_THRESHOLD=1.0, which overrides the default.
+    assert tp["engage_thresholds"] == {"slice": 1.0, "tiles": 0.0}
+
+
 def test_the_probe_measures_tile_liveness_in_final_units():
     g = torch.Generator().manual_seed(1)
     raw = torch.randn(12, 40, generator=g)

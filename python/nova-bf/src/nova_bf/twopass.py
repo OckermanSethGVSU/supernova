@@ -1103,6 +1103,11 @@ _RESCORE_WARNED = False
 # threshold. Slice mode uses DEFAULT_THRESHOLD.
 DEFAULT_TILE_THRESHOLD = 0.20
 
+# Configured engage cutoffs for this run (`params.two_pass_threshold`,
+# `params.two_pass_tile_threshold`), keyed "slice" / "tiles"; a missing key
+# means the default above. Environment overrides still win (`threshold`).
+_THRESHOLDS: dict = {}
+
 # Fall back to the slice pass two when tile rescoring becomes more expensive
 # than the live-row GEMM. Both paths preserve correctness.
 TILE_CROSSOVER = 1.0 / 3.0
@@ -1420,15 +1425,33 @@ def pipeline_pass_one() -> bool:
     return PIPELINE_PASS_ONE_DEFAULT
 
 
+def set_thresholds(slice_cut: float | None = None,
+                   tile_cut: float | None = None) -> None:
+    """Record the configured engage cutoffs for this run (`None` = default)."""
+    _THRESHOLDS.clear()
+    for key, v in (("slice", slice_cut), ("tiles", tile_cut)):
+        if v is None:
+            continue
+        v = float(v)
+        if not (0.0 <= v <= 1.0):
+            raise ValueError(
+                f"two-pass: the {key} engage threshold must be a live fraction "
+                f"in [0, 1], got {v!r}")
+        _THRESHOLDS[key] = v
+
+
 def threshold(mode: str | None = None) -> float:
     """The engage cutoff on the live-fraction hint for `mode` (default: the
     mode in effect). Slice mode compares a ROW fraction against
-    `NOVA_BF_TWOPASS_THRESHOLD` (default 0.5); tiles mode compares a TILE-pair
-    fraction against `NOVA_BF_TWOPASS_TILE_THRESHOLD` (default 0.2)."""
+    `NOVA_BF_TWOPASS_THRESHOLD`, else `params.two_pass_threshold` (default
+    0.5); tiles mode compares a TILE-pair fraction against
+    `NOVA_BF_TWOPASS_TILE_THRESHOLD`, else `params.two_pass_tile_threshold`
+    (default 0.2). A malformed environment value is ignored with a warning."""
     if (mode or rescore_mode()) == "tiles":
         return _fraction_env("NOVA_BF_TWOPASS_TILE_THRESHOLD",
-                             DEFAULT_TILE_THRESHOLD)
-    return _fraction_env("NOVA_BF_TWOPASS_THRESHOLD", DEFAULT_THRESHOLD)
+                             _THRESHOLDS.get("tiles", DEFAULT_TILE_THRESHOLD))
+    return _fraction_env("NOVA_BF_TWOPASS_THRESHOLD",
+                         _THRESHOLDS.get("slice", DEFAULT_THRESHOLD))
 
 
 def _fraction_env(name: str, default: float) -> float:
@@ -2109,6 +2132,9 @@ def stats() -> dict:
     out["rescore"] = mode
     out["engage_fraction"] = "tile" if mode == "tiles" else "row"
     out["engage_threshold"] = threshold(mode)
+    # Both RESOLVED cutoffs (env over config), whichever mode ran.
+    out["engage_thresholds"] = {"slice": threshold("slice"),
+                                "tiles": threshold("tiles")}
 
     # The RESOLVED pass-one pipelining policy (env over config). It only had an
     # effect if `pipeline_launched > 0`.
@@ -2175,6 +2201,8 @@ def reset() -> None:
     # So is the pass-one pipelining.
     global _PIPELINE
     _PIPELINE = None
+    # And the engage cutoffs.
+    _THRESHOLDS.clear()
     _RESCORE_WARNED = False
     try:
         from nova_bf import tile_rescore as _tr

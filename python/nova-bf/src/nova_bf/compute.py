@@ -9807,6 +9807,8 @@ def run_compute(
     # After the reset, which returns the mode to "unconfigured".
     twopass.set_rescore_mode(cfg.params.two_pass_rescore)
     twopass.set_pipeline_pass_one(cfg.params.pipeline_pass_one)
+    twopass.set_thresholds(cfg.params.two_pass_threshold,
+                           cfg.params.two_pass_tile_threshold)
     # Read now so a malformed value fails before the scan, not when the
     # manifest is written at the end.
     twopass.filtered_allowed()
@@ -9835,7 +9837,9 @@ def run_compute(
     # the variable named.
     from nova_bf import sparse_block_skip as _sbs_cfg
     _sbs_cfg.configure(cfg.params.sparse_block_skip, cfg.params.sparse_block_skip_sub,
-                       cfg.params.sparse_block_skip_elide)
+                       cfg.params.sparse_block_skip_elide,
+                       min_dead=cfg.params.sparse_block_skip_min_dead,
+                       reprobe=cfg.params.sparse_block_skip_reprobe)
 
     # Size pools before any Parquet reads: query loading and token sampling run
     # before the corpus scan and should not inherit a launcher's thread default.

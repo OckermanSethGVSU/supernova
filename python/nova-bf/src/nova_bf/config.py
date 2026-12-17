@@ -427,6 +427,15 @@ class ParamsConfig(BaseModel):
     # out (True), or store -inf there (False; A/B of the elision itself).
     sparse_block_skip_elide: bool = True
 
+    # Adaptive gate: skipping keeps running only while the measured fraction
+    # of dead sub-blocks is at least `sparse_block_skip_min_dead`; while it is
+    # declined, one slice in `sparse_block_skip_reprobe` is probed again so
+    # skipping can re-engage as thresholds rise. Results are unchanged either
+    # way. NOVA_BF_SPARSE_BLOCK_SKIP_MIN_DEAD / _REPROBE override these.
+    sparse_block_skip_min_dead: float = Field(default=0.15, ge=0.0, le=1.0,
+                                              allow_inf_nan=False)
+    sparse_block_skip_reprobe: int = Field(default=16, ge=1, strict=True)
+
     @field_validator("sparse_block_skip", mode="before")
     @classmethod
     def _block_skip_bool(cls, v):
@@ -545,6 +554,25 @@ class ParamsConfig(BaseModel):
     # memory pressure triggers a fallback.
     # Override with NOVA_BF_PIPELINE_PASS_ONE (0 disables).
     pipeline_pass_one: bool = PIPELINE_PASS_ONE_DEFAULT
+
+    # Engage cutoffs for the two-pass path: it runs when the estimated live
+    # fraction is at most the cutoff. `slice` and `slice-padded` compare a
+    # fraction of query ROWS against `two_pass_threshold`; `tiles` compares a
+    # fraction of (query, tile) PAIRS against `two_pass_tile_threshold`.
+    # Results are exact either way; only which path runs changes. Override
+    # with NOVA_BF_TWOPASS_THRESHOLD / NOVA_BF_TWOPASS_TILE_THRESHOLD.
+    two_pass_threshold: float = Field(default=0.50, ge=0.0, le=1.0,
+                                      allow_inf_nan=False)
+    two_pass_tile_threshold: float = Field(default=0.20, ge=0.0, le=1.0,
+                                           allow_inf_nan=False)
+
+    @field_validator("two_pass_threshold", "two_pass_tile_threshold",
+                     "sparse_block_skip_min_dead", mode="before")
+    @classmethod
+    def _fraction_is_not_a_boolean(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("expected a fraction in [0, 1], not a boolean")
+        return v
     
     # Merge partials in row batches and stream results to disk to bound memory.
     # `None` auto-sizes for ~20M candidate slots; set explicitly to trade more
