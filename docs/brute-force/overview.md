@@ -240,6 +240,8 @@ The native Rust reader downloads and decodes supported vector columns directly i
 
 Increasing I/O concurrency can improve throughput but increases host memory usage. Setting `rust_fetch_staging_mib` to `0` disables staging-buffer retention.
 
+Sparse files are remapped into the queries' vocabulary by the same native extension (`rust_fetch`), which is built and installed with nova-bf (`make bf`). If the installed extension is older than the nova-bf code, nova-bf logs a warning and uses a slower Python remap; the results are the same. Rebuild it with `make bf` after updating nova-bf.
+
 ### GPU batching
 
 | Parameter | Default | Description |
